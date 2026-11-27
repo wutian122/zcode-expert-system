@@ -1,10 +1,10 @@
 ---
 name: zcode-expert-system
 description: Use when a task spans design, development, security, marketing, testing, research, finance, legal, healthcare or any other professional domain and needs routing to a specialist, or when the task is a software engineering task that needs a disciplined workflow (requirements → spec → plan → TDD → review → delivery). 331 experts in 32 top-level categories with two-axis routing (scale → workflow stages, domain → expert), nine-stage dev workflow with gates and evidence. Also use when the user says 专家 / 会诊 / 多专家 / 专业分析 / 任务路由 / 任务分解 / 工作流 / 研发流程.
-version: "3.2.6"
+version: "3.2.7"
 ---
 
-# ZCode Expert System v3.2.6
+# ZCode Expert System v3.2.7
 
 **运行平台**：ZCode / Claude Code / Qoder Desktop。宿主只影响安装目录与派发名格式，
 两轴路由、九阶段门禁证据链与 `/wf:*` 命令协议完全一致。
@@ -366,7 +366,8 @@ python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/z
 | `context/context-manager.py` | 上下文管理 |
 | `commands/wf/*.md` | 12 个 /wf:* 斜杠命令（triage/check/plan/… 的机械动作入口） |
 | `templates/*.md` | 人工取用模板：plan-sections（计划 12 必备段）/ progress（SDD 账本·七态）/ task-report（任务报告）/ review-report（审查报告）/ bug-report（Bug 报告）/ minimal-contract（最小执行契约） |
-| `hooks/hooks.json`（ZCode）/ `hooks/claude-hooks.json`（Claude）/ `~/.qoder/settings.json`（Qoder）+ `hooks/prepend-global-rules-reminder.mjs` | UserPromptSubmit 每轮注入触发规则 |
+| `hooks/hooks.json`（ZCode）/ `hooks/claude-hooks.json`（Claude）/ `hooks/qoder-hooks.json` + `~/.qoder/settings.json` 或 `~/.qoder-cn/settings.json`（Qoder）+ `hooks/prepend-global-rules-reminder.mjs` | UserPromptSubmit 每轮注入触发规则 |
+| `hooks/guard-dispatch.mjs` | PreToolUse 派发守卫（三宿主）：拦截非注册 Agent/Task/Workflow 派发；`ZES_GUARD_MODE`=shadow(默认)/enforce/off；审计 `expert-system/guard/guard-audit.jsonl` |
 | `scripts/install.js` | 统一部署 / 卸载入口（ZCode / Claude Code / Qoder 目标；bin/cli.js 转调） |
-| `scripts/install-qoder.js` | Qoder 用户级部署 / 状态 / 卸载（Skill / Commands / Agents / Hook） |
+| `scripts/install-qoder.js` | Qoder 用户级部署 / 状态 / 卸载（Skill / Commands / Agents / Hook）；自动探测 `~/.qoder` 或 `~/.qoder-cn` |
 | `tests/*.py` | 回归防线（pytest 全量必须绿；改动后跑 `python -m pytest tests/ -q`） |

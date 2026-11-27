@@ -864,7 +864,8 @@ function deployClaudeCode(homeDir, version) {
     const hooksDest = path.join(claudePluginRoot, 'hooks');
     fs.mkdirSync(hooksDest, { recursive: true });
     for (const file of fs.readdirSync(hooksSrc)) {
-      if (file === 'hooks.json') continue; // ZCode 专用
+      // ZCode / Qoder 专用配置：Claude Code 扫描非本宿主格式会报 warning
+      if (file === 'hooks.json' || file === 'qoder-hooks.json') continue;
       const src = path.join(hooksSrc, file);
       if (fs.statSync(src).isFile()) {
         fs.copyFileSync(src, path.join(hooksDest, file));
@@ -929,6 +930,10 @@ function deployClaudeCode(homeDir, version) {
  * 只返回「是否检测到该平台目录」，不做任何写入。
  */
 function detectTargets(homeDir) {
+  const stdQoder = path.join(homeDir, '.qoder');
+  const cnQoder = path.join(homeDir, '.qoder-cn');
+  const qoderDir = fs.existsSync(stdQoder)
+    ? stdQoder : (fs.existsSync(cnQoder) ? cnQoder : stdQoder);
   return [
     {
       id: 'zcode',
@@ -945,9 +950,10 @@ function detectTargets(homeDir) {
     {
       id: 'qoder',
       label: 'Qoder',
-      hint: '~/.qoder',
-      detected: fs.existsSync(path.join(homeDir, '.qoder'))
-        || fs.existsSync(path.join(homeDir, '.qoder-cn')),
+      // 如实显示本机实际目录（Qoder 国际版 ~/.qoder / 国内版 ~/.qoder-cn）
+      hint: qoderDir === cnQoder ? '~/.qoder-cn'
+        : (qoderDir === stdQoder && fs.existsSync(stdQoder) ? '~/.qoder' : '~/.qoder | ~/.qoder-cn'),
+      detected: fs.existsSync(stdQoder) || fs.existsSync(cnQoder),
       // 非交互终端（CI/管道）保持历史行为：只装 ZCode + Claude Code。
       // Qoder 必须在交互菜单中显式勾选，或用 --targets qoder 指定。
       defaultChecked: false,

@@ -1,8 +1,17 @@
 # PROVENANCE — vendor 技能出处、许可与覆盖声明
 
-本目录收录的 9 个技能文本均来自 **Superpowers 7.0.1**，按 MIT 许可再分发，
-仅作只读参考与方法论依据。实际执行以本插件 `SKILL.md`、`references/stage-S*.md`
+本目录共收录 **15 个技能文本**，来自两个上游项目，均按 MIT 许可再分发，
+仅作只读参考与方法论依据：
+
+- **Superpowers 7.0.1**（9 个，`zes-` 前缀，方法论/工程纪律），见第一节。
+- **OpenSpec 1.16.1**（6 个，`zes-openspec-` 前缀，规格驱动命令），见第二节。
+
+实际执行以本插件 `SKILL.md`、`references/stage-S*.md`
 与 `references/roles/*.md` 为准；两者冲突时以插件规则为准。
+
+---
+
+## 一、Superpowers 技能（9 个）
 
 ## 上游
 
@@ -66,6 +75,27 @@
 未内化的上游技能（`using-superpowers`、`using-git-worktrees`、`executing-plans`、
 `dispatching-parallel-agents`、`writing-skills`、`diagnosing-superpowers`）不设目录，
 由本插件自有规则与技能承担对应职责。
+
+---
+
+## 二、OpenSpec 技能（6 个）
+
+6 个规格驱动命令技能，frontmatter `license: MIT`、`metadata.author: openspec`、
+`metadata.generatedBy: 1.16.1`，仅 `name` 改为 `zes-` 前缀，其余原样保留。
+
+| 上游技能（原名） | 本插件技能名 |
+|---|---|
+| `openspec-propose` | `zes-openspec-propose` |
+| `openspec-explore` | `zes-openspec-explore` |
+| `openspec-apply-change` | `zes-openspec-apply-change` |
+| `openspec-update-change` | `zes-openspec-update-change` |
+| `openspec-archive-change` | `zes-openspec-archive-change` |
+| `openspec-sync-specs` | `zes-openspec-sync-specs` |
+
+- **上游**：OpenSpec（https://github.com/Fission-AI/OpenSpec），MIT。
+- **依赖**：`compatibility: Requires openspec CLI`；无 CLI 时这些技能不参与执行。
+- **定位**：与 OpenSpec 兼容层（`scripts/openspec_engine.py`、`openspec/changes/`）
+  配合使用；冲突时以本插件九阶段工作流为准。
 
 ## 同步方法
 

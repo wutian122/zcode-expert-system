@@ -335,7 +335,8 @@ function buildMarketplaceDir(homeDir) {
         const hooksDest = path.join(pluginDir, 'hooks');
         fs.mkdirSync(hooksDest, { recursive: true });
         for (const file of fs.readdirSync(src)) {
-          if (file === 'hooks.json') continue;
+          // ZCode / Qoder 专用配置：Claude Code 扫描非本宿主格式会报 warning
+          if (file === 'hooks.json' || file === 'qoder-hooks.json') continue;
           fs.copyFileSync(path.join(src, file), path.join(hooksDest, file));
         }
       } else {

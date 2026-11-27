@@ -1,4 +1,4 @@
-# ZCode Expert System v3.2.6
+# ZCode Expert System v3.2.7
 
 **English** · [简体中文](README_CN.md)
 
@@ -12,13 +12,27 @@ The same package deploys to all three hosts. ZCode reads `.zcode-plugin/` and `h
 |---|---|---|---|---|
 | ZCode | `.zcode-plugin/plugin.json` | `hooks/hooks.json` (`type: process`) | `~/.zcode/agents/` | `后端架构师` (Chinese bare name) |
 | Claude Code | `.claude-plugin/plugin.json` | `hooks/claude-hooks.json` (`type: command`) | `agents/` inside plugin | `zcode-expert-system:后端架构师` (qualified name) |
-| Qoder Desktop | user-level dirs + deployment manifest | `~/.qoder/settings.json` → `UserPromptSubmit` | `~/.qoder/agents/` | `后端架构师` (Chinese bare name) |
+| Qoder Desktop | user-level dirs + deployment manifest | `~/.qoder/settings.json` → `UserPromptSubmit` + `PreToolUse` guard | `~/.qoder/agents/` | `后端架构师` (Chinese bare name) |
+
+## 🆕 What's new in v3.2.7
+
+- **Dispatch guard (`PreToolUse`)** across all three hosts: `hooks/guard-dispatch.mjs`
+  blocks non-registered `Agent`/`Task`/`Workflow` dispatches (mode via `ZES_GUARD_MODE`,
+  default `shadow`). Fail-closed hardening: strict mode parsing (typos ⇒ enforce),
+  unverifiable Workflow `resumeFromRunId` ⇒ deny, and `general-purpose` degradation
+  now requires both a readonly/light ledger **and** a machine-written `dispatch.json`
+  anchor (a hand-written ledger alone is rejected).
+- **qoder-cn (`.qoder-cn`) adaptation**: installers, context store, and guard now
+  detect `.qoder-cn` when `QODER_HOME` is absent; installer menu shows the real dir.
+- **Evidence & consistency**: `workflow_check.py --emit-evidence`, `S5.DISPATCH_SUBAGENT_TYPE`
+  (covers analyst/investigator + manager slugs + prefix), M7/M9 fixes, dispatch
+  artifacts for all roles.
 
 ## 🏗️ Plugin Architecture
 
 ### System Overview
 
-ZCode Expert System v3.2.6 is an expert-routing system for ZCode, Claude Code, and Qoder Desktop. It ships the full persona prompts of **331 specialists** from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
+ZCode Expert System v3.2.7 is an expert-routing system for ZCode, Claude Code, and Qoder Desktop. It ships the full persona prompts of **331 specialists** from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
 
 | Axis | Question | Implementation |
 |---|---|---|
@@ -371,6 +385,12 @@ Use `Space` to select one or more targets, then `Enter`. Non-interactive
 terminals default to ZCode + Claude Code; select Qoder interactively or pass
 `--targets` when scripting:
 
+> **Qoder international vs. Qoder CN.** The installer auto-detects `~/.qoder`
+> (international) and `~/.qoder-cn` (CN). `QODER_HOME` takes precedence when the
+> host injects it. If **both** directories exist and `QODER_HOME` is unset, the
+> installer prefers international `~/.qoder`; to target CN, set
+> `QODER_HOME=~/.qoder-cn` (install and uninstall both honor this).
+
 ```bash
 zcode-expert-system install --targets zcode
 zcode-expert-system install --targets claude-code
@@ -405,7 +425,7 @@ Host deployment:
 |---|---|
 | ZCode | plugin cache + skill (`~/.zcode/skills/zcode-expert-system`) + commands + hooks + 363 agents + plugin registration + icon marketplace |
 | Claude Code | local marketplace `zcode-local` → `claude plugin install` + 363 agents (plugin root `agents/`) |
-| Qoder Desktop | user-level `~/.qoder/skills`, `~/.qoder/commands/wf`, `~/.qoder/agents`, merged `UserPromptSubmit` Hook in `~/.qoder/settings.json` |
+| Qoder Desktop | user-level `~/.qoder/skills`, `~/.qoder/commands/wf`, `~/.qoder/agents`, merged `UserPromptSubmit` + `PreToolUse` hooks in `~/.qoder/settings.json` |
 
 Each host deployment carries the full runtime set — `scripts/workflow_check.py`
 (mechanical gate checker, including the dispatch-evidence gate),
@@ -413,7 +433,7 @@ Each host deployment carries the full runtime set — `scripts/workflow_check.py
 `config/experts.json`, `config/workflow.json`, `templates/`, `references/`,
 `hooks/`, `SKILL.md` and the three root Python entry points. Claude Code
 additionally ships `context/` and `bin/`; Qoder additionally merges the
-`UserPromptSubmit` Hook.
+`UserPromptSubmit` hook and the `PreToolUse` dispatch guard into `settings.json`.
 
 Every installer **verifies the deployed copy** and exits non-zero if a runtime
 component is missing — a partial copy never reports success:
@@ -471,8 +491,8 @@ files, commands, Agents and Hook/registration entries.
 - **Qoder**: removes only files this plugin owns (deployment manifest, or the
   `<!-- zcode-expert-system:qoder-adapter -->` ownership marker when the
   manifest is lost). User commands/agents with the same name are preserved, and
-  only this plugin's `UserPromptSubmit` entry is removed from
-  `~/.qoder/settings.json`. Backups and the runtime context store are kept by
+  only this plugin's `UserPromptSubmit` and `PreToolUse` guard entries are removed
+  from `~/.qoder/settings.json`. Backups and the runtime context store are kept by
   default; `--purge` deletes them.
 - **ZCode**: manifest-driven deletion only (never prefix sweeps), with the old
   skill directory backed up before overwrite. `skills/zcode-expert-system.bak-*`
@@ -525,6 +545,15 @@ readonly audit artifacts all carry the same expert name.
 Just describe a professional task in any supported host session (ZCode, Claude Code, or
 Qoder Desktop) — the `UserPromptSubmit` hook injects the routing rules automatically and
 the skill triggers on domain keywords.
+
+**Dispatch guard (`PreToolUse`).** All three hosts also register a `PreToolUse` guard
+(`hooks/guard-dispatch.mjs`) that inspects `Agent`/`Task`/`Workflow` calls and blocks
+dispatches whose `subagent_type` is not a registered expert or manager slug (whitelist =
+`config/experts.json` ∪ `config/categories.json`; `general-purpose` is allowed only at
+readonly/light scale). It runs in one of three modes via `ZES_GUARD_MODE`:
+`shadow` (default — audit only, never blocks), `enforce` (deny + exit 2), or `off`.
+Failures are fail-closed under `enforce`. Every decision is appended to
+`<host-home>/expert-system/guard/guard-audit.jsonl`. It never reads `tool_input.prompt`.
 
 Explicit entry points that actually exist:
 
@@ -650,11 +679,13 @@ zcode-expert-system/
 │   └── workflow-fusion-design.md       # Design baseline (why this architecture)
 ├── context/
 │   └── context-manager.py              # Context manager (data in ~/.zcode/expert-system/context/)
-├── tests/                              # Regression tests (pytest, 817 passed / 1 skipped)
+├── tests/                              # Regression tests (pytest, 861 passed / 1 skipped)
 ├── hooks/
-│   ├── hooks.json                      # Hook config (ZCode standard schema)
-│   ├── claude-hooks.json               # Hook config (Claude Code format)
-│   └── prepend-global-rules-reminder.mjs  # Injects trigger rules before each prompt
+│   ├── hooks.json                      # Hook config (ZCode: UserPromptSubmit + PreToolUse guard)
+│   ├── claude-hooks.json               # Hook config (Claude Code: UserPromptSubmit + PreToolUse guard)
+│   ├── qoder-hooks.json                # Hook config (Qoder: PreToolUse guard, exit-2 fail-closed)
+│   ├── prepend-global-rules-reminder.mjs  # Injects trigger rules before each prompt
+│   └── guard-dispatch.mjs              # PreToolUse dispatch guard (shadow/enforce/off)
 └── agents/
     ├── manager-*.md                    # 32 domain manager definitions
     └── expert-*.md                     # 331 expert persona prompts
@@ -689,16 +720,16 @@ Before opening the PR, make sure the full regression suite is green:
 python -m pytest tests/ -q   # must end with "passed", 0 failed
 ```
 
-Expected baseline: **817 passed, 1 skipped** — 801 runtime cases (v3.2.6 baseline:
-Claude registration + S1/P3 + routing batches 1-4 + dispatch gate), plus 9
-deployment-integrity guards that pin the three-host runtime-component checks and
-uninstall symmetry, plus 7 install/uninstall safety guards added by the review
-batch (user-file backup preservation on `--zcode` uninstall and `--purge`,
-Claude ghost-registration cleanup without the `claude` CLI, Claude dry-run
-preflight + no "install complete" wording, and fail-closed when `enabledPlugins`
-is missing).
+Expected baseline: **861 passed, 1 skipped** — 817 (v3.2.6 runtime baseline:
+Claude registration + S1/P3 + routing batches 1-4 + dispatch gate + 9 deployment
+integrity guards + 7 install/uninstall safety guards), plus 44 tests for the
+dispatch-enforcement rounds: W1 (dispatch-artifact coverage, analyst/investigator
+expert check `S5.DISPATCH_SUBAGENT_TYPE`, `--emit-evidence`, M7/M9), W2
+(`PreToolUse` guard `hooks/guard-dispatch.mjs`, incl. fail-closed hardening for
+mode parsing, Workflow resume, and general-purpose degradation anchors; Qoder
+install/uninstall), and qoder-cn (`.qoder-cn`) deployment adaptation.
 
-> The 817 count is from the full development tree. The GitHub runtime release
+> The 861 count is from the full development tree. The GitHub runtime release
 > intentionally ships the runtime file set only and does not add or update
 > `tests/` or `docs/`; a clone that excludes the development tests will not
 > reproduce this exact count. The runtime release is still verified locally with
@@ -741,4 +772,4 @@ Questions or suggestions? Open a GitHub Issue.
 
 ---
 
-**ZCode Expert System v3.2.6** — smarter collaboration between AI experts 🚀
+**ZCode Expert System v3.2.7** — smarter collaboration between AI experts 🚀

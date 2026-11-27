@@ -40,8 +40,22 @@ def test_context_store_is_host_scoped(monkeypatch, tmp_path):
         ".claude/expert-system/context")
 
     monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
+    # 隔离 HOME：测试机真实存在 ~/.qoder-cn 时，兜底会命中它，故显式指向
+    # 一个不含 .qoder-cn 的临时家目录，验证「无 qoder 痕迹 → .zcode」。
+    plain_home = tmp_path / "plain-home"
+    plain_home.mkdir()
+    monkeypatch.setenv("HOME", str(plain_home))
+    monkeypatch.setenv("USERPROFILE", str(plain_home))
     assert cm._default_store_dir().replace("\\", "/").endswith(
         ".zcode/expert-system/context")
+
+    # Qoder 国内版：无 QODER_HOME 但存在 ~/.qoder-cn → 兜底到 .qoder-cn。
+    cn_home = tmp_path / "cn-home"
+    (cn_home / ".qoder-cn").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(cn_home))
+    monkeypatch.setenv("USERPROFILE", str(cn_home))
+    assert cm._default_store_dir().replace("\\", "/").endswith(
+        ".qoder-cn/expert-system/context")
 
     override = tmp_path / "custom-context"
     monkeypatch.setenv("ZCODE_EXPERT_CONTEXT_DIR", str(override))
@@ -71,6 +85,106 @@ def test_dispatch_artifact_uses_project_root(tmp_path):
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data["display_name"]
     assert data["display_label"].startswith("专家：")
+
+
+def test_nonreadonly_writes_implementer_and_reviewer_artifacts(tmp_path):
+    """W1：非只读派发也落盘 audit 锚点，且按 role 分别记录（列表累计）。"""
+    fake = {
+        "category": "backend-architecture",
+        "manager_id": "manager-backend-architecture",
+        "expert_name": "软件架构师",
+        "expert_id": "expert-engineering-software-architect",
+        "confidence": 1.0,
+        "alternatives": [],
+        "semantic_selection_required": False,
+        "selection_basis": "semantic",
+        "routing_warning": None,
+        "top_candidates": [],
+    }
+    orig = wf._route_domain
+    wf._route_domain = lambda task, persist=True: (dict(fake), "软件架构师")
+    try:
+        plan = wf.build_dispatch_plan("实现用户登录接口", files=6, root=str(tmp_path))
+    finally:
+        wf._route_domain = orig
+
+    assert plan["scale"]["scale"] != "readonly"
+    arts = plan["domain"].get("dispatch_artifacts") or []
+    roles = sorted(a["role"] for a in arts)
+    assert roles == ["implementer", "reviewer"], roles
+    for a in arts:
+        assert (tmp_path / a["path"]).is_file()
+    impl = [a for a in arts if a["role"] == "implementer"][0]
+    data = json.loads((tmp_path / impl["path"]).read_text(encoding="utf-8"))
+    assert data["role"] == "implementer"
+    assert data["degraded"] is False
+    assert data["subagent_type"] != "general-purpose"
+    # 同一次 plan 的多条锚点共享 plan_id，供守卫/对账串联
+    assert data["plan_id"]
+    for a in arts:
+        d = json.loads((tmp_path / a["path"]).read_text(encoding="utf-8"))
+        assert d["plan_id"] == data["plan_id"]
+        assert d["dispatch_id"].startswith(data["plan_id"])
+
+
+def test_reviewer_artifact_expert_id_is_its_own(tmp_path):
+    """审查锚点的 expert_name/expert_id 必须同指审查者，不得沿用实施者专家。"""
+    fake = {
+        "category": "backend-architecture",
+        "manager_id": "manager-backend-architecture",
+        "expert_name": "软件架构师",
+        "expert_id": "expert-engineering-software-architect",
+        "confidence": 1.0,
+        "alternatives": [],
+        "semantic_selection_required": False,
+        "selection_basis": "semantic",
+        "routing_warning": None,
+        "top_candidates": [],
+    }
+    orig = wf._route_domain
+    wf._route_domain = lambda task, persist=True: (dict(fake), "软件架构师")
+    try:
+        plan = wf.build_dispatch_plan("实现用户登录接口", files=6, root=str(tmp_path))
+    finally:
+        wf._route_domain = orig
+
+    arts = {a["role"]: a for a in (plan["domain"].get("dispatch_artifacts") or [])}
+    rev = json.loads((tmp_path / arts["reviewer"]["path"]).read_text(encoding="utf-8"))
+    impl = json.loads((tmp_path / arts["implementer"]["path"]).read_text(encoding="utf-8"))
+    assert rev["expert_name"] == rev["display_name"]
+    assert rev["expert_id"], "审查者 expert_id 不得为空"
+    assert rev["expert_id"] != impl["expert_id"], (
+        "审查者 expert_id 不得沿用实施者（%s）" % rev["expert_id"])
+
+
+def test_degraded_implementer_artifact_marks_degraded(tmp_path):
+    """W1：无专家降级派发也落盘，且 payload.degraded=true（供守卫读盘）。"""
+    fake = {
+        "category": "business-support",
+        "manager_id": "manager-business-support",
+        "expert_name": None,
+        "expert_id": None,
+        "confidence": 0.0,
+        "alternatives": [],
+        "semantic_selection_required": False,
+        "selection_basis": "heuristic",
+        "routing_warning": None,
+        "top_candidates": [],
+    }
+    orig = wf._route_domain
+    wf._route_domain = lambda task, persist=True: (dict(fake), None)
+    try:
+        plan = wf.build_dispatch_plan("实现用户登录接口", files=6, root=str(tmp_path))
+    finally:
+        wf._route_domain = orig
+
+    arts = plan["domain"].get("dispatch_artifacts") or []
+    impl = [a for a in arts if a["role"] == "implementer"]
+    assert impl, arts
+    data = json.loads((tmp_path / impl[0]["path"]).read_text(encoding="utf-8"))
+    assert data["degraded"] is True
+    assert data["subagent_type"] == "general-purpose"
+    assert data["role"] == "implementer"
 
 
 def test_find_workspace_prefers_plan_path_marker(tmp_path):

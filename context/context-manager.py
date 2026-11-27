@@ -35,6 +35,9 @@ def _default_store_dir():
         base = os.path.abspath(os.path.expanduser(qoder_home))
     elif os.environ.get("CLAUDE_PLUGIN_ROOT"):
         base = os.path.join(home, ".claude")
+    elif os.path.isdir(os.path.join(home, ".qoder-cn")):
+        # Qoder 国内版：宿主未必注入 QODER_HOME，按安装同款口径兜底探测
+        base = os.path.join(home, ".qoder-cn")
     else:
         base = os.path.join(home, ".zcode")
     return os.path.join(base, "expert-system", "context")

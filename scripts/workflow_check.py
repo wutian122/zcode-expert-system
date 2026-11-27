@@ -1255,6 +1255,107 @@ def check_S4(ctx, rep, wf):
                 id="S4.LEDGER_ID", reason="malformed:ledger_identity")
 
 
+_MANAGERS_CACHE = {}
+_PLUGIN_PREFIX = "zcode-expert-system:"
+
+
+def _load_managers():
+    """`config/categories.json` 的 manager 名集合（懒加载 + 缓存）。
+
+    与 _load_experts 同款语义：读不出返回 None（查不了 ≠ 不存在），
+    合法但为空返回 set()。
+    """
+    if "set" in _MANAGERS_CACHE:
+        return _MANAGERS_CACHE["set"]
+    names = None
+    path = os.path.join(BASE_DIR, "config", "categories.json")
+    try:
+        with io.open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = None
+    if data is not None:
+        names = set()
+        if isinstance(data, dict):
+            for entry in data.values():
+                if isinstance(entry, dict):
+                    mgr = str(entry.get("manager") or "").strip()
+                    if mgr:
+                        names.add(mgr)
+    _MANAGERS_CACHE["set"] = names
+    return names
+
+
+def _normalize_agent(agent):
+    """剥掉宿主的 `zcode-expert-system:` 限定前缀，得到裸专家名。"""
+    value = str(agent or "").strip()
+    if value.startswith(_PLUGIN_PREFIX):
+        value = value[len(_PLUGIN_PREFIX):]
+    return value
+
+
+def _check_dispatch_subagent_type(ctx, rep, label, rows):
+    """M3/audit D3：全部 role 的派发 agent 必须属于白名单。
+
+    白名单 = config/experts.json 专家名 ∪ config/categories.json manager 名
+    （audit:428-431）；剥 `zcode-expert-system:` 前缀后精确匹配（audit:438）。
+    general-purpose 仅 light 规模降 WARN，其余 FAIL（audit:470）。
+    无派发行 SKIP；白名单读不出 FAIL（fail-closed）。
+    """
+    cid = "S5.DISPATCH_SUBAGENT_TYPE"
+    real_rows = [r for r in rows if not r.get("malformed")]
+    if not real_rows:
+        rep.add(label, "派发子代理类型合规", SKIP,
+                "[inapplicable:no_dispatch_rows] 无合法派发行，无从核对",
+                id=cid, reason="inapplicable:no_dispatch_rows")
+        return
+    experts = _load_experts()
+    managers = _load_managers()
+    if experts is None or managers is None:
+        rep.add(label, "派发子代理类型合规", FAIL,
+                "[malformed:experts_unreadable] experts/categories 注册表读不出，"
+                "白名单无从核对",
+                id=cid, reason="malformed:experts_unreadable")
+        return
+    whitelist = set(experts.keys()) | set(managers)
+    light = ctx.get("scale_key") == "light"
+    degraded = bool(ctx.get("degraded"))
+    hard, soft = [], []
+    for r in real_rows:
+        raw = (r.get("agent") or "").strip()
+        if not raw:
+            continue
+        agent = _normalize_agent(raw)
+        role = (r.get("role") or "").strip()
+        if agent.lower() in ORCHESTRATOR_LABELS:
+            hard.append("%s 的「%s」是主控自称，不是可派发的专家" % (role, raw))
+        elif agent in whitelist:
+            continue
+        elif agent.lower() in GENERAL_PURPOSE_AGENTS:
+            if light or degraded:
+                soft.append("%s（%s）未绑定域专家（light/degraded 允许，"
+                            "建议改派域专家）" % (role, raw))
+            else:
+                hard.append("%s 用了 %s（仅 light/degraded 允许降级）"
+                            % (role, raw))
+        else:
+            hard.append("%s 的「%s」不在 experts/categories 白名单内"
+                        % (role, raw))
+    if hard:
+        rep.add(label, "派发子代理类型合规", FAIL,
+                "[missing:unregistered_subagent] %s" % "；".join(hard[:3]),
+                id=cid, reason="missing:unregistered_subagent")
+    elif soft:
+        rep.add(label, "派发子代理类型合规", WARN,
+                "[soft:general_purpose] %s" % "；".join(soft[:3]),
+                id=cid, reason="soft:general_purpose")
+    else:
+        rep.add(label, "派发子代理类型合规", OK,
+                "%d 条派发行 agent 均在 experts/categories 白名单内"
+                % len(real_rows),
+                id=cid)
+
+
 def _check_s5_dispatches(ctx, rep, label):
     """S5 派发证据：完成任务的 implementer 派发行 / 专家真实性 / 孤儿 report。
 
@@ -1307,6 +1408,7 @@ def _check_s5_dispatches(ctx, rep, label):
         return
 
     rows = _parse_dispatches(ltext)
+    _check_dispatch_subagent_type(ctx, rep, label, rows)
     impl_rows = [r for r in rows if r.get("role") == "implementer"]
     impl_tasks = set(r["task"] for r in impl_rows)
 
@@ -2834,6 +2936,39 @@ def _apply_ledger_scale_conflict(ctx, rep, wf, scale_key):
             reason="ratchet_downgrade" if downgrade else "malformed:scale_conflict")
 
 
+def _emit_evidence(root, ctx, rep, rc):
+    """C 层：把本次核对结果写成独立证据片段，不改账本。
+
+    位置：<workspace>/evidence/verify-<ts>.json（无 workspace 时落到
+    <root>/.superpowers/sdd/evidence/）。追加式独立文件——不双写 progress.md，
+    避免打断账本哈希链；workflow_check 保持「事后验证者」定位。
+    """
+    try:
+        base = ctx.get("workspace") or os.path.join(root, ".superpowers", "sdd")
+        ev_dir = os.path.join(base, "evidence")
+        os.makedirs(ev_dir, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S%f")
+        path = os.path.join(ev_dir, "verify-%s.json" % ts)
+        payload = {
+            "schema_version": 1,
+            "checked_at": datetime.now().isoformat(),
+            "scale": ctx.get("scale_key"),
+            "change": ctx.get("change"),
+            "plan": ctx.get("plan"),
+            "verdict": "fail" if rep.has_fail() else "pass",
+            "rc": rc,
+            "summary": {s: rep.count(s) for s in (OK, WARN, FAIL, SKIP)},
+            "items": [{"id": i.get("id"), "status": i.get("status"),
+                       "reason": i.get("reason"), "detail": i.get("detail")}
+                      for i in rep.items],
+        }
+        with io.open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        return path
+    except OSError:
+        return None
+
+
 def main(argv=None):
     _force_utf8_stdout()
     wf = load_workflow()
@@ -2849,6 +2984,9 @@ def main(argv=None):
                     help="只校验配置与代码的一致性（不核项目内容），rc=2 表示有 drift")
     ap.add_argument("--explain", action="store_true",
                     help="打印 tasks.md / 账本 / 计划的解析明细，便于自查格式问题")
+    ap.add_argument("--emit-evidence", action="store_true",
+                    help="把核对结果落盘为独立证据片段"
+                         "（evidence/verify-<ts>.json），不改账本")
     args = ap.parse_args(argv)
 
     # 非法 --scale 走参数错误（rc=2），与「内容不合格」（rc=1）区分开。
@@ -2878,9 +3016,13 @@ def main(argv=None):
     rep, ctx = run(change=args.change, plan=args.plan,
                    scale=args.scale, root=args.root,
                    expect_archive=args.expect_archive)
+    rc = 1 if rep.has_fail() else 0
+    ev_path = None
+    if args.emit_evidence:
+        ev_path = _emit_evidence(ctx["root"], ctx, rep, rc)
 
     if args.json:
-        print(json.dumps({
+        obj = {
             "root": ctx["root"],
             "change": ctx["change"],
             "plan": ctx["plan"],
@@ -2889,7 +3031,10 @@ def main(argv=None):
             "workspace": ctx["workspace"],
             "summary": {s: rep.count(s) for s in (OK, WARN, FAIL, SKIP)},
             "items": rep.items,
-        }, ensure_ascii=False, indent=2))
+        }
+        if ev_path:
+            obj["evidence_path"] = ev_path
+        print(json.dumps(obj, ensure_ascii=False, indent=2))
     else:
         print("工作流完整性核对")
         print("项目根：%s" % ctx["root"])

@@ -1,0 +1,17 @@
+{
+  "description": "Qoder adapter — PreToolUse 派发守卫（Qoder 无 onError，靠脚本内 exit 2 fail-closed）。",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Agent|Task|Workflow",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<SKILL_DIR>/hooks/guard-dispatch.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -33,6 +33,7 @@ const crypto = require('crypto');
 const PROJECT_ROOT = path.dirname(__dirname);
 const PLUGIN_NAME = 'zcode-expert-system';
 const HOOK_NAME = `${PLUGIN_NAME}-routing`;
+const GUARD_NAME = `${PLUGIN_NAME}-dispatch-guard`;
 const DRY_RUN = process.argv.includes('--dry-run');
 const UNINSTALL = process.argv.includes('--uninstall');
 const PURGE = process.argv.includes('--purge');
@@ -87,6 +88,20 @@ try {
 } catch (err) {
   console.error(`❌ Qoder 适配中止：${err.message}`);
   process.exit(1);
+}
+
+/**
+ * 两版并存提示：无 QODER_HOME 且 ~/.qoder 与 ~/.qoder-cn 同时存在时，
+ * 识别优先国际版 ~/.qoder。返回提示串（无需提示时为空串），供 banner 打印。
+ */
+function qoderDirNote() {
+  if (process.env.QODER_HOME) return '';
+  const std = path.join(HOME_DIR, '.qoder');
+  const cn = path.join(HOME_DIR, '.qoder-cn');
+  if (!(fs.existsSync(std) && fs.existsSync(cn))) return '';
+  if (path.resolve(QODER_DIR) !== path.resolve(std)) return '';
+  return '提示：检测到 ~/.qoder（国际版）与 ~/.qoder-cn（国内版）并存，'
+    + '默认优先国际版 ~/.qoder；如需操作国内版，请设置 QODER_HOME=~/.qoder-cn 后重跑。';
 }
 const SKILL_DIR = path.join(QODER_DIR, 'skills', PLUGIN_NAME);
 const COMMANDS_DIR = path.join(QODER_DIR, 'commands', 'wf');
@@ -434,12 +449,14 @@ function preflight() {
     )) {
       throw new Error('[preflight] settings.json 的 hooks 字段不是对象，拒绝覆盖');
     }
-    if (parsed.hooks && parsed.hooks.UserPromptSubmit !== undefined
-        && !Array.isArray(parsed.hooks.UserPromptSubmit)) {
-      throw new Error(
-        '[preflight] settings.json 的 hooks.UserPromptSubmit 必须是数组，' +
-        '当前形状无法安全合并，已中止（未修改任何文件）'
-      );
+    for (const evt of ['UserPromptSubmit', 'PreToolUse']) {
+      if (parsed.hooks && parsed.hooks[evt] !== undefined
+          && !Array.isArray(parsed.hooks[evt])) {
+        throw new Error(
+          `[preflight] settings.json 的 hooks.${evt} 必须是数组，` +
+          '当前形状无法安全合并，已中止（未修改任何文件）'
+        );
+      }
     }
   }
 
@@ -703,6 +720,17 @@ function hookEntry() {
   };
 }
 
+function guardEntry() {
+  const guardFile = path.join(SKILL_DIR, 'hooks', 'guard-dispatch.mjs');
+  return {
+    type: 'command',
+    command: `node "${ensureTrailingSlashFree(guardFile)}"`,
+    name: GUARD_NAME,
+    timeout: 5,
+    statusMessage: 'zcode-expert-system: 校验专家派发…',
+  };
+}
+
 function isOwnHook(hook) {
   if (!hook || typeof hook !== 'object') return false;
   if (hook.name === HOOK_NAME) return true;
@@ -712,23 +740,42 @@ function isOwnHook(hook) {
   return hook.command.includes(ownPath);
 }
 
+function isOwnGuard(hook) {
+  if (!hook || typeof hook !== 'object') return false;
+  if (hook.name === GUARD_NAME) return true;
+  if (typeof hook.command !== 'string') return false;
+  const ownPath = ensureTrailingSlashFree(path.join(
+    SKILL_DIR, 'hooks', 'guard-dispatch.mjs'));
+  return hook.command.includes(ownPath);
+}
+
+/** 合并某个事件：清理本插件旧条目后追加新条目；matcher 组仅用于 PreToolUse。 */
+function mergeEvent(groups, isOwn, entry, matcher) {
+  const list = Array.isArray(groups) ? groups : [];
+  const cleaned = list
+    .map(group => {
+      if (!group || typeof group !== 'object' || !Array.isArray(group.hooks)) return group;
+      return { ...group, hooks: group.hooks.filter(h => !isOwn(h)) };
+    })
+    .filter(group => !group || typeof group !== 'object'
+      || !Array.isArray(group.hooks) || group.hooks.length > 0);
+  const wrapper = matcher ? { matcher, hooks: [entry] } : { hooks: [entry] };
+  return [...cleaned, wrapper];
+}
+
 function mergeHook() {
   const settings = fs.existsSync(SETTINGS_FILE)
     ? JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))
     : {};
   const hooks = (settings.hooks && typeof settings.hooks === 'object') ? settings.hooks : {};
-  const groups = Array.isArray(hooks.UserPromptSubmit) ? hooks.UserPromptSubmit : [];
 
-  const cleaned = groups
-    .map(group => {
-      if (!group || typeof group !== 'object' || !Array.isArray(group.hooks)) return group;
-      return { ...group, hooks: group.hooks.filter(h => !isOwnHook(h)) };
-    })
-    .filter(group => !group || typeof group !== 'object'
-      || !Array.isArray(group.hooks) || group.hooks.length > 0);
-
-  const nextList = [...cleaned, { hooks: [hookEntry()] }];
-  const next = { ...settings, hooks: { ...hooks, UserPromptSubmit: nextList } };
+  const nextHooks = {
+    ...hooks,
+    UserPromptSubmit: mergeEvent(hooks.UserPromptSubmit, isOwnHook, hookEntry()),
+    PreToolUse: mergeEvent(hooks.PreToolUse, isOwnGuard, guardEntry(),
+      'Agent|Task|Workflow'),
+  };
+  const next = { ...settings, hooks: nextHooks };
   const before = fs.existsSync(SETTINGS_FILE) ? fs.readFileSync(SETTINGS_FILE, 'utf8') : '';
   const after = JSON.stringify(next, null, 2) + '\n';
   if (before === after) {
@@ -740,7 +787,7 @@ function mergeHook() {
     const backup = backupFile(SETTINGS_FILE, path.join(MANIFEST_DIR, 'backups', 'settings'));
     if (backup) log(`  备份 Qoder settings → ${backup}`);
   }
-  act(`合并 UserPromptSubmit Hook → ${SETTINGS_FILE}`, () => {
+  act(`合并 UserPromptSubmit + PreToolUse Hook → ${SETTINGS_FILE}`, () => {
     // 与 writeJson 一致：tmp + rename，避免中断/磁盘满截断用户全局配置。
     writeJson(SETTINGS_FILE, next);
   });
@@ -761,6 +808,8 @@ function install() {
   log(`开始部署 ${PLUGIN_NAME} 到 Qoder ...`);
   log(`源目录: ${PROJECT_ROOT}`);
   log(`Qoder 目录: ${QODER_DIR}${DRY_RUN ? '   [dry-run：不改动磁盘]' : ''}`);
+  const dirNote = qoderDirNote();
+  if (dirNote) log(dirNote);
   log('');
 
   const counts = preflight();
@@ -802,7 +851,7 @@ function install() {
     ...agentResult.conflicts,
   ];
 
-  log(`[5/5] UserPromptSubmit Hook → ${SETTINGS_FILE}`);
+  log(`[5/5] UserPromptSubmit + PreToolUse Hook → ${SETTINGS_FILE}`);
   const hook = mergeHook();
 
   // 部署后校验：技能目录不完整即抛错，不写部署清单（不留「已安装」假象）。
@@ -835,7 +884,7 @@ function install() {
   log(`   技能：${SKILL_DIR}`);
   log(`   命令：${COMMANDS_DIR}（/wf:triage、/wf:plan、/wf:check …）`);
   log(`   子代理：${AGENTS_DIR}`);
-  log(`   Hook：${SETTINGS_FILE} → UserPromptSubmit`);
+  log(`   Hook：${SETTINGS_FILE} → UserPromptSubmit + PreToolUse（派发守卫）`);
   if (removedAgents || removedCommands || removedVendorSkills) {
     log(`   清理陈旧：${removedAgents} 个子代理 / ${removedCommands} 个命令 / ` +
         `${removedVendorSkills} 个技能`);
@@ -865,26 +914,40 @@ function removeOwnHookFromSettings() {
     if (backup) log(`  损坏配置已备份：${backup}`);
     return { changed: false, error: err.message };
   }
-  if (!settings.hooks || !Array.isArray(settings.hooks.UserPromptSubmit)) {
+  if (!settings.hooks || typeof settings.hooks !== 'object') {
     return { changed: false };
   }
-  const before = settings.hooks.UserPromptSubmit;
-  const cleaned = before
+  const cleanEvent = (groups, isOwn) => (Array.isArray(groups) ? groups : [])
     .map(group => {
       if (!group || typeof group !== 'object' || !Array.isArray(group.hooks)) return group;
-      return { ...group, hooks: group.hooks.filter(h => !isOwnHook(h)) };
+      return { ...group, hooks: group.hooks.filter(h => !isOwn(h)) };
     })
     .filter(group => !group || typeof group !== 'object'
       || !Array.isArray(group.hooks) || group.hooks.length > 0);
-  if (cleaned.length === before.length
-      && JSON.stringify(cleaned) === JSON.stringify(before)) {
+
+  const nextHooks = { ...settings.hooks };
+  let changed = false;
+  const nextUps = cleanEvent(settings.hooks.UserPromptSubmit, isOwnHook);
+  if (JSON.stringify(nextUps) !== JSON.stringify(settings.hooks.UserPromptSubmit || [])) {
+    changed = true;
+  }
+  if (nextUps.length === 0) delete nextHooks.UserPromptSubmit;
+  else nextHooks.UserPromptSubmit = nextUps;
+
+  const nextPre = cleanEvent(settings.hooks.PreToolUse, isOwnGuard);
+  if (JSON.stringify(nextPre) !== JSON.stringify(settings.hooks.PreToolUse || [])) {
+    changed = true;
+  }
+  if (nextPre.length === 0) delete nextHooks.PreToolUse;
+  else nextHooks.PreToolUse = nextPre;
+
+  if (!changed) {
     return { changed: false, settings };
   }
-  const next = { ...settings, hooks: { ...settings.hooks, UserPromptSubmit: cleaned } };
-  if (cleaned.length === 0) delete next.hooks.UserPromptSubmit;
+  const next = { ...settings, hooks: nextHooks };
   const backup = backupFile(SETTINGS_FILE, path.join(MANIFEST_DIR, 'backups', 'settings'));
   if (backup) log(`  备份 Qoder settings → ${backup}`);
-  act(`移除 Qoder UserPromptSubmit Hook → ${SETTINGS_FILE}`, () => {
+  act(`移除 Qoder UserPromptSubmit + PreToolUse Hook → ${SETTINGS_FILE}`, () => {
     writeJson(SETTINGS_FILE, next);
   });
   return { changed: true, settings: next };
@@ -952,6 +1015,8 @@ function fallbackOwnedSkills() {
 function uninstall() {
   log(`开始从 Qoder 卸载 ${PLUGIN_NAME} ...`);
   log(`Qoder 目录: ${QODER_DIR}${DRY_RUN ? '   [dry-run：不改动磁盘]' : ''}`);
+  const dirNote = qoderDirNote();
+  if (dirNote) log(dirNote);
   const manifest = readJson(MANIFEST_FILE, {});
   const hasManifest = Boolean(manifest && manifest.version);
   if (!hasManifest) {
@@ -1048,10 +1113,13 @@ function uninstall() {
 function status() {
   const manifest = readJson(MANIFEST_FILE, {});
   const settings = readJson(SETTINGS_FILE, {});
-  const groups = settings && settings.hooks && Array.isArray(settings.hooks.UserPromptSubmit)
-    ? settings.hooks.UserPromptSubmit : [];
-  const hooks = groups.flatMap(g => (g && Array.isArray(g.hooks)) ? g.hooks : []);
-  const ownHooks = hooks.filter(isOwnHook);
+  const flat = (evt) => {
+    const groups = settings && settings.hooks && Array.isArray(settings.hooks[evt])
+      ? settings.hooks[evt] : [];
+    return groups.flatMap(g => (g && Array.isArray(g.hooks)) ? g.hooks : []);
+  };
+  const ownHooks = flat('UserPromptSubmit').filter(isOwnHook);
+  const ownGuards = flat('PreToolUse').filter(isOwnGuard);
   const agentCount = Array.isArray(manifest.agents)
     ? manifest.agents.filter(name => fs.existsSync(path.join(AGENTS_DIR, name))).length
     : (fs.existsSync(AGENTS_DIR)
@@ -1071,6 +1139,7 @@ function status() {
     commands: { path: COMMANDS_DIR, count: commandCount },
     agents: { path: AGENTS_DIR, count: agentCount },
     hook: { file: SETTINGS_FILE, present: ownHooks.length > 0, count: ownHooks.length },
+    guard: { file: SETTINGS_FILE, present: ownGuards.length > 0, count: ownGuards.length },
     manifest: manifest.version ? MANIFEST_FILE : null,
   };
 
@@ -1079,11 +1148,14 @@ function status() {
   } else {
     log('Qoder 专家体系状态');
     log(`  Qoder 目录：${QODER_DIR}`);
+    const dirNote = qoderDirNote();
+    if (dirNote) log(`  ${dirNote}`);
     log(`  已安装：${result.installed ? '是' : '否'}${result.version ? `（v${result.version}）` : ''}`);
     log(`  技能：${skillOk ? '存在' : '缺失'} — ${SKILL_DIR}`);
     log(`  命令：${commandCount} 个 — ${COMMANDS_DIR}`);
     log(`  子代理：${agentCount} 个 — ${AGENTS_DIR}`);
     log(`  路由 Hook：${ownHooks.length > 0 ? '已启用' : '未启用'} — ${SETTINGS_FILE}`);
+    log(`  派发守卫：${ownGuards.length > 0 ? '已启用' : '未启用'} — ${SETTINGS_FILE}`);
   }
   return result.installed ? 0 : 1;
 }
@@ -1096,6 +1168,10 @@ function main() {
     log('  node scripts/install-qoder.js --status        查看安装状态（--json 可选）');
     log('  node scripts/install-qoder.js --uninstall     仅移除本插件安装的 Qoder 内容');
     log('  node scripts/install-qoder.js --uninstall --purge  同时删除安装备份');
+    log('');
+    log('  Qoder 目录识别：QODER_HOME 优先；否则自动探测 ~/.qoder（国际版）或');
+    log('  ~/.qoder-cn（国内版）。两者并存且未设 QODER_HOME 时优先国际版，');
+    log('  要操作国内版请设置 QODER_HOME=~/.qoder-cn（安装与卸载一致）。');
     return 0;
   }
   if (STATUS) return status();

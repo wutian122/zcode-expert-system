@@ -15,6 +15,7 @@
     python -m pytest tests/test_dispatch_evidence.py -q
 """
 
+import json
 import os
 import shutil
 import sys
@@ -245,6 +246,97 @@ def test_general_purpose_implementer_fails_at_medium(proj):
     build(proj, dispatches=[gen, REV_LINE])
     rep, _ = run_medium(proj)
     assert item(rep, "S5.IMPLEMENTER_IS_EXPERT")["status"] == wc.FAIL
+
+
+# ---------------------------------------------------------------------------
+# M3 / audit D3：S5.DISPATCH_SUBAGENT_TYPE —— 全部 role 的 agent 白名单合规
+# ---------------------------------------------------------------------------
+
+def test_dispatch_subagent_type_orchestrator_fails(proj):
+    """analyst 派发行 agent 是主控自称 → 判 FAIL（只读分析不得由主控冒充）。"""
+    bad = dispatch_line("1", "analyst", "主控", "backend-architecture")
+    build(proj, dispatches=[IMPL_LINE, REV_LINE, bad])
+    rep, _ = run_medium(proj)
+    it = item(rep, "S5.DISPATCH_SUBAGENT_TYPE")
+    assert it["status"] == wc.FAIL, (it["status"], it["detail"])
+    assert it["reason"] == "missing:unregistered_subagent"
+
+
+def test_dispatch_subagent_type_general_purpose_medium_fails(proj):
+    """investigator 用 general-purpose（medium）→ FAIL。"""
+    bad = dispatch_line("1", "investigator", "general-purpose",
+                        "backend-architecture")
+    build(proj, dispatches=[IMPL_LINE, REV_LINE, bad])
+    rep, _ = run_medium(proj)
+    it = item(rep, "S5.DISPATCH_SUBAGENT_TYPE")
+    assert it["status"] == wc.FAIL, (it["status"], it["detail"])
+
+
+def test_dispatch_subagent_type_prefix_allowed(proj):
+    """带 `zcode-expert-system:` 前缀的限定名必须被视为同一专家（audit:438）。"""
+    good = dispatch_line("1", "analyst",
+                         "zcode-expert-system:%s" % IMPL_AGENT,
+                         "backend-architecture")
+    build(proj, dispatches=[IMPL_LINE, REV_LINE, good])
+    rep, _ = run_medium(proj)
+    it = item(rep, "S5.DISPATCH_SUBAGENT_TYPE")
+    assert it["status"] == wc.OK, (it["status"], it["detail"])
+
+
+def test_dispatch_subagent_type_manager_slug_allowed(proj):
+    """categories.json 的 manager slug 属于白名单，不得误杀（audit:430-431）。"""
+    mgr = dispatch_line("1", "analyst", "manager-backend-architecture",
+                        "backend-architecture")
+    build(proj, dispatches=[IMPL_LINE, REV_LINE, mgr])
+    rep, _ = run_medium(proj)
+    it = item(rep, "S5.DISPATCH_SUBAGENT_TYPE")
+    assert it["status"] == wc.OK, (it["status"], it["detail"])
+
+
+def test_dispatch_subagent_type_light_general_purpose_warns(proj):
+    """light 规模下 general-purpose 降为 WARN（audit:470）。"""
+    gen = dispatch_line("1", "implementer", "general-purpose",
+                        "backend-architecture")
+    build(proj, dispatches=[gen, REV_LINE], scale="轻量")
+    rep, _ = wc.run(change="demo", plan=PLAN_REL, scale="light",
+                    root=str(proj))
+    it = item(rep, "S5.DISPATCH_SUBAGENT_TYPE")
+    assert it["status"] == wc.WARN, (it["status"], it["detail"])
+    assert it["reason"] == "soft:general_purpose"
+
+
+def test_dispatch_subagent_type_no_rows_skips(proj):
+    """无合法派发行 → 该项 SKIP（不是缺陷）。"""
+    build(proj, dispatches=[])
+    rep, _ = run_medium(proj)
+    it = item(rep, "S5.DISPATCH_SUBAGENT_TYPE")
+    assert it["status"] == wc.SKIP, (it["status"], it["detail"])
+    assert it["reason"] == "inapplicable:no_dispatch_rows"
+
+
+def test_emit_evidence_writes_independent_file(proj, capsys):
+    """C 层：--emit-evidence 落盘独立证据片段，且不改写账本。"""
+    build(proj)
+    ledger_path = proj / WORKSPACE / "progress.md"
+    ledger_before = ledger_path.read_text(encoding="utf-8")
+
+    rc = wc.main(["--change", "demo", "--plan", PLAN_REL, "--scale", "medium",
+                  "--root", str(proj), "--emit-evidence", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    ev = data.get("evidence_path")
+    assert ev and os.path.isfile(ev), ev
+
+    payload = json.loads(Path(ev).read_text(encoding="utf-8"))
+    assert payload["schema_version"] == 1
+    assert payload["scale"] == "medium"
+    assert payload["verdict"] in ("pass", "fail")
+    assert payload["rc"] == rc
+    assert isinstance(payload["items"], list) and payload["items"]
+    for it in payload["items"]:
+        assert set(("id", "status", "reason", "detail")) <= set(it)
+
+    assert ledger_path.read_text(encoding="utf-8") == ledger_before, (
+        "证据片段不得双写账本（会打断哈希链）")
 
 
 # ---------------------------------------------------------------------------

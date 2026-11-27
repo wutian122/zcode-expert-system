@@ -21,6 +21,7 @@ ZCode Dev Workflow —— 规模轴分诊 + 状态机 + 派发计划
     python zcode_dev_workflow.py transition <from> <to>
 """
 
+import hashlib
 import io
 import json
 import os
@@ -51,6 +52,39 @@ def _qualified_subagent_type(expert_name):
     if os.environ.get("CLAUDE_PLUGIN_ROOT"):
         return "zcode-expert-system:%s" % expert_name
     return expert_name
+
+
+_EXPERT_ID_CACHE = {}
+
+
+def _expert_id_for(expert_name):
+    """按专家名反查 config/experts.json 的 id（懒加载 + 缓存）。
+
+    派发锚点以「实际派发的 agent 名」为准；reviewer 的专家与 domain 实施专家
+    不同，若沿用 domain.expert_id 会归因错误。查不到返回 None（不猜）。
+    """
+    if not expert_name:
+        return None
+    if "map" not in _EXPERT_ID_CACHE:
+        mapping = {}
+        try:
+            with io.open(os.path.join(BASE_DIR, "config", "experts.json"),
+                         "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            items = data.get("experts") if isinstance(data, dict) else data
+            for entry in (items or []):
+                if isinstance(entry, dict) and entry.get("name"):
+                    mapping[str(entry["name"]).strip()] = entry.get("id")
+        except (OSError, ValueError):
+            mapping = None
+        _EXPERT_ID_CACHE["map"] = mapping
+    mapping = _EXPERT_ID_CACHE["map"]
+    if not mapping:
+        return None
+    name = str(expert_name).strip()
+    if name.startswith("zcode-expert-system:"):
+        name = name.split(":", 1)[1]
+    return mapping.get(name)
 
 
 def _force_utf8_stdout():
@@ -860,13 +894,17 @@ def _route_domain(task_description, persist=True):
         }, None
 
 
-def _write_dispatch_artifact(plan, root=None):
-    """readonly 域路由成功时落盘 dispatch.json（裁决 2：文件级审计锚点）。
+def _write_dispatch_artifact(plan, role="analyst", dispatch=None, root=None):
+    """域路由成功后落盘 dispatch.json（裁决 2：文件级审计锚点）。
 
     位置：<项目根>/.superpowers/sdd/dispatch-<YYYYMMDD-HHMMSS+微秒>/dispatch.json
-    （时间戳带微秒——同秒并发任务不互覆）。内容固定十字段（design §6）。
-    只在「readonly + 域路由成功 + 专家已选」时写；conf=0 / 路由异常不写
-    （那两种情形的 blocking 已记录原因）。
+    （时间戳带微秒——同秒并发任务不互覆）。payload 含 A2 契约要求的十项必填
+    （task/scale/category/expert_name/expert_id/subagent_type/role/confidence/
+    selection_basis/generated_at），另含 display_name/display_label/degraded
+    供派发与守卫消费。
+    W1：按 role 分别落盘（analyst/implementer/reviewer），并累计到
+    domain.dispatch_artifacts——dispatch_artifact 保留最近一条以兼容旧消费方。
+    只在「域路由成功」的分支写；blocked/低置信度不写（不构成审计锚点）。
     M-3（修复轮 1）：payload 先于建目录构造——缺键异常不会留下半写目录。
     写盘失败不阻断派发计划生成——审计锚点不是派发前置条件，但留痕不静默。
 
@@ -874,21 +912,31 @@ def _write_dispatch_artifact(plan, root=None):
     兼容既有库调用。部署后安装目录可能只读或会被重装删除。
     """
     try:
+        d = dispatch or {}
+        name = d.get("display_name") or plan["domain"].get("expert_name")
+        if "plan_id" not in plan["domain"]:
+            seed = "%s|%s|%s" % (plan.get("task"), plan["scale"]["scale"],
+                                 plan["domain"].get("category") or "")
+            plan["domain"]["plan_id"] = hashlib.sha1(
+                seed.encode("utf-8")).hexdigest()[:12]
+        plan_id = plan["domain"]["plan_id"]
         payload = {
+            "plan_id": plan_id,
+            "dispatch_id": "%s:%s" % (plan_id, role),
             "task": plan["task"],
             "scale": plan["scale"]["scale"],
             "category": plan["domain"].get("category"),
-            "expert_name": plan["domain"].get("expert_name"),
-            "expert_id": plan["domain"].get("expert_id"),
-            "subagent_type": _qualified_subagent_type(
-                plan["domain"].get("expert_name")),
-            "display_name": plan["domain"].get("expert_name"),
-            "display_label": (
-                "专家：%s" % plan["domain"].get("expert_name")
-                if plan["domain"].get("expert_name") else "专家：未选定"),
-            "role": "analyst",
+            "expert_name": name,
+            "expert_id": (d.get("expert_id") or _expert_id_for(name)),
+            "subagent_type": (d.get("subagent_type")
+                              or _qualified_subagent_type(name)),
+            "display_name": name,
+            "display_label": (d.get("display_label")
+                              or ("专家：%s" % name if name else "专家：未选定")),
+            "role": role,
             "confidence": plan["domain"].get("confidence"),
             "selection_basis": plan["domain"].get("selection_basis"),
+            "degraded": bool(plan["domain"].get("degraded")),
             "generated_at": datetime.now().isoformat(),
         }
         project_root = os.path.abspath(root or os.getcwd())
@@ -904,7 +952,10 @@ def _write_dispatch_artifact(plan, root=None):
         path = os.path.join(dispatch_dir, "dispatch.json")
         with io.open(path, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
-        plan["domain"]["dispatch_artifact"] = os.path.relpath(path, project_root)
+        rel = os.path.relpath(path, project_root)
+        plan["domain"]["dispatch_artifact"] = rel
+        plan["domain"].setdefault("dispatch_artifacts", []).append(
+            {"role": role, "path": rel})
     except OSError as exc:
         plan["domain"]["dispatch_artifact_error"] = str(exc)
 
@@ -1106,7 +1157,7 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
             )
         elif expert_name:
             # 域路由成功 + 专家已选 → 派 analyst + 落盘 dispatch.json（裁决 2）
-            plan["dispatches"].append({
+            analyst_dispatch = {
                 "role": "analyst",
                 "subagent_type": _qualified_subagent_type(expert_name),
                 "display_name": expert_name,
@@ -1120,11 +1171,17 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
                         "任何文件或改变系统状态。结论按「现象→原因→影响→建议」四段式"
                         "并带 file:line/URL 证据；领域判断由 analyst 承担，"
                         "不得留待主控",
-            })
-            _write_dispatch_artifact(plan, root=root)
+            }
+            plan["dispatches"].append(analyst_dispatch)
+            _write_dispatch_artifact(plan, role="analyst",
+                                     dispatch=analyst_dispatch, root=root)
         elif not domain.get("degraded"):
             # 域路由正常但无专家（conf=0 或无匹配）→ blocking 两档文案（I6/#2）。
             # 不做机械闲聊判定：两档并存陈述，归类交主控按语境判断。
+            # M7：config/workflow.json degrade_policy 要求「路由异常与无专家两个
+            # 发射点都置 degraded=true」；此前只置 blocking 漏置 degraded，消费方
+            # 无法分辨「无专家」与「正常派发」。此处补齐第二个发射点。
+            domain["degraded"] = True
             # I-1（修复轮 1）：用 setdefault——路由异常（degraded）与语义精判
             # 待复核先行设置的 blocking 都不覆盖，不吞已有信息。
             # N-01：conf=0 时 domain.category 只是 DEFAULT_CATEGORY 兜底
@@ -1154,19 +1211,22 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
     )
     # Implementer
     if not low_conf_heuristic and implementer_type:
-        plan["dispatches"].append({
+        impl_dispatch = {
             "role": "implementer",
             "subagent_type": _qualified_subagent_type(implementer_type),
             "display_name": implementer_type,
             "display_label": f"专家：{implementer_type}",
             "prompt_prefix": _role_contract_prefix("implementer"),
             "note": "实施者禁止派子代理；不得超出 brief 范围",
-        })
+        }
+        plan["dispatches"].append(impl_dispatch)
+        _write_dispatch_artifact(plan, role="implementer",
+                                 dispatch=impl_dispatch, root=root)
     elif not low_conf_heuristic:
         # I1 降级统一：no-expert 是第二降级发射点，note 如实陈述——
         # general-purpose 只承接机械执行，领域结论禁由通用代理产出（不说谎话）
         domain["degraded"] = True
-        plan["dispatches"].append({
+        degraded_dispatch = {
             "role": "implementer",
             "subagent_type": "general-purpose",
             "display_name": "通用执行代理",
@@ -1176,7 +1236,11 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
                     "仅承接机械执行；领域结论禁由通用代理产出，"
                     "须澄清领域或指定专家后重新路由"
                     % domain.get("confidence"),
-        })
+        }
+        plan["dispatches"].append(degraded_dispatch)
+        # W1：降级派发也落盘审计锚点（degraded=true），供守卫读盘与事后对账。
+        _write_dispatch_artifact(plan, role="implementer",
+                                 dispatch=degraded_dispatch, root=root)
         # S6 终审修复（M-3）：no-expert 且 top_candidates 空（conf=0）时，
         # 语义精判段不会置 blocking——此处 setdefault 收口 R3 字面缺口
         # （degraded=true 必有 blocking；既有 blocking 不覆盖，与 I-1 同款口径）
@@ -1221,7 +1285,7 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
             implementer_type,
             has_git=has_git,
             implementer_category=domain.get("category"))
-        plan["dispatches"].append({
+        reviewer_dispatch = {
             "role": "reviewer",
             "subagent_type": _qualified_subagent_type(reviewer_type),
             "display_name": reviewer_type,
@@ -1230,7 +1294,10 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
             "independence_reason": independence_reason,
             "prompt_prefix": _role_contract_prefix("reviewer"),
             "note": "只给 brief/report/变更集三件；Do Not Trust the Report",
-        })
+        }
+        plan["dispatches"].append(reviewer_dispatch)
+        _write_dispatch_artifact(plan, role="reviewer",
+                                 dispatch=reviewer_dispatch, root=root)
 
     # Investigator：仅当存在并行取证需求
     plan["parallel"] = {

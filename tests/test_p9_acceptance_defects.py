@@ -178,6 +178,38 @@ def test_readonly_high_confidence_dispatches_analyst():
     assert analysts[0]['subagent_type'] != 'general-purpose'
 
 
+def test_readonly_no_expert_sets_degraded():
+    """M7：域路由正常但无专家时，readonly 分支必须置 degraded=true。
+
+    config/workflow.json degrade_policy 规定「路由异常与无专家两个发射点都置位」，
+    此前只置 blocking 漏置 degraded，消费方无法分辨「无专家」与「正常派发」。
+    """
+    fake = {
+        'category': 'business-support',
+        'manager_id': 'manager-business-support',
+        'expert_name': None,
+        'expert_id': None,
+        'confidence': 0.0,
+        'alternatives': [],
+        'semantic_selection_required': False,
+        'selection_basis': 'heuristic',
+        'routing_warning': None,
+        'top_candidates': [],
+    }
+    orig = W._route_domain
+    W._route_domain = lambda task, persist=True: (dict(fake), None)
+    try:
+        plan = W.build_dispatch_plan('分析一下这个模块的结构', files=2, root=ROOT)
+    finally:
+        W._route_domain = orig
+
+    assert plan['scale']['scale'] == 'readonly'
+    assert plan['domain'].get('degraded') is True, plan['domain']
+    assert plan['domain'].get('no_signal') is True, plan['domain']
+    assert plan.get('blocking'), '无专家必须置 blocking（degraded 三件套）'
+    assert not plan['domain'].get('dispatch_artifact'), '无专家不落盘审计锚点'
+
+
 # ---------------------------------------------------------------------------
 # P4：判平必须暴露
 # ---------------------------------------------------------------------------

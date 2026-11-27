@@ -504,3 +504,41 @@ def test_uninstall_preserves_user_agent_with_same_name(sandbox):
     assert user_agent.read_text(encoding="utf-8") == "USER OWNED AGENT\n", (
         "卸载删掉了用户接管的同名子代理")
     assert "保留用户版本" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# W2：PreToolUse 派发守卫的安装/卸载
+# ---------------------------------------------------------------------------
+
+def _guard_hooks(settings):
+    return [h
+            for g in settings.get("hooks", {}).get("PreToolUse", [])
+            for h in (g.get("hooks") or [])
+            if h.get("name") == "zcode-expert-system-dispatch-guard"]
+
+
+def test_install_merges_pretooluse_guard(sandbox):
+    """安装必须写入 PreToolUse 守卫（matcher 三工具），且保留用户 Stop 等配置。"""
+    env, home, qoder = sandbox
+    seed_settings(qoder)
+    proc = run_qoder(env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    settings = json.loads((qoder / "settings.json").read_text(encoding="utf-8"))
+    guards = _guard_hooks(settings)
+    assert guards, settings.get("hooks")
+    assert "guard-dispatch.mjs" in guards[0]["command"]
+    matchers = [g.get("matcher") for g in settings["hooks"]["PreToolUse"]]
+    assert "Agent|Task|Workflow" in matchers, matchers
+    assert "Stop" in settings["hooks"], "不得覆盖用户无关 hooks"
+
+
+def test_uninstall_removes_pretooluse_guard(sandbox):
+    """卸载必须移除本插件 PreToolUse 守卫，且保留用户无关 hooks。"""
+    env, home, qoder = sandbox
+    seed_settings(qoder)
+    assert run_qoder(env).returncode == 0
+    proc = run_qoder(env, "--uninstall")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    settings = json.loads((qoder / "settings.json").read_text(encoding="utf-8"))
+    assert not _guard_hooks(settings), "卸载残留 PreToolUse 守卫"
+    assert "Stop" in settings["hooks"], "卸载误删用户 Stop hook"

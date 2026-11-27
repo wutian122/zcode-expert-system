@@ -1,4 +1,4 @@
-# ZCode Expert System v3.2.6 - ZCode 专家体系
+# ZCode Expert System v3.2.7 - ZCode 专家体系
 
 [English](README.md) · **简体中文**
 
@@ -12,13 +12,25 @@
 |---|---|---|---|---|
 | ZCode | `.zcode-plugin/plugin.json` | `hooks/hooks.json`（`type: process`） | `~/.zcode/agents/` | `后端架构师`（中文裸名） |
 | Claude Code | `.claude-plugin/plugin.json` | `hooks/claude-hooks.json`（`type: command`） | 插件内 `agents/` | `zcode-expert-system:后端架构师`（限定名） |
-| Qoder Desktop | 用户级目录 + 部署清单 | `~/.qoder/settings.json` → `UserPromptSubmit` | `~/.qoder/agents/` | `后端架构师`（中文裸名） |
+| Qoder Desktop | 用户级目录 + 部署清单 | `~/.qoder/settings.json` → `UserPromptSubmit` + `PreToolUse` 守卫 | `~/.qoder/agents/` | `后端架构师`（中文裸名） |
+
+## 🆕 v3.2.7 更新要点
+
+- **派发守卫（`PreToolUse`）** 覆盖三宿主：`hooks/guard-dispatch.mjs` 拦截未注册的
+  `Agent`/`Task`/`Workflow` 派发（模式由 `ZES_GUARD_MODE` 控制，默认 `shadow`）。
+  三项 fail-closed 加固：mode 严格白名单（拼错即按 enforce）、Workflow 续跑
+  （`resumeFromRunId`）无法验证即拒绝、`general-purpose` 降级须同时具备
+  readonly/light 账本**与** CLI 机器锚点 `dispatch.json`（仅手写账本一律拒绝）。
+- **qoder-cn（`.qoder-cn`）适配**：安装器、上下文目录、守卫在缺 `QODER_HOME` 时
+  自动探测 `.qoder-cn`；安装菜单显示真实目录。
+- **证据与一致性**：`workflow_check.py --emit-evidence`、`S5.DISPATCH_SUBAGENT_TYPE`
+  （覆盖 analyst/investigator + manager slug + 前缀）、M7/M9 修复、全 role 派发锚点。
 
 ## 🏗️ 架构设计
 
 ### 系统概述
 
-ZCode Expert System v3.2.6 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
+ZCode Expert System v3.2.7 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
 
 | 轴 | 回答问题 | 实现 |
 |---|---|---|
@@ -278,6 +290,11 @@ Qoder
 用 `Space` 选中一个或多个目标，`Enter` 确认。非交互终端默认 ZCode + Claude Code；
 Qoder 需交互勾选，或脚本化使用 `--targets`：
 
+> **Qoder 国际版 vs 国内版**：安装器自动识别 `~/.qoder`（国际版）与 `~/.qoder-cn`（国内版）；
+> 宿主注入 `QODER_HOME` 时以其为准。若**两个目录并存**且未设 `QODER_HOME`，
+> 默认优先国际版 `~/.qoder`；要操作国内版，请设 `QODER_HOME=~/.qoder-cn`
+> （安装与卸载都遵循此规则）。
+
 ```bash
 zcode-expert-system install --targets zcode
 zcode-expert-system install --targets claude-code
@@ -311,13 +328,13 @@ node bin/cli.js uninstall   # 等价于 npx . uninstall
 |---|---|
 | ZCode | 插件缓存 + 技能（`~/.zcode/skills/zcode-expert-system`）+ 命令 + hooks + 363 个 Agent + 插件注册 + 图标 marketplace |
 | Claude Code | 本地 marketplace `zcode-local` → `claude plugin install` + 363 个 Agent（插件根 `agents/`） |
-| Qoder Desktop | 用户级 `~/.qoder/skills`、`~/.qoder/commands/wf`、`~/.qoder/agents`，并合并 `~/.qoder/settings.json` 的 `UserPromptSubmit` Hook |
+| Qoder Desktop | 用户级 `~/.qoder/skills`、`~/.qoder/commands/wf`、`~/.qoder/agents`，并合并 `~/.qoder/settings.json` 的 `UserPromptSubmit` 与 `PreToolUse` Hook |
 
 三平台部署都带齐同一套运行时组件：`scripts/workflow_check.py`（机械门禁核对，
 含 dispatch 派发证据门禁）、`config/categories.json`（32 类 description 画像）、
 `config/experts.json`、`config/workflow.json`、`templates/`、`references/`、
 `hooks/`、`SKILL.md` 与三个根级 Python 入口。Claude Code 额外带 `context/`、`bin/`；
-Qoder 额外合并 `UserPromptSubmit` Hook。
+Qoder 额外合并 `UserPromptSubmit` 与 `PreToolUse` 派发守卫 Hook。
 
 安装器在复制后会**校验部署副本**，缺任一运行时组件即非零退出——残件不会报「完成」：
 
@@ -415,6 +432,14 @@ Hook/注册信息：
 
 在任意受支持宿主会话（ZCode / Claude Code / Qoder Desktop）中直接下达专业任务——
 `UserPromptSubmit` 钩子会自动注入路由规则，技能按领域关键词触发。
+
+**派发守卫（`PreToolUse`）**：三宿主都注册了 `PreToolUse` 守卫
+（`hooks/guard-dispatch.mjs`），检查 `Agent`/`Task`/`Workflow` 调用，
+拦截 `subagent_type` 不在白名单内的派发（白名单 = `config/experts.json` ∪
+`config/categories.json` 的 manager；`general-purpose` 仅在 readonly/light 规模放行）。
+三种模式由 `ZES_GUARD_MODE` 控制：`shadow`（默认，只记账不拦）/ `enforce`
+（拒绝并 exit 2）/ `off`。`enforce` 下任何判定失败均 fail-closed。每次判定追加到
+`<宿主主目录>/expert-system/guard/guard-audit.jsonl`；**绝不读取 `tool_input.prompt`**。
 
 实际存在的入口：
 
@@ -540,11 +565,13 @@ zcode-expert-system/
 │   └── workflow-fusion-design.md       # 融合设计基线（为什么这样设计）
 ├── context/
 │   └── context-manager.py              # 上下文管理器（数据落 ~/.zcode/expert-system/context/）
-├── tests/                              # 回归测试（pytest，817 passed / 1 skipped）（801 基线 + 9 项三平台部署完整性守卫 + 7 项安装/卸载安全守卫）
+├── tests/                              # 回归测试（pytest，861 passed / 1 skipped）
 ├── hooks/
-│   ├── hooks.json                      # 钩子配置（ZCode 标准 schema）
-│   ├── claude-hooks.json               # 钩子配置（Claude Code 格式）
-│   └── prepend-global-rules-reminder.mjs  # 输入前注入触发规则
+│   ├── hooks.json                      # 钩子配置（ZCode：UserPromptSubmit + PreToolUse 守卫）
+│   ├── claude-hooks.json               # 钩子配置（Claude Code：UserPromptSubmit + PreToolUse 守卫）
+│   ├── qoder-hooks.json                # 钩子配置（Qoder：PreToolUse 守卫，exit 2 fail-closed）
+│   ├── prepend-global-rules-reminder.mjs  # 输入前注入触发规则
+│   └── guard-dispatch.mjs              # PreToolUse 派发守卫（shadow/enforce/off）
 └── agents/
     ├── manager-*.md                    # 32 个领域总经理定义
     └── expert-*.md                     # 331 位专家人格提示词
@@ -579,14 +606,14 @@ python -c "from zcode_expert_system import zcode_expert_system; print(zcode_expe
 python -m pytest tests/ -q   # 末行必须是 "passed"，0 failed
 ```
 
-期望基线：**817 passed, 1 skipped** —— 801 条是 v3.2.6 运行时基线
-（Claude 注册 + S1/P3 + 路由批次 1-4 + 派发门禁），另加 9 条三平台部署完整性
-守卫（workflow_check/categories 校验、marketplace 与 Qoder 技能组件、卸载对称性），
-再加 7 条安装/卸载安全守卫（`--zcode` 卸载保留含用户文件的备份、仅 `--purge`
-才删、无 `claude` CLI 时清理幽灵注册、Claude dry-run 预检且不报「安装完成」、
-`enabledPlugins` 缺失即 fail-closed）。
+期望基线：**861 passed, 1 skipped** —— 817（v3.2.6 运行时基线：Claude 注册 +
+S1/P3 + 路由批次 1-4 + 派发门禁 + 9 条部署完整性守卫 + 7 条安装/卸载安全守卫），
+再加 44 条派发强制力测试：W1（派发锚点覆盖面、analyst/investigator 真实性
+`S5.DISPATCH_SUBAGENT_TYPE`、`--emit-evidence`、M7/M9）、W2（`PreToolUse` 守卫
+`hooks/guard-dispatch.mjs`，含 mode 解析/Workflow 续跑/general-purpose 降级锚点三项
+fail-closed 加固，Qoder 安装/卸载）与 qoder-cn（`.qoder-cn`）部署适配。
 
-> 817 是**完整开发树**的验证基线。GitHub 运行时发布按你的口径只提交运行时文件，
+> 861 是**完整开发树**的验证基线。GitHub 运行时发布按你的口径只提交运行时文件，
 > 不新增/更新 `tests/` 与 `docs/`；因此只取运行时文件的 clone 不会复现这个数字。
 > 发布前已在完整开发树上本地跑过全量测试。
 
@@ -627,4 +654,4 @@ python -m pytest tests/ -q   # 末行必须是 "passed"，0 failed
 
 ---
 
-**ZCode Expert System v3.2.6** - 让 AI 专家协作更智能 🚀
+**ZCode Expert System v3.2.7** - 让 AI 专家协作更智能 🚀

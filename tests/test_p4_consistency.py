@@ -741,3 +741,34 @@ def test_seed_defect_verbs_are_hard_registered():
     seeds = ("变更", "改变", "搭建", "建设")
     missing = [v for v in seeds if v not in wf.WRITE_SIGNALS]
     assert not missing, "种子动词缺失（防复发锚被拔）：%s" % missing
+
+
+# ===========================================================================
+# M9：声明源与执行副本必须同键（evidence 契约 / 角色可派发性）
+# ===========================================================================
+
+def test_evidence_contract_matches_declared_scales():
+    """M9：config 声明规模与代码 P3_EVIDENCE_BY_SCALE 的键集必须一致。
+
+    P3_EVIDENCE_BY_SCALE 是「证据契约」的代码副本。规模键若在 config 增删而
+    副本不同步，声明源与执行即脱节（M9）。`$comment` 不是规模，排除。
+    """
+    wf_cfg = load_json("config/workflow.json")
+    cfg_scales = set(k for k in wf_cfg["scale"].keys() if not k.startswith("$"))
+    code_scales = set(wf.P3_EVIDENCE_BY_SCALE.keys())
+    assert cfg_scales == code_scales, (
+        "证据契约与声明规模不一致：仅 config %s / 仅代码 %s"
+        % (sorted(cfg_scales - code_scales), sorted(code_scales - cfg_scales)))
+
+
+def test_readonly_roles_are_dispatchable_in_config():
+    """M9：analyst/investigator 在 config.roles 必须可派发且只读。
+
+    只读分析靠这两个角色承接；若声明为非可派发，audit 的「所有任务派专家」
+    将无落点。
+    """
+    wf_cfg = load_json("config/workflow.json")
+    for role in ("analyst", "investigator"):
+        entry = wf_cfg["roles"].get(role) or {}
+        assert entry.get("dispatchable") is True, "%s 必须 dispatchable" % role
+        assert entry.get("read_only") is True, "%s 必须 read_only" % role
