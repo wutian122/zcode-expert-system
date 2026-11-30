@@ -1,5 +1,18 @@
 # zcode-expert-system 派发门禁审计：问题清单与解决方案
 
+> **状态注记（v3.2.8，2026-11）**：本文的拦截方案已按 `docs/guard-fix-plan-v2.md` 落地
+> （M1–M5）：A1 规模轴兜底、C3 stdin 形状 fail-closed、P1-2 审计断路器、HMAC v2 签名锚点
+> + 账本 `plan_id` 双链 + 24h TTL + 项目根边界、C7 宿主优先级、`--doctor` 诊断与
+> `mode.default` 注入均已实施并有测试覆盖。本文保留为**审计轨迹**，实现细节以
+> `guard-fix-plan-v2.md`（含 §4.2/§4.4 的 v2 实现注记）与源码为准；两者冲突时以后者为准。
+> `docs/guard-issues-and-fix-plan.md` 中「五项量化指标」无仓库内测试资产可复算，标注为不可复算。
+>
+> **终审轮 11 增补**：宿主判定改为显式（`ZES_GUARD_HOST` > 宿主 env > 宿主目录证据），
+> 空 `~/.qoder` 不再抢走判定；`--doctor` 首行 MOUNTED + 逐宿主 `MOUNTED[zcode|claude|qoder]`
+> 各读自己的证据；`mode.default` 取所有存在宿主的最严一档；`enforce` 前的
+> `PROBE=ok` 以 `guard-probe.jsonl` 的 `guard_version` 为准。回归见
+> `tests/test_review_round11_host_mount.py`。
+>
 > 审计对象：插件从主控到子代理的派发链路，包括 `Agent` / `Task` / `Workflow` 三类调用、会话账本与事后核对。
 >
 > 文档性质：审计与方案设计。本文不含修复动作，不替代实施 PR。
@@ -362,7 +375,7 @@ SDK 类型定义 `sdk-tools.d.ts:2868-2896` 中，`WorkflowInput` 含四个字�
 - `hookSpecificOutput` 三态：`permissionDecision` 为 `allow` / `deny` / `ask`，另有 `permissionDecisionReason`、`updatedInput`、`additionalContext`。
 - 插件随包发布支持：`hooks/hooks.json` + `${QODER_PLUGIN_ROOT}` 环境变量。实例见 `~/.qoder/plugins/cache/qoderapp-bundler/qoder-context/1.0.113.b4ed8a90/hooks/hooks.json`，该插件注册了 7 个事件。
 - 配置三层合并：`~/.qoder/settings.json` + `${project}/.qoder/settings.json` + `${project}/.qoder/settings.local.json`。
-- **qoder-cn 现况（v3.2.7）**：Qoder 国内版家目录为 `~/.qoder-cn`（宿主注入 `QODER_HOME` 时以其为准）。安装器 `resolveQoderDir`、`context/context-manager.py`、`hooks/guard-dispatch.mjs` 均已支持「无 `QODER_HOME` 时自动探测 `~/.qoder-cn`」；实测 `~/.qoder-cn/settings.json` 的 `UserPromptSubmit` 与 `PreToolUse` 均被加载执行（依据 `~/.qoder-cn/logs/.../qodercli.log` 的 `source="user"` 记录）。上文 `~/.qoder` 路径对国际版仍适用。
+- **qoder-cn 现况（v3.2.7 记录，v3.2.8 更新）**：Qoder 国内版家目录为 `~/.qoder-cn`（宿主注入 `QODER_HOME` 时以其为准）。安装器 `resolveQoderDir`、`context/context-manager.py`、`hooks/guard-dispatch.mjs` 均已支持「无 `QODER_HOME` 时自动探测 `~/.qoder-cn`」；实测 `~/.qoder-cn/settings.json` 的 `UserPromptSubmit` 与 `PreToolUse` 均被加载执行（依据 `~/.qoder-cn/logs/.../qodercli.log` 的 `source="user"` 记录）。上文 `~/.qoder` 路径对国际版仍适用。**v3.2.8 起守卫的目录优先级与安装器统一为「两目录并存优先 `~/.qoder`，否则 `~/.qoder-cn`」（C7）**——此前守卫优先 cn，会把审计写到安装器没碰的目录。
 - 最强承诺，官方原文：
 
 > Hook permission decisions have **higher priority** than permission modes — even in `bypass_permissions` mode, a PreToolUse hook returning `deny` will still block execution. This provides an unbypassable interception capability for organization-level security policies.
@@ -437,7 +450,7 @@ SDK 类型定义 `sdk-tools.d.ts:2868-2896` 中，`WorkflowInput` 含四个字�
 2. **绝不读 `tool_input.prompt`**。该字段承载用户原始输入，含凭据与个人数据的风险不可控。守卫只读 `subagent_type` 与 `script`。
 3. 白名单比对用集合精确匹配，不用正则拼接。专家名如 `SRE (站点可靠性工程师)` 含括号，最长 22 字符，无冒号；正则拼接会引入转义与边界问题。
 4. 同时接受带前缀与裸名两种形式。宿主注册名可带 `zcode-expert-system:` 前缀，账本里可写裸名，两种形态都视为同一专家。
-5. 保留 `general-purpose` 的受控降级通道。`zcode_dev_workflow.py`（仓库根 / 技能根）在域路由失败时故意产出该值并置 `degraded=True`；`scripts/workflow_check.py` 对 light 规模判 soft。守卫不能把这条合法降级路径一并堵死，否则路由失败时会逼出更隐蔽的绕过。
+5. **域路由无专家时 fail-closed（D8，2026-11-30 老板拍板）**：`zcode_dev_workflow.py`（仓库根 / 技能根）不再产出 `general-purpose` 降级锚点——无专家即置 `blocking`（`degraded=true` 三件套），既不派 `general-purpose`，也不落实施锚点。机械任务（纯格式转换/批量执行）由主控直接执行，`AGENTS.md` 已允许，不需要经由通用代理。因此守卫对 `general-purpose` 的判定没有「插件侧合法降级」这条豁免可依赖：`scripts/workflow_check.py` 对 light 规模的 soft 只是对**历史/手写派发行**的容忍，不是放行契约。守卫不能为一条已经不存在的降级路径留后门。
 
 ### 拒绝输出
 

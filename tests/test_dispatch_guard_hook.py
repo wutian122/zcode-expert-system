@@ -8,6 +8,7 @@ permissionDecision（audit §4.5）。方向①：白名单为主门，dispatch.
 
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +22,36 @@ pytestmark = pytest.mark.skipif(
     subprocess.run(["node", "--version"], capture_output=True).returncode != 0,
     reason="node 不可用",
 )
+
+
+@pytest.fixture(autouse=True)
+def isolate_host_config(tmp_path_factory, monkeypatch):
+    """把宿主用户级配置隔离到临时 HOME（修复轮 16 · P3-1）。
+
+    守卫的三态解析是「strictest 胜出」：除了 `ZES_GUARD_MODE`，还会读
+    `<hostHome>/expert-system/guard/mode.default`（installer_default）。开发机
+    真实 `~/.qoder-cn/.../mode.default=enforce` 时，所有 `ZES_GUARD_MODE=off`
+    的用例都被抬成 enforce 并写审计——本机 17 failed / 干净 HOME 97 passed。
+
+    这里把 HOME/USERPROFILE 指到临时目录，并清掉宿主注入的定位变量，
+    让本文件在任何机器上都读不到真实宿主配置。
+    """
+    home = tmp_path_factory.mktemp("guard-host-home")
+    for key, value in (
+        ("HOME", str(home)),
+        ("USERPROFILE", str(home)),
+        ("HOMEDRIVE", home.drive or "C:"),
+        ("HOMEPATH", str(home)[len(home.drive):] if home.drive else str(home)),
+    ):
+        monkeypatch.setenv(key, value)
+    for key in (
+        "QODER_HOME", "QODER_PRODUCT_ID",
+        "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR",
+        "ZCODE_PLUGIN_ROOT", "ZCODE_HOME",
+        "ZES_GUARD_HOST", "ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    return home
 
 
 def run_guard(payload, *, mode="enforce", cwd=None, log_dir=None):
@@ -50,21 +81,49 @@ def tool(name, tool_input, cwd=None):
     return payload
 
 
-def write_ledger(root, scale_cn):
+def write_ledger(root, scale_cn, plan_id=None):
+    """写账本。plan_id 缺失即「双链第①条件不成立」（M3，默认沿用旧写法）。"""
     d = root / ".superpowers" / "sdd" / "p"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "progress.md").write_text(
-        "# SDD ledger\n\n## Scale\n%s\n" % scale_cn, encoding="utf-8")
+    head = "# SDD ledger\n\n"
+    if plan_id:
+        head += "<!-- plan_id: %s -->\n\n" % plan_id
+    head += "## Scale\n%s\n" % scale_cn
+    (d / "progress.md").write_text(head, encoding="utf-8")
 
 
 def write_anchor(root, scale):
-    """写一个 CLI 形状的 dispatch.json 机器锚点（含 plan_id/dispatch_id/scale）。"""
+    """手写「CLI 形状」的三字段锚点——M3 起视为**无签名锚点**（D2 一刀切）。"""
     d = root / ".superpowers" / "sdd" / "dispatch-20260101-000000000001"
     d.mkdir(parents=True, exist_ok=True)
     (d / "dispatch.json").write_text(json.dumps({
         "plan_id": "abc123def456", "dispatch_id": "abc123def456:implementer",
         "scale": scale, "role": "implementer", "subagent_type": "general-purpose",
     }, ensure_ascii=False), encoding="utf-8")
+
+
+def write_signed_anchor(root, scale, task="重写支付模块的退款流程"):
+    """用被测 CLI 生成签名锚点，返回 plan_id（合法放行路径的唯一来源）。
+
+    收口轮 9：合法锚点一律是 canonical v2（含 project_hash 与 agent）。这里
+    显式断言，避免夹具悄悄退回 v1——所有 allow 场景必须走现行签名版本。
+    """
+    import zcode_dev_workflow as wf
+    plan = {"task": task, "scale": {"scale": scale},
+            "domain": {"category": "backend-architecture",
+                       "expert_name": "软件架构师", "confidence": 0.9,
+                       "selection_basis": "heuristic"}}
+    wf._write_dispatch_artifact(
+        plan, role="implementer",
+        dispatch={"subagent_type": "general-purpose",
+                  "display_name": "软件架构师"}, root=str(root))
+    assert plan["domain"].get("dispatch_artifact"), plan["domain"]
+    anchor = json.loads(
+        (root / plan["domain"]["dispatch_artifact"]).read_text(encoding="utf-8"))
+    assert anchor["sig_version"] == "v2", anchor.get("sig_version")
+    assert len(anchor["project_hash"]) == 64
+    assert anchor["agent"] == "general-purpose"
+    return plan["domain"]["plan_id"]
 
 
 # --- 白名单 -----------------------------------------------------------------
@@ -112,8 +171,9 @@ def test_orchestrator_self_dispatch_denies(tmp_path):
 # --- general-purpose 受控降级 ----------------------------------------------
 
 def test_general_purpose_light_allows(tmp_path):
-    write_ledger(tmp_path, "轻量")
-    write_anchor(tmp_path, "light")
+    """M3：light 放行需「签名锚点 + 账本 plan_id 行 + 同根」（四条件）。"""
+    plan_id = write_signed_anchor(tmp_path, "light")
+    write_ledger(tmp_path, "轻量", plan_id=plan_id)
     rc, decision, _ = run_guard(
         tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
         cwd=tmp_path, log_dir=tmp_path / "log")
@@ -121,12 +181,26 @@ def test_general_purpose_light_allows(tmp_path):
 
 
 def test_general_purpose_readonly_allows(tmp_path):
-    write_ledger(tmp_path, "只读")
-    write_anchor(tmp_path, "readonly")
+    plan_id = write_signed_anchor(tmp_path, "readonly")
+    write_ledger(tmp_path, "只读", plan_id=plan_id)
     rc, decision, _ = run_guard(
         tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
         cwd=tmp_path, log_dir=tmp_path / "log")
     assert rc == 0 and decision is None
+
+
+def test_handwritten_anchor_without_signature_denies(tmp_path):
+    """M3/D2：手写三字段锚点（无 signature/sig_version）**等于无锚点**。
+
+    这是旧实现最典型的伪造链路：写一份账本 + 三行 JSON 即可放行
+    general-purpose。签名上线后该链路失效（旧锚点重跑 plan 即恢复）。
+    """
+    write_ledger(tmp_path, "只读", plan_id="abc123def456")
+    write_anchor(tmp_path, "readonly")
+    rc, decision, out = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 2 and decision == "deny", out
 
 
 def test_general_purpose_ledger_only_without_anchor_denies(tmp_path):
@@ -328,3 +402,531 @@ def test_audit_record_fields(tmp_path):
         assert key in rec, key
     assert rec["decision"] == "deny"
     assert rec["reason_code"] == "unregistered_subagent"
+
+
+# ===========================================================================
+# M2 · C3：空/空白/坏包 stdin 不得 fail-open（形状判定四分类）
+# ===========================================================================
+
+def invoke(stdin_bytes, *, mode=None, cwd=None, log_dir=None, tmp=None,
+           prepare_tmp=True):
+    """直接注入原始 stdin 字节，取回进程对象（含 stderr）与 permissionDecision。
+
+    prepare_tmp=False 用于「TMP 指向普通文件的子路径」这类故意不可写的落点。
+    """
+    env = dict(os.environ)
+    env.pop("ZES_GUARD_LOG_DIR", None)
+    if mode is not None:
+        env["ZES_GUARD_MODE"] = mode
+    if log_dir is not None:
+        env["ZES_GUARD_LOG_DIR"] = str(log_dir)
+    if tmp is not None:
+        tmpdir = Path(tmp)
+        if prepare_tmp:
+            tmpdir.mkdir(parents=True, exist_ok=True)
+        for k in ("TMPDIR", "TMP", "TEMP"):
+            env[k] = str(tmpdir)
+    p = subprocess.run(["node", str(GUARD)], input=stdin_bytes,
+                       capture_output=True, cwd=str(cwd) if cwd else None,
+                       env=env, timeout=60)
+    decision = None
+    if p.stdout.strip():
+        try:
+            decision = json.loads(p.stdout.decode("utf-8"))[
+                "hookSpecificOutput"]["permissionDecision"]
+        except Exception:
+            decision = None
+    return p, decision
+
+
+def read_audit(log_dir):
+    path = Path(log_dir) / "guard-audit.jsonl"
+    return [json.loads(line) for line in
+            path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+# stdin 形状样本 → 期望 input_shape（设计 §3.2）
+SHAPE_CASES = [
+    (b"", "empty"),
+    (b"   \n\t\r\n ", "empty"),
+    (b"not-json", "unparsable"),
+    (b"{", "unparsable"),
+    (b"null", "non_object"),
+    (b"[1,2,3]", "non_object"),
+    (b"42", "non_object"),
+    (b'"just-a-string"', "non_object"),
+    (b'{"hook_event_name":"PreToolUse"}', "missing_tool_name"),
+    (b'{"tool_name":""}', "missing_tool_name"),
+    # 收口轮 7 · P2-3：tool_name 必须是**非空字符串**才进形状判定
+    (b'{"tool_name":"   "}', "missing_tool_name"),
+    (b'{"tool_name":123}', "missing_tool_name"),
+    (b'{"tool_name":true}', "missing_tool_name"),
+    (b'{"tool_name":["Agent"]}', "missing_tool_name"),
+    (b'{"tool_name":{"name":"Agent"}}', "missing_tool_name"),
+]
+
+
+@pytest.mark.parametrize("stdin_bytes,shape", SHAPE_CASES)
+def test_stdin_shape_enforce_denies(tmp_path, stdin_bytes, shape):
+    """enforce：四种畸形形状一律 deny(rc=2)，审计记 input_shape/stdin_len。"""
+    log_dir = tmp_path / "log"
+    p, decision = invoke(stdin_bytes, mode="enforce", cwd=tmp_path,
+                         log_dir=log_dir, tmp=tmp_path / "tmp")
+    assert p.returncode == 2, p.stderr
+    assert decision == "deny"
+    rec = read_audit(log_dir)[-1]
+    assert rec["reason_code"] == "unparsable_stdin"
+    assert rec["input_shape"] == shape
+    assert rec["stdin_len"] == len(stdin_bytes)
+    assert rec["decision"] == "deny"
+
+
+@pytest.mark.parametrize("stdin_bytes,shape", SHAPE_CASES)
+def test_stdin_shape_shadow_records_only(tmp_path, stdin_bytes, shape):
+    """shadow：只记 shadow_would_deny，绝不阻断。"""
+    log_dir = tmp_path / "log"
+    p, decision = invoke(stdin_bytes, mode="shadow", cwd=tmp_path,
+                         log_dir=log_dir, tmp=tmp_path / "tmp")
+    assert p.returncode == 0
+    assert decision is None
+    rec = read_audit(log_dir)[-1]
+    assert rec["decision"] == "shadow_would_deny"
+    assert rec["reason_code"] == "unparsable_stdin"
+    assert rec["input_shape"] == shape
+
+
+@pytest.mark.parametrize("stdin_bytes,shape", SHAPE_CASES)
+def test_stdin_shape_off_returns(tmp_path, stdin_bytes, shape):
+    """off：老板显式关掉 → 直接 return，零审计零阻断。"""
+    log_dir = tmp_path / "log"
+    p, decision = invoke(stdin_bytes, mode="off", cwd=tmp_path,
+                         log_dir=log_dir, tmp=tmp_path / "tmp")
+    assert p.returncode == 0
+    assert decision is None
+    assert not (log_dir / "guard-audit.jsonl").exists()
+
+
+def test_stdin_body_never_recorded(tmp_path):
+    """畸形包正文（可能含凭据）绝不进审计/侧车，只记形状与长度。"""
+    body = b'{"hook_event_name":"PreToolUse","api_key":"S3CRET-TOKEN-XYZ"}'
+    log_dir = tmp_path / "log"
+    p, decision = invoke(body, mode="enforce", cwd=tmp_path,
+                         log_dir=log_dir, tmp=tmp_path / "tmp")
+    assert p.returncode == 2 and decision == "deny"
+    raw = (log_dir / "guard-audit.jsonl").read_text(encoding="utf-8")
+    assert "S3CRET-TOKEN-XYZ" not in raw
+    assert "api_key" not in raw
+    rec = json.loads(raw.splitlines()[-1])
+    assert rec["input_shape"] == "missing_tool_name"
+    assert rec["stdin_len"] == len(body)
+
+
+def test_normal_dispatch_row_records_shape_ok(tmp_path):
+    """形状健全的正常派发行也带 input_shape=ok / stdin_len。"""
+    log_dir = tmp_path / "log"
+    payload = json.dumps(tool("Task", {"subagent_type": "幽灵专家"},
+                              tmp_path)).encode("utf-8")
+    p, decision = invoke(payload, mode="enforce", cwd=tmp_path, log_dir=log_dir)
+    assert p.returncode == 2 and decision == "deny"
+    rec = read_audit(log_dir)[-1]
+    assert rec["input_shape"] == "ok"
+    assert rec["stdin_len"] == len(payload)
+
+
+def test_non_dispatch_tool_with_wellformed_shape_still_zero_read(tmp_path):
+    """形状健全但非派发工具：仍 rc=0 且零审计（既有契约不回归）。"""
+    log_dir = tmp_path / "log"
+    payload = json.dumps(tool("Bash", {"command": "ls"}, tmp_path)).encode()
+    p, decision = invoke(payload, mode="enforce", cwd=tmp_path, log_dir=log_dir)
+    assert p.returncode == 0
+    assert decision is None
+    assert not (log_dir / "guard-audit.jsonl").exists()
+
+
+# ===========================================================================
+# M2 · P1-2：审计静默黑洞 + enforce 连续失败断路器（N=3）
+# ===========================================================================
+
+def blocked_log_dir(tmp_path):
+    """用普通文件充当 ZES_GUARD_LOG_DIR → 主审计必写失败。"""
+    blocker = tmp_path / "guard-log-as-file"
+    blocker.write_text("not a directory", encoding="utf-8")
+    return blocker
+
+
+def sidecar_rows(tmp):
+    base = Path(tmp) / "zes-guard-sidecar"
+    rows = []
+    for f in sorted(base.glob("audit-sidecar-*.jsonl")):
+        rows.extend(json.loads(line) for line in
+                    f.read_text(encoding="utf-8").splitlines() if line.strip())
+    return rows
+
+
+def allow_payload(tmp_path):
+    return json.dumps(tool("Task", {"subagent_type": "软件架构师"},
+                           tmp_path)).encode("utf-8")
+
+
+def test_audit_failure_writes_sidecar(tmp_path):
+    """主审计写失败 → 侧车落在 os.tmpdir()/zes-guard-sidecar/，内容完整。"""
+    tmp = tmp_path / "tmp"
+    p, decision = invoke(
+        json.dumps(tool("Task", {"subagent_type": "幽灵专家"}, tmp_path)).encode(),
+        mode="enforce", cwd=tmp_path, log_dir=blocked_log_dir(tmp_path), tmp=tmp)
+    assert p.returncode == 2 and decision == "deny"
+    rows = sidecar_rows(tmp)
+    assert rows, "侧车未写出"
+    rec = rows[-1]
+    assert rec["reason_code"] == "unregistered_subagent"
+    assert rec["decision"] == "deny"
+    assert rec["tool_name"] == "Task"
+
+
+def test_audit_failure_stderr_warning(tmp_path):
+    """主审计写失败必须 stderr 单行告警（不再静默黑洞）。"""
+    tmp = tmp_path / "tmp"
+    p, _ = invoke(
+        json.dumps(tool("Task", {"subagent_type": "幽灵专家"}, tmp_path)).encode(),
+        mode="enforce", cwd=tmp_path, log_dir=blocked_log_dir(tmp_path), tmp=tmp)
+    err = p.stderr.decode("utf-8", "replace")
+    assert err.strip(), "审计失败未告警"
+    assert "zes-guard: audit write failed:" in err
+    assert err.strip().count("\n") == 0, err   # 单行
+
+
+def test_enforce_breaker_after_3_failures(tmp_path):
+    """连续 3 次审计失败 → 第 3 次 deny(audit_unavailable)，即便派发本身合规。"""
+    tmp = tmp_path / "tmp"
+    blocker = blocked_log_dir(tmp_path)
+    payload = allow_payload(tmp_path)
+    results = []
+    for _ in range(3):
+        p, decision = invoke(payload, mode="enforce", cwd=tmp_path,
+                             log_dir=blocker, tmp=tmp)
+        results.append((p.returncode, decision))
+    assert results[0] == (0, None), results      # 第 1、2 次仍放行
+    assert results[1] == (0, None), results
+    assert results[2][0] == 2 and results[2][1] == "deny", results
+
+    counter = json.loads((Path(tmp) / "zes-guard-sidecar" /
+                          "guard-audit-failures.json").read_text(encoding="utf-8"))
+    assert counter["consecutive"] >= 3
+    assert counter["last_error"]
+    rows = sidecar_rows(tmp)
+    assert any(r["reason_code"] == "audit_unavailable" for r in rows), rows
+
+
+def test_breaker_resets_on_success(tmp_path):
+    """任一次主审计写成功即清零，断路器不再误触。"""
+    tmp = tmp_path / "tmp"
+    blocker = blocked_log_dir(tmp_path)
+    payload = allow_payload(tmp_path)
+    for _ in range(2):        # 两次失败：计数到 2，尚未断路器
+        p, _ = invoke(payload, mode="enforce", cwd=tmp_path,
+                      log_dir=blocker, tmp=tmp)
+        assert p.returncode == 0, p.stderr
+
+    ok_dir = tmp_path / "log-ok"          # 一次成功 → 清零
+    p, _ = invoke(payload, mode="enforce", cwd=tmp_path,
+                  log_dir=ok_dir, tmp=tmp)
+    assert p.returncode == 0
+    counter = json.loads((Path(tmp) / "zes-guard-sidecar" /
+                          "guard-audit-failures.json").read_text(encoding="utf-8"))
+    assert counter["consecutive"] == 0
+
+    for _ in range(2):        # 清零后再两次失败：仍不得断路器
+        p, _ = invoke(payload, mode="enforce", cwd=tmp_path,
+                      log_dir=blocker, tmp=tmp)
+        assert p.returncode == 0, p.stderr
+
+
+def test_shadow_never_breaker_denies(tmp_path):
+    """shadow 下审计再怎么失败也不得 deny（断路器仅 enforce）。"""
+    tmp = tmp_path / "tmp"
+    blocker = blocked_log_dir(tmp_path)
+    payload = allow_payload(tmp_path)
+    for _ in range(5):
+        p, decision = invoke(payload, mode="shadow", cwd=tmp_path,
+                             log_dir=blocker, tmp=tmp)
+        assert p.returncode == 0 and decision is None, p.stderr
+
+
+def test_audit_dir_source_and_mode_source(tmp_path):
+    """审计行可追溯：audit_dir_source=env / mode_source=host_env|builtin_shadow。"""
+    log_dir = tmp_path / "log"
+    run_guard(tool("Task", {"subagent_type": "幽灵专家"}, tmp_path),
+              cwd=tmp_path, log_dir=log_dir)
+    rec = read_audit(log_dir)[-1]
+    assert rec["audit_dir_source"] == "env"
+    assert rec["mode_source"] == "host_env"
+    assert rec["mode"] == "enforce"
+
+    env = dict(os.environ)
+    env.pop("ZES_GUARD_MODE", None)
+    env["ZES_GUARD_LOG_DIR"] = str(tmp_path / "log2")
+    p = subprocess.run(
+        ["node", str(GUARD)],
+        input=json.dumps(tool("Task", {"subagent_type": "幽灵专家"},
+                              tmp_path)).encode(),
+        capture_output=True, cwd=str(tmp_path), env=env, timeout=60)
+    assert p.returncode == 0          # 默认 shadow 不变
+    rec2 = read_audit(tmp_path / "log2")[-1]
+    assert rec2["mode"] == "shadow"
+    assert rec2["mode_source"] == "builtin_shadow"
+
+
+# ===========================================================================
+# M2 收口轮 7 · P2-1：双落点不可写不得 fail-open（enforce 立即 deny）
+# ===========================================================================
+
+def dual_unwritable(tmp_path):
+    """ZES_GUARD_LOG_DIR 是普通文件，TMP 指向它的子路径 → 主审计/侧车/失败状态全不可写。"""
+    blocker = blocked_log_dir(tmp_path)
+    return blocker, blocker / "tmp"
+
+
+def stderr_lines(p):
+    return [ln for ln in p.stderr.decode("utf-8", "replace").splitlines() if ln.strip()]
+
+
+def test_dual_unwritable_enforce_denies_on_first_call(tmp_path):
+    """P2-1：审计失败且失败状态无法持久化 → enforce 首次即 deny(audit_unavailable)。
+
+    选择「第 1 次就拒绝」而非「允许一次再拒绝」：计数落不了盘，任何「先放行」
+    都等于把断路器永久关掉（fail-open）。
+    """
+    blocker, tmp = dual_unwritable(tmp_path)
+    payload = allow_payload(tmp_path)
+    for i in range(3):
+        p, decision = invoke(payload, mode="enforce", cwd=tmp_path,
+                             log_dir=blocker, tmp=tmp, prepare_tmp=False)
+        assert p.returncode == 2 and decision == "deny", (i, p.stderr)
+        reason = json.loads(p.stdout.decode("utf-8"))[
+            "hookSpecificOutput"]["permissionDecisionReason"]
+        assert "无法持久化" in reason, reason
+        errs = stderr_lines(p)
+        assert len(errs) == 1, errs                       # 单次调用 stderr 至多 1 行
+        assert "failure state not persistable" in errs[0]
+        assert "attempts 2" in errs[0]                    # 主审计重试恰 1 次
+
+
+def test_dual_unwritable_shadow_warns_but_allows(tmp_path):
+    """P2-1：shadow 下同一场景只 stderr 告警，绝不阻断。"""
+    blocker, tmp = dual_unwritable(tmp_path)
+    p, decision = invoke(allow_payload(tmp_path), mode="shadow", cwd=tmp_path,
+                         log_dir=blocker, tmp=tmp, prepare_tmp=False)
+    assert p.returncode == 0 and decision is None, p.stderr
+    errs = stderr_lines(p)
+    assert len(errs) == 1, errs
+    assert "audit write failed" in errs[0]
+    assert "enforce deny" not in errs[0]
+
+
+# ===========================================================================
+# M2 收口轮 7 · P2-5：重试次数与失败状态可观测
+# ===========================================================================
+
+def test_main_audit_retried_exactly_once(tmp_path):
+    """主审计失败重试恰 1 次（共 2 次尝试），stderr 与失败状态均可观测。"""
+    tmp = tmp_path / "tmp"
+    p, decision = invoke(
+        json.dumps(tool("Task", {"subagent_type": "幽灵专家"}, tmp_path)).encode(),
+        mode="enforce", cwd=tmp_path, log_dir=blocked_log_dir(tmp_path), tmp=tmp)
+    assert p.returncode == 2 and decision == "deny"
+    errs = stderr_lines(p)
+    assert len(errs) == 1 and "attempts 2" in errs[0], errs
+    counter = json.loads((Path(tmp) / "zes-guard-sidecar" /
+                          "guard-audit-failures.json").read_text(encoding="utf-8"))
+    assert counter["last_attempts"] == 2           # attempts-1 == 1 次重试
+    assert counter["consecutive"] == 1
+    assert counter["last_error"]
+
+
+def test_failure_state_unwritable_enforce_denies(tmp_path):
+    """P2-5：侧车审计可写、但计数文件不可写 → 失败状态无法持久化 → enforce 立即 deny。
+
+    构造：计数文件位置被一个**目录**占住（writeFileSync 必 EISDIR），而
+    audit-sidecar-*.jsonl 仍可正常落盘。
+    """
+    tmp = tmp_path / "tmp"
+    sidecar = tmp / "zes-guard-sidecar"
+    sidecar.mkdir(parents=True)
+    (sidecar / "guard-audit-failures.json").mkdir()      # 占位成目录
+    blocker = blocked_log_dir(tmp_path)
+    for _ in range(2):
+        p, decision = invoke(allow_payload(tmp_path), mode="enforce",
+                             cwd=tmp_path, log_dir=blocker, tmp=tmp)
+        assert p.returncode == 2 and decision == "deny", p.stderr
+        errs = stderr_lines(p)
+        assert len(errs) == 1 and "not persistable" in errs[0], errs
+    rows = sidecar_rows(tmp)
+    assert rows and all(r["reason_code"] == "audit_unavailable" for r in rows), rows
+
+
+# ===========================================================================
+# M2 收口轮 7 · P2-4：断路器单行输出（不先写 allow 行再写 deny 行）
+# ===========================================================================
+
+def test_breaker_transition_writes_one_row_and_one_stderr_line(tmp_path):
+    """第 3 次（断路器触发）只落 1 行审计、只出 1 行 stderr。"""
+    tmp = tmp_path / "tmp"
+    blocker = blocked_log_dir(tmp_path)
+    payload = allow_payload(tmp_path)
+    for _ in range(3):
+        p, decision = invoke(payload, mode="enforce", cwd=tmp_path,
+                             log_dir=blocker, tmp=tmp)
+        assert len(stderr_lines(p)) <= 1, p.stderr
+    rows = sidecar_rows(tmp)
+    assert len(rows) == 3, rows                       # 每次调用恰 1 行，无重复补写
+    assert rows[0]["reason_code"].startswith("whitelist"), rows[0]
+    assert rows[1]["reason_code"].startswith("whitelist"), rows[1]
+    assert rows[2]["reason_code"] == "audit_unavailable", rows[2]
+
+
+# ===========================================================================
+# M2 收口轮 7 · P2-3：tool_name 为非空字符串才进形状判定
+# ===========================================================================
+
+def test_tool_name_must_be_nonempty_string(tmp_path):
+    """数字/布尔/数组/对象/纯空白 tool_name → missing_tool_name，enforce deny。"""
+    for name in (123, 0, True, False, ["Agent"], {"name": "Agent"}, "   "):
+        payload = json.dumps({"hook_event_name": "PreToolUse",
+                              "tool_name": name,
+                              "tool_input": {"subagent_type": "软件架构师"}}).encode()
+        p, decision = invoke(payload, mode="enforce", cwd=tmp_path,
+                             log_dir=tmp_path / "log", tmp=tmp_path / "tmp")
+        assert p.returncode == 2 and decision == "deny", name
+        rec = read_audit(tmp_path / "log")[-1]
+        assert rec["reason_code"] == "unparsable_stdin"
+        assert rec["input_shape"] == "missing_tool_name"
+
+
+def test_agent_tool_name_shape_ok_no_regression(tmp_path):
+    """{"tool_name":"Agent"} 仍是 ok 形状并走白名单（既有用例不回归）。"""
+    payload = json.dumps(tool("Agent", {"subagent_type": "manager-backend-architecture"},
+                              tmp_path)).encode()
+    p, decision = invoke(payload, mode="enforce", cwd=tmp_path,
+                         log_dir=tmp_path / "log")
+    assert p.returncode == 0 and decision is None
+    rec = read_audit(tmp_path / "log")[-1]
+    assert rec["input_shape"] == "ok" and rec["tool_name"] == "Agent"
+
+
+# ===========================================================================
+# M2 收口轮 8 · P1-1：计数读/写落点不一致 → 陈旧只读落点压死断路器
+# ===========================================================================
+
+def locked_failure_log_dir(tmp_path, seed=0):
+    """构造「主审计必失败 + 已有只读（模拟被锁）计数文件」。
+
+    guard-audit.jsonl 被**目录**占位 → appendFileSync 必失败；同目录预置一个
+    **只读** guard-audit-failures.json（旧版本/外部进程留下）→ 新计数只能回落
+    TMP。若读取只认主目录这一份，计数永远停在 seed+1 < 3 → enforce 永久 fail-open。
+    """
+    d = tmp_path / "log-locked"
+    d.mkdir()
+    (d / "guard-audit.jsonl").mkdir()
+    state = d / "guard-audit-failures.json"
+    state.write_text(json.dumps({"consecutive": seed}), encoding="utf-8")
+    os.chmod(state, stat.S_IREAD)          # 只读 → 覆盖失败
+    return d, state
+
+
+def sidecar_rows_in(base):
+    rows = []
+    for f in sorted(Path(base).glob("audit-sidecar-*.jsonl")):
+        rows.extend(json.loads(line) for line in
+                    f.read_text(encoding="utf-8").splitlines() if line.strip())
+    return rows
+
+
+def test_stale_locked_counter_does_not_disable_breaker(tmp_path):
+    """复现（seed=0）：连跑 4 次，第 3 次起必 deny(audit_unavailable)。
+
+    修前：读先命中陈旧只读文件（consecutive=0）→ 每次都是 0+1，计数器永远到不了
+    3，enforce 全程 rc=0，等于断路器失效。修法：所有候选落点取 max(consecutive)。
+    """
+    tmp = tmp_path / "tmp"
+    log_dir, _ = locked_failure_log_dir(tmp_path, seed=0)
+    payload = allow_payload(tmp_path)
+    results = []
+    for _ in range(4):
+        p, decision = invoke(payload, mode="enforce", cwd=tmp_path,
+                             log_dir=log_dir, tmp=tmp)
+        results.append((p.returncode, decision))
+    assert results[0] == (0, None), results
+    assert results[1] == (0, None), results
+    assert results[2][0] == 2 and results[2][1] == "deny", results
+    assert results[3] == (2, "deny"), results
+    counter = json.loads((Path(tmp) / "zes-guard-sidecar" /
+                          "guard-audit-failures.json").read_text(encoding="utf-8"))
+    assert counter["consecutive"] >= 3, counter
+    rows = sidecar_rows_in(log_dir) + sidecar_rows(tmp)   # 侧车先落同目录（可写）
+    assert any(r["reason_code"] == "audit_unavailable" for r in rows), rows
+
+
+def test_stale_counter_above_threshold_recovers_after_success(tmp_path):
+    """反向（seed=2）：让主审计成功一次后必须恢复，不再永久 rc=2。
+
+    陈旧落点用「只读 + 打开句柄」模拟被锁（只读挡覆盖 EPERM、句柄挡删除 EBUSY），
+    保证它在失败期间一直存活。修前：成功清零写不进旧落点、也不清理它 → 之后每次
+    失败都读到 2，2+1=3 永久 deny。修后：取 max 定位到 TMP 清零，并删掉旧落点。
+    """
+    tmp = tmp_path / "tmp"
+    log_dir, state = locked_failure_log_dir(tmp_path, seed=2)
+    payload = allow_payload(tmp_path)
+    with open(state, "rb"):                     # 句柄占用 → 进程内写/删均失败
+        p, decision = invoke(payload, mode="enforce", cwd=tmp_path,
+                             log_dir=log_dir, tmp=tmp)
+        assert p.returncode == 2 and decision == "deny", p.stderr   # 2 → 3 即断路器
+        assert state.exists(), "陈旧落点应被锁住（构造无效）"
+
+    (log_dir / "guard-audit.jsonl").rmdir()      # 主审计恢复可写 → 成功一次
+    p, _ = invoke(payload, mode="enforce", cwd=tmp_path, log_dir=log_dir, tmp=tmp)
+    assert p.returncode == 0, p.stderr
+    assert not state.exists(), "陈旧计数落点未清理（取 max 会被它压住）"
+
+    for _ in range(2):                           # 清零后再两次失败：不得断路器
+        blocker = log_dir / "guard-audit.jsonl"
+        if blocker.is_file():
+            blocker.unlink()                     # 成功那轮把占位目录换成了审计文件
+        if not blocker.exists():
+            blocker.mkdir()
+        p, _ = invoke(payload, mode="enforce", cwd=tmp_path,
+                      log_dir=log_dir, tmp=tmp)
+        assert p.returncode == 0, p.stderr
+
+
+# ===========================================================================
+# M2 收口轮 8 · P1-2：tool_name 首尾空白归一（大小写仍敏感）
+# ===========================================================================
+
+@pytest.mark.parametrize("name", [" Agent", "Agent ", "\tTask\n"])
+def test_tool_name_surrounding_whitespace_enters_dispatch(tmp_path, name):
+    """首尾空白归一后按 Agent/Task 走派发判定：审计 + 未注册专家 deny。"""
+    log_dir = tmp_path / "log"
+    payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": name,
+                          "tool_input": {"subagent_type": "幽灵专家"},
+                          "cwd": str(tmp_path)}).encode()
+    p, decision = invoke(payload, mode="enforce", cwd=tmp_path,
+                         log_dir=log_dir, tmp=tmp_path / "tmp")
+    assert p.returncode == 2 and decision == "deny", (name, p.stderr)
+    rec = read_audit(log_dir)[-1]
+    assert rec["tool_name"] == name.strip(), rec
+    assert rec["reason_code"] == "unregistered_subagent", rec
+
+
+def test_tool_name_case_variant_still_zero_audit(tmp_path):
+    """"agent" 大小写变体仍按非派发工具放行：rc=0、零读盘零审计。
+
+    宿主 matcher 只产出 Agent/Task/Workflow 三种精确写法；大小写变体只可能来自
+    手工构造，放行可观察（无审计行），不构成拦截语义的放宽。
+    """
+    log_dir = tmp_path / "log"
+    payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "agent",
+                          "tool_input": {"subagent_type": "幽灵专家"},
+                          "cwd": str(tmp_path)}).encode()
+    p, decision = invoke(payload, mode="enforce", cwd=tmp_path, log_dir=log_dir)
+    assert p.returncode == 0 and decision is None, p.stderr
+    assert not (log_dir / "guard-audit.jsonl").exists()

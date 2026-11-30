@@ -23,10 +23,13 @@
  *   node scripts/install-qoder.js --status        inspect installation
  *   node scripts/install-qoder.js --uninstall     remove only our files
  *   node scripts/install-qoder.js --uninstall --purge
+ *        also remove expert-system/guard (guard.key / mode.default / audit) and backups
  */
 
 const fs = require('fs');
 const path = require('path');
+// 守卫用户级落位（M5 · plan v2 §4.3/§7.4）：与 guard-dispatch.mjs 同口径
+const guardMode = require('./guard-mode');
 const os = require('os');
 const crypto = require('crypto');
 
@@ -118,6 +121,9 @@ const SKIP_NAMES = new Set([
   '.zcode', '.zcode-plugin', '.qoder', '.qoder-plugin',
   '.mimosa', '.superpowers', '.pytest_cache', '__pycache__',
   'tests', 'dist', 'vendor', 'package-lock.json',
+  // 审计/本地调查产物（修复轮 16 卫生项）：不是插件运行时资产，
+  // 随整树复制等于把用户审计日志搬进 ~/.qoder/skills。
+  '-X', 'dispatch.json',
 ]);
 
 const SKIP_REL_PATHS = new Set(['context/store']);
@@ -277,6 +283,159 @@ function rewriteMarkdownTree(root, skillDir) {
   };
   walk(root);
   return changed;
+}
+
+// ---------- 用户数据判定 + 归档区（修复轮 16 · P2-1 / P2-3）----------
+//
+// 技能目录的判定基准 = **该技能对应的安装源复现树**：
+//   · 主技能 → 本仓库按 Qoder 变换复现（copyDir 的跳过规则 + .md 宿主路径重写）
+//   · vendor 技能 → `vendor/skills/<名>` 原样（安装侧不做重写）
+// 安装器自己写的 `.zcode-qoder-build.json` 不算用户数据（两侧都剔掉）。
+// 逐文件比 size + sha256：多余文件 / 内容不同 = 老板改过。
+const INSTALL_ARTIFACTS = new Set([BUILD_MARKER]);
+const ARCHIVE_STAMP = new Date().toISOString().replace(/[:.]/g, '-');
+
+function sha256(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+/**
+ * 复现安装源在某技能目录里的**期望字节**。
+ * @param {string} srcRoot  源根（主技能 = PROJECT_ROOT；vendor = 该技能目录）
+ * @param {object} opts
+ * @param {string} opts.baseRoot  相对路径基准（期望树的键 = 相对部署根的路径）
+ * @param {boolean} [opts.rewrite] 是否做 .md 宿主路径重写（仅主技能为 true）
+ */
+function expectedTree(srcRoot, { baseRoot, rewrite = false }) {
+  const map = new Map();
+  let readable = true;
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      readable = false;
+      return;
+    }
+    for (const entry of entries) {
+      if (SKIP_NAMES.has(entry.name) || INSTALL_ARTIFACTS.has(entry.name)) continue;
+      const abs = path.join(dir, entry.name);
+      const projectRel = path.relative(PROJECT_ROOT, abs).split(path.sep).join('/');
+      if (SKIP_REL_PATHS.has(projectRel)) continue;
+      if (entry.isDirectory()) {
+        walk(abs);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      let buf;
+      try {
+        buf = fs.readFileSync(abs);
+      } catch {
+        readable = false;
+        continue;
+      }
+      if (rewrite && abs.endsWith('.md')) {
+        buf = Buffer.from(rewriteHostPaths(buf.toString('utf8'), SKILL_DIR), 'utf8');
+      }
+      const rel = path.relative(baseRoot, abs).split(path.sep).join('/');
+      map.set(rel, { size: buf.length, digest: sha256(buf) });
+    }
+  };
+  walk(srcRoot);
+  return { map, readable: readable && map.size > 0 };
+}
+
+/** 内容级判定：返回 { hasUserFiles, unverified, reasons }。 */
+function inspectSkillUserFiles(dir, expected) {
+  if (!expected.readable) {
+    return { hasUserFiles: true, unverified: true,
+      reasons: ['安装源不可读，无法比对（保守保留）'] };
+  }
+  const reasons = [];
+  let unverified = false;
+  const walk = (abs, relPrefix) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(abs, { withFileTypes: true });
+    } catch {
+      unverified = true;
+      reasons.push(`无法读取：${relPrefix || '.'}`);
+      return;
+    }
+    for (const entry of entries) {
+      if (INSTALL_ARTIFACTS.has(entry.name)) continue;   // 安装器自己的 marker
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const child = path.join(abs, entry.name);
+      if (entry.isDirectory()) {
+        walk(child, rel);
+        continue;
+      }
+      if (!entry.isFile()) {
+        reasons.push(`多余文件（非常规）：${rel}`);
+        continue;
+      }
+      if (!expected.map.has(rel)) {
+        reasons.push(`多余文件：${rel}`);
+        continue;
+      }
+      const expect = expected.map.get(rel);
+      let stat;
+      try {
+        stat = fs.statSync(child);
+      } catch {
+        unverified = true;
+        reasons.push(`无法读取：${rel}`);
+        continue;
+      }
+      if (stat.size !== expect.size) {
+        reasons.push(`内容不同：${rel}`);
+        continue;
+      }
+      let buf;
+      try {
+        buf = fs.readFileSync(child);
+      } catch {
+        unverified = true;
+        reasons.push(`无法读取：${rel}`);
+        continue;
+      }
+      if (sha256(buf) !== expect.digest) reasons.push(`内容不同：${rel}`);
+    }
+  };
+  walk(dir, '');
+  return { hasUserFiles: reasons.length > 0, unverified, reasons };
+}
+
+function userDataHint(reasons) {
+  const shown = (reasons || []).slice(0, 3).join('；');
+  const more = (reasons || []).length > 3 ? `；等 ${reasons.length} 处` : '';
+  return shown + more;
+}
+
+/**
+ * 覆盖/删除前的内容比对 + 归档（与 ZCode 侧同一口径）：
+ * 内容与期望不同 → 移入 `expert-system/backups/qoder-<kind>-<ts>/<相对路径>`
+ * 保留并打印；内容相同 → 返回 null（调用方可直接覆盖/删除，不留垃圾）。
+ */
+function archiveIfChanged(dest, expectedText, kind, rel) {
+  if (!fs.existsSync(dest)) return null;
+  let current;
+  try {
+    current = fs.readFileSync(dest, 'utf8');
+  } catch (err) {
+    throw new Error(
+      `无法读取待删除的 Qoder ${kind} 文件（拒绝无备份删除）：${dest}：${err.message}`);
+  }
+  if (current === expectedText) return null;
+  const target = path.join(BACKUP_DIR, `qoder-${kind}-${ARCHIVE_STAMP}`, rel);
+  if (DRY_RUN) {
+    log(`  [dry-run] 将归档被改动的 ${kind} 文件 ${rel} → ${target}`);
+    return target;
+  }
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.renameSync(dest, target);
+  log(`  备份被改动的 ${kind} 文件（内容与安装源不同）：${target}`);
+  return target;
 }
 
 function hashSourceTree(root) {
@@ -598,7 +757,8 @@ function installCommands() {
         deployed.push(`wf/${file}`);
         continue;
       }
-      if (!DRY_RUN) backupFile(dest, path.join(MANIFEST_DIR, 'backups', 'commands'));
+      // 修复轮 16 · P2-3：老板改过的命令先归档，再覆盖。
+      archiveIfChanged(dest, content, 'commands', `wf/${file}`);
     }
     act(`部署 Qoder 命令 wf:${file.replace(/\.md$/, '')}`, () => {
       fs.writeFileSync(dest, content, 'utf8');
@@ -634,7 +794,8 @@ function installAgents() {
         skipped += 1;
         continue;
       }
-      if (!DRY_RUN) backupFile(dest, path.join(MANIFEST_DIR, 'backups', 'agents'));
+      // 修复轮 16 · P2-3：老板改过的子代理先归档，再覆盖。
+      archiveIfChanged(dest, built.content, 'agents', file);
     }
     if (!DRY_RUN) fs.writeFileSync(dest, built.content, 'utf8');
     deployed.push(file);
@@ -854,6 +1015,13 @@ function install() {
   log(`[5/5] UserPromptSubmit + PreToolUse Hook → ${SETTINGS_FILE}`);
   const hook = mergeHook();
 
+  // 守卫用户级落位（M5 · plan v2 §4.3/§7.4）：Qoder 无 process 钩子的 env 注入
+  // 通道，模式只能落用户级文件；已存在一律不覆盖（重装换密钥 = 存量锚点全灭）。
+  const modeRes = guardMode.writeModeDefault(QODER_DIR, guardMode.DEFAULT_MODE,
+    { dryRun: DRY_RUN, logger: log });
+  const keyRes = guardMode.ensureGuardKey(QODER_DIR,
+    { dryRun: DRY_RUN, logger: log });
+
   // 部署后校验：技能目录不完整即抛错，不写部署清单（不留「已安装」假象）。
   verifyDeployment();
 
@@ -899,6 +1067,15 @@ function install() {
   log('  2. 输入 /wf:triage <任务> 验证命令可见');
   log('  3. 直接下达专业任务，Hook 会自动注入两轴路由规则');
   log('  ZCode / Claude Code 侧未发生任何改动。');
+  log('');
+  log('守卫自检（plan v2 §7.3/§7.5）：');
+  log(`  node "${path.join(SKILL_DIR, 'hooks', 'guard-dispatch.mjs')}" --doctor --host=qoder`);
+  log('  → 首行是 MOUNTED（= Qoder 是否真的挂上；混合宿主另有');
+  log('    MOUNTED[zcode|claude|qoder] 逐宿主行，互不借证据）；');
+  log(`  → 模式默认值：${modeRes.path}（mode=${modeRes.mode || 'unreadable'}；`
+    + `签名密钥 key_id=${keyRes.keyId || '-'}）`);
+  log('  → Qoder 无 SessionStart 钩子：PROBE_SUPPORTED=false、PROBE=degraded，');
+  log('    以首个 PreToolUse 审计行自报兜底（同样能证明跑的是新代码）。');
   return 0;
 }
 
@@ -1027,18 +1204,86 @@ function uninstall() {
   const hookResult = removeOwnHookFromSettings();
   const settingsBroken = Boolean(hookResult && hookResult.error);
 
+  // ---------- 预置：在用技能目录的「重命名保留」（先于任何删除 · 修复轮 16）----------
+  //
+  // P2-1：有 build marker 不等于「纯插件副本」——老板可能在技能目录里写笔记、
+  // 放临时脚本，或原地改过插件文件。旧实现 [4/4] 一律 rmSync，等于卸载顺手
+  // 销毁用户数据。现在判定基准 = 该技能的安装源复现树（主技能 = 本仓库按
+  // Qoder 变换；vendor = vendor/skills/<名>），含用户数据 → rename 成
+  // `.bak-<ts>` 保留并打印路径与证据，`--purge` 才删。
+  //
+  // 顺序（卫生项）：rename 必须排在删除命令/子代理/缓存之前；rename 失败
+  // 直接抛错中止卸载（绝不「已删一半、rename 又失败」）。
+  const mainSkill = path.join(QODER_DIR, 'skills', PLUGIN_NAME);
+  const vendor = hasManifest && Array.isArray(manifest.vendorSkills)
+    ? manifest.vendorSkills : fallbackOwnedSkills();
+  const preservedSkills = new Set();
+
+  const preserveInUseSkill = (dir, expected) => {
+    if (!fs.existsSync(dir) || !isQoderOwnedDir(dir)) return false;
+    const verdict = inspectSkillUserFiles(dir, expected);
+    if (!verdict.hasUserFiles) return false;
+    const hint = userDataHint(verdict.reasons);
+    if (PURGE) {
+      removePath(dir, `删除 Qoder 技能（--purge：含用户数据 ${hint}）`);
+      preservedSkills.add(dir);
+      return true;
+    }
+    const bak = `${dir}.bak-${Date.now()}`;
+    if (DRY_RUN) {
+      log(`  [dry-run] 将重命名技能目录（含用户数据：${hint}）→ `
+        + `${path.basename(bak)} 保留`);
+      preservedSkills.add(dir);
+      return true;
+    }
+    try {
+      fs.renameSync(dir, bak);
+    } catch (err) {
+      throw new Error(
+        '重命名 Qoder 技能目录失败，已中止卸载（命令/子代理/技能均未删除，'
+        + `用户数据仍在原路径）：${dir} → ${bak}：${err.message}`);
+    }
+    preservedSkills.add(dir);
+    log(`ℹ️  技能目录含用户数据（${hint}），已重命名为备份保留：${bak}`);
+    log('   确认无需后可手工删除，或加 --purge 连同用户数据一起清除。');
+    return true;
+  };
+
+  if (fs.existsSync(mainSkill) && !settingsBroken) {
+    preserveInUseSkill(mainSkill, expectedTree(PROJECT_ROOT,
+      { baseRoot: PROJECT_ROOT, rewrite: true }));
+  }
+  for (const name of vendor) {
+    const target = path.join(QODER_DIR, 'skills', name);
+    const srcSkill = path.join(PROJECT_ROOT, 'vendor', 'skills', name);
+    if (!fs.existsSync(srcSkill)) continue;   // 源里已没有 → 无法比对，留给下面按 marker 判
+    preserveInUseSkill(target, expectedTree(srcSkill, { baseRoot: srcSkill }));
+  }
+
   log('[2/4] 移除命令');
   const commands = hasManifest && Array.isArray(manifest.commands)
     ? manifest.commands : fallbackOwnedCommands();
   for (const rel of commands) {
     const target = path.join(QODER_DIR, 'commands', rel);
     if (!fs.existsSync(target)) continue;
+    let text;
     try {
-      if (!isOwnedCommand(fs.readFileSync(target, 'utf8'))) {
-        log(`  ⚠️  命令 ${rel} 已不属于本插件，保留用户版本`);
-        continue;
-      }
+      text = fs.readFileSync(target, 'utf8');
     } catch {
+      continue;
+    }
+    if (!isOwnedCommand(text)) {
+      log(`  ⚠️  命令 ${rel} 已不属于本插件，保留用户版本`);
+      continue;
+    }
+    // P2-3：老板改过的命令归档保留，未改的照删。
+    const srcFile = path.join(PROJECT_ROOT, 'commands', rel);
+    let expected = null;
+    if (fs.existsSync(srcFile)) {
+      expected = markQoderMarkdown(
+        rewriteHostPaths(fs.readFileSync(srcFile, 'utf8'), SKILL_DIR));
+    }
+    if (expected !== null && archiveIfChanged(target, expected, 'commands', rel)) {
       continue;
     }
     removePath(target, `删除 Qoder 命令 ${rel}`);
@@ -1054,22 +1299,33 @@ function uninstall() {
   for (const name of agents) {
     const target = path.join(AGENTS_DIR, name);
     if (!fs.existsSync(target)) continue;
+    let text;
     try {
-      if (!fs.readFileSync(target, 'utf8').includes(ADAPTER_MARKER)) {
-        log(`  ⚠️  子代理 ${name} 已不属于本插件，保留用户版本`);
-        continue;
-      }
+      text = fs.readFileSync(target, 'utf8');
     } catch {
+      continue;
+    }
+    if (!text.includes(ADAPTER_MARKER)) {
+      log(`  ⚠️  子代理 ${name} 已不属于本插件，保留用户版本`);
+      continue;
+    }
+    // P2-3：老板改过的子代理归档保留，未改的照删。
+    const srcFile = path.join(PROJECT_ROOT, 'agents', name);
+    let expected = null;
+    if (fs.existsSync(srcFile)) {
+      expected = buildQoderAgent(name.replace(/\.md$/, ''),
+        fs.readFileSync(srcFile, 'utf8')).content;
+    }
+    if (expected !== null && archiveIfChanged(target, expected, 'agents', name)) {
       continue;
     }
     removePath(target, `删除 Qoder 子代理 ${name}`);
   }
 
   log('[4/4] 移除技能');
-  const mainSkill = path.join(QODER_DIR, 'skills', PLUGIN_NAME);
-  const vendor = hasManifest && Array.isArray(manifest.vendorSkills)
-    ? manifest.vendorSkills : fallbackOwnedSkills();
-  if (settingsBroken && fs.existsSync(mainSkill)) {
+  if (preservedSkills.has(mainSkill)) {
+    // 预置阶段已处理（rename 保留或 --purge 删除），不重复动作
+  } else if (settingsBroken && fs.existsSync(mainSkill)) {
     // Hook 仍指向该技能；settings 修好前不能删，否则每轮 Hook 都会执行不存在的文件。
     log(`  ⚠️  settings.json 损坏：保留主技能目录 ${mainSkill}，修好配置后再卸载`);
   } else if (fs.existsSync(mainSkill) && isQoderOwnedDir(mainSkill)) {
@@ -1079,6 +1335,7 @@ function uninstall() {
   }
   for (const name of vendor) {
     const target = path.join(QODER_DIR, 'skills', name);
+    if (preservedSkills.has(target)) continue;
     if (!fs.existsSync(target)) continue;
     if (!isQoderOwnedDir(target)) {
       log(`  ⚠️  技能 ${name} 已不属于本插件，保留用户版本`);
@@ -1088,12 +1345,36 @@ function uninstall() {
   }
 
   if (fs.existsSync(MANIFEST_FILE)) removePath(MANIFEST_FILE, '删除 Qoder 部署清单');
+
+  // 守卫用户级数据（v3.2.8 口径，与 ZCode / Claude 一致）：
+  //   默认保留 guard.key / mode.default / 审计日志（重装不换密钥、锚点不失效，
+  //   审计可追溯），只清理本插件的临时探针与审计失败计数；
+  //   --purge 才删整个 guard 目录（含密钥、模式、审计）。
+  const guardDir = guardMode.guardDir(QODER_DIR);
+  const GUARD_EPHEMERAL = ['guard-probe.jsonl', 'guard-audit-failures.json'];
+  const guardKept = [];
+  if (!PURGE && fs.existsSync(guardDir)) {
+    for (const name of fs.readdirSync(guardDir)) {
+      if (GUARD_EPHEMERAL.includes(name)) {
+        removePath(path.join(guardDir, name), `删除守卫临时文件 ${name}`);
+      } else {
+        guardKept.push(name);
+      }
+    }
+  }
+
   if (PURGE) {
     // 运行时上下文（QODER_HOME/expert-system/context）属用户数据，
     // 默认保留；--purge 才彻底删除，与 ZCode 侧语义对齐。
     const contextDir = path.join(MANIFEST_DIR, 'context');
     if (fs.existsSync(contextDir)) {
       removePath(contextDir, '删除 Qoder 运行时 context（--purge）');
+    }
+    // 守卫用户级落位（M5）：mode.default 与 guard.key 也属运行时产物。
+    // 只有 --purge 才删 —— 普通卸载保留密钥，否则 ~/.superpowers 下的锚点
+    // 会因验签失败全部作废（更严，但会让老板「刚卸载又装回」的会话莫名 deny）。
+    if (fs.existsSync(guardDir)) {
+      removePath(guardDir, '删除 Qoder 守卫数据（--purge：密钥/模式/审计）');
     }
     removePath(BACKUP_DIR, '删除 Qoder 安装备份');
     if (fs.existsSync(MANIFEST_DIR) && fs.readdirSync(MANIFEST_DIR).length === 0) {
@@ -1102,11 +1383,28 @@ function uninstall() {
   }
 
   log('');
+  if (DRY_RUN) {
+    log('ℹ️  dry-run 结束：以上为卸载计划，磁盘未改动。去掉 --dry-run 即真正执行。');
+    return 0;
+  }
   log('✅ Qoder 侧卸载完成。ZCode / Claude Code 不受影响。');
   if (!PURGE) {
     log(`   安装备份保留在 ${BACKUP_DIR}（加 --purge 一并删除）`);
+    if (guardKept.length) {
+      log(`   守卫数据已按口径保留：${guardDir}`);
+      log(`   · ${guardKept.join('、')}`);
+      log('   （重装不换密钥、存量锚点不失效；审计日志属可追溯记录）');
+      log('   临时探针与失败计数（guard-probe.jsonl / guard-audit-failures.json）已清理。');
+    }
+    log('   彻底删除请加 --purge（连密钥、模式、审计与安装备份一并清除）。');
   }
   log('   重启 Qoder 或新建任务使清单更新。');
+  log('');
+  log('验证卸载：');
+  log(`  node "${path.join(PROJECT_ROOT, 'hooks', 'guard-dispatch.mjs')}" --doctor --host=qoder`);
+  log('  → 首行应为 MOUNTED=false；理由见 MOUNTED_BASIS');
+  log('    （no_mount_evidence，或 audit_stale_plugin_missing = 审计仍在但插件');
+  log('    文件已删除，属正常卸载后状态）。');
   return 0;
 }
 
@@ -1166,8 +1464,13 @@ function main() {
     log('  node scripts/install-qoder.js                 部署到 Qoder 用户目录');
     log('  node scripts/install-qoder.js --dry-run       预演，不改动磁盘');
     log('  node scripts/install-qoder.js --status        查看安装状态（--json 可选）');
-    log('  node scripts/install-qoder.js --uninstall     仅移除本插件安装的 Qoder 内容');
-    log('  node scripts/install-qoder.js --uninstall --purge  同时删除安装备份');
+    log('  node scripts/install-qoder.js --uninstall     移除 Hook 注册与本插件文件');
+    log('  node scripts/install-qoder.js --uninstall --purge  同时删除安装备份与守卫');
+    log('                              密钥/模式/审计（默认保留，重装沿用密钥）');
+    log('  node scripts/install-qoder.js --uninstall --dry-run  只看卸载计划，零写盘');
+    log('');
+    log('卸载口径：默认删 Hook/命令/子代理/技能 + 临时探针与失败计数，保留');
+    log('  expert-system/guard/{guard.key,mode.default} 与审计日志；--purge 全清。');
     log('');
     log('  Qoder 目录识别：QODER_HOME 优先；否则自动探测 ~/.qoder（国际版）或');
     log('  ~/.qoder-cn（国内版）。两者并存且未设 QODER_HOME 时优先国际版，');

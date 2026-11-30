@@ -649,6 +649,29 @@ GENERIC_TOKEN_WEIGHT = 0.25
 LOW_CONFIDENCE_THRESHOLD = 0.5
 
 
+def is_low_confidence(confidence, detail=None):
+    """低置信判定（B2 / D7=(a)+(b)）：低于阈值，或命中单弱词（weak_single）。
+
+    抓的破坏：weak_single 时置信度恒被封顶到 0.5（_confidence_from_scores
+    的 abs_score 封顶 × margin），而阻断判据是「< 0.5」——恰不触发，
+    `min(confidence, 0.5)` 恒等无效；单个 2 字关键词命中即被静默采信。
+
+    D7=(b) 的字面形态是「< 0.5 改 <= 0.5」，但实测 conf==0.5 是**合法分档**：
+    单个充分命中的关键词 abs_score 封顶 0.5、margin=1.0，「实现用户登录接口」
+    「分析一下这个模块的架构」「修复用户登录接口的鉴权 bug」全在此值——
+    一刀切 `<=` 会把大量正常短任务一并阻断。因此采用等效处理：
+    阈值判据不动 + weak_single 显式识别，恰好封堵「把 conf 封顶到 0.5」
+    这条路径（也正是唯一会产出 0.5 的弱证据路径）。
+    """
+    try:
+        conf = float(confidence or 0.0)
+    except (TypeError, ValueError):
+        conf = 0.0
+    if conf < LOW_CONFIDENCE_THRESHOLD:
+        return True
+    return bool((detail or {}).get("weak_single"))
+
+
 @lru_cache(maxsize=1)
 def _category_descriptions():
     """读取 config/categories.json 的 description 作为类目语义画像。
@@ -1270,6 +1293,9 @@ def zcode_expert_system(task_description, task_id=None, persist=True):
     # ② confidence 低于阈值 —— 分类本身可能错，建议先澄清领域。
     routing_warning = None
     warnings = []
+    # B2：单弱词标记必须提到告警层——它不能只停在 confidence_detail 里，
+    # 否则主控看到的仍是一个「0.5 分、看似达标」的分类结论。
+    weak_single = bool((confidence_detail or {}).get("weak_single"))
     if semantic_selection_required:
         warnings.append(
             "语义精判待完成：本插件不额外配置 LLM 服务（依赖会话模型），"
@@ -1283,11 +1309,18 @@ def zcode_expert_system(task_description, task_id=None, persist=True):
             "（置信度 %.3f）。请向老板澄清任务领域，或指定专家类别后重试。"
             % (category, confidence)
         )
-    if confidence < LOW_CONFIDENCE_THRESHOLD:
+    # P2-2（修复轮 2）：低置信判据只有一处定义——`is_low_confidence`。
+    # 修前这里内联了 `confidence < LOW_CONFIDENCE_THRESHOLD or weak_single`，
+    # 与函数定义各写一份；两份判据必然漂移（改一处不改另一处，告警与阻断
+    # 结论互相矛盾）。调用方传 confidence_detail 以便 weak_single 生效。
+    if is_low_confidence(confidence, confidence_detail):
         warnings.append(
-            "分类置信度 %.3f 低于阈值 %s；分类「%s」可能有误%s。"
+            "分类置信度 %.3f 低于阈值 %s%s；分类「%s」可能有误%s。"
             "建议先向老板澄清任务领域，再派发专家。"
-            % (confidence, LOW_CONFIDENCE_THRESHOLD, category,
+            % (confidence, LOW_CONFIDENCE_THRESHOLD,
+               "（weak_single：只命中单个 2 字关键词，置信度封顶 0.5）"
+               if weak_single else "",
+               category,
                ("，备选：" + "、".join(alternatives)) if alternatives else "")
         )
     # P4：判平必须说出口——同分时 selected_expert 只是「候选顺序靠前者」，

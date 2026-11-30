@@ -10,6 +10,9 @@
  *   node scripts/install-claude-code.js --dry-run    预演，不改动磁盘与配置
  *   node scripts/install-claude-code.js --force      已安装时强制重装
  *   node scripts/install-claude-code.js --uninstall  卸载（移除注册与市场目录）
+ *   node scripts/install-claude-code.js --uninstall --purge
+ *       卸载并删除整个 ~/.claude/expert-system（含 guard.key / mode.default / 审计）
+ *   node scripts/install-claude-code.js --uninstall --dry-run  只看卸载计划
  *
  * 说明：
  *   - 市场目录落在 ~/.claude/plugins/marketplaces/zcode-local/
@@ -21,6 +24,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { spawnSync } = require('child_process');
+// 守卫用户级落位（M5 · plan v2 §4.3/§7.4）：与 guard-dispatch.mjs 同口径
+const guardMode = require('./guard-mode');
 
 const PLUGIN_NAME = 'zcode-expert-system';
 const MARKETPLACE = 'zcode-local';
@@ -28,6 +33,8 @@ const PROJECT_ROOT = path.dirname(__dirname);
 const DRY_RUN = process.argv.includes('--dry-run');
 const FORCE = process.argv.includes('--force');
 const UNINSTALL = process.argv.includes('--uninstall');
+/** --purge（v3.2.8）：卸载时连守卫用户级数据（guard.key / mode.default / 审计）一起删除。 */
+const PURGE = process.argv.includes('--purge');
 
 /** 解析 --targets 参数（M4 修复）：--targets=claude-code 或 --targets claude-code。
  *  非交互/CI 场景下显式指定目标，跳过 selectTargets 的全选回退。 */
@@ -554,6 +561,17 @@ function install() {
     }
   }
 
+  // M5（plan v2 §4.3/§7.4）：守卫的用户级落位。Claude Code 的 hooks 随插件
+  // 自动加载，但**模式**与**签名密钥**无处可注入（process 钩子无 env 字段），
+  // 只能落在 `~/.claude/expert-system/guard/`；已存在一律不覆盖。
+  const claudeHome = path.join(homeDir, '.claude');
+  const modeRes = guardMode.writeModeDefault(claudeHome, guardMode.DEFAULT_MODE,
+    { dryRun: DRY_RUN, logger: log });
+  const keyRes = guardMode.ensureGuardKey(claudeHome,
+    { dryRun: DRY_RUN, logger: log });
+  log(`  守卫用户级配置: mode.default=${modeRes.mode || 'unreadable'}`
+    + `, guard.key key_id=${keyRes.keyId || '-'}`);
+
   buildMarketplaceDir(homeDir);
   log('');
   registerAndInstall(homeDir);
@@ -563,6 +581,9 @@ function install() {
 
   if (DRY_RUN) {
     log('ℹ️  dry-run 结束：以上为计划执行的动作。');
+    log('  守卫探针：Claude Code 支持 SessionStart，装后首个会话会写');
+    log('    ~/.claude/expert-system/guard/guard-probe.jsonl（doctor 报 PROBE=ok）；');
+    log('    若无 SessionStart，doctor 报 PROBE=degraded，以首个 PreToolUse 自报兜底。');
     return;
   }
   log('🎉 一键安装完成！');
@@ -571,12 +592,40 @@ function install() {
   log('  1. 在 Claude Code 中执行 /plugin，应出现 zcode-expert-system');
   log('  2. 派发专家时使用 zcode-expert-system:<专家中文名>（如 zcode-expert-system:安全架构师）');
   log('  3. 可用 /wf:* 命令调用九阶段工作流');
+  log('');
+  log('守卫自检（plan v2 §7.3/§7.5）：');
+  log(`  node "${path.join(homeDir, '.claude', 'plugins', 'marketplaces', MARKETPLACE, PLUGIN_NAME, 'hooks', 'guard-dispatch.mjs')}" --doctor --host=claude-code`);
+  log('  → 首行是 MOUNTED（= 目标宿主是否真的挂上；混合宿主另有');
+  log('    MOUNTED[zcode|claude|qoder] 逐宿主行，互不借证据）；');
+  log('  → 新会话的首个 SessionStart 会写 guard-probe.jsonl，之后 PROBE=ok');
+  log('    （以文件里的 guard_version 为准：声明过但没有行仍是 degraded）；');
+  log('    若宿主版本不支持 SessionStart，PROBE_SUPPORTED=false 且 PROBE=degraded，');
+  log('    以首个 PreToolUse 审计行自报兜底（同样能证明「跑的是新代码」）。');
+  log(`  → 模式默认值：${guardMode.modeDefaultPath(path.join(homeDir, '.claude'))}`);
+  log('    （改它即可在无 env 注入的宿主机上切 shadow/enforce；守卫取「更严」者）');
 }
 
 function uninstall() {
   // 卸载逻辑已抽到共享模块，避免与统一入口 install.js 重复实现
   const { uninstallClaudeCode } = require('./cc-uninstall');
-  uninstallClaudeCode({ homeDir: os.homedir(), dryRun: DRY_RUN, logger: log });
+  uninstallClaudeCode({
+    homeDir: os.homedir(), dryRun: DRY_RUN, purge: PURGE, logger: log,
+  });
+}
+
+function printUsage() {
+  log('用法：');
+  log('  node scripts/install-claude-code.js                    一键安装（交互选择目标）');
+  log('  node scripts/install-claude-code.js --targets claude-code  只装 Claude Code');
+  log('  node scripts/install-claude-code.js --dry-run          预演，不改动磁盘');
+  log('  node scripts/install-claude-code.js --force            已安装时强制重装');
+  log('  node scripts/install-claude-code.js --uninstall        卸载（默认保留守卫密钥/模式/审计）');
+  log('  node scripts/install-claude-code.js --uninstall --purge 卸载并删除 ~/.claude/expert-system');
+  log('  node scripts/install-claude-code.js --uninstall --dry-run 只看卸载计划，零写盘');
+  log('');
+  log('卸载口径：默认删插件注册/市场/缓存 + 临时探针与失败计数，保留');
+  log('  ~/.claude/expert-system/guard/{guard.key,mode.default} 与审计日志；');
+  log('  --purge 连这些一并删除。');
 }
 
 /**
@@ -586,6 +635,10 @@ function uninstall() {
  *   - 两者都选          → 先本脚本，再委托 install.js
  */
 async function main() {
+  if (process.argv.includes('--help') || process.argv.includes('-h')) {
+    printUsage();
+    return;
+  }
   if (UNINSTALL) {
     uninstall();
     return;

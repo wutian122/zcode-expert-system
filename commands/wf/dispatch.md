@@ -66,8 +66,9 @@ Agent(
 ## 域路由失败时
 
 显式降级三件套（不得静默）：`domain.degraded=true` + `plan.blocking` 非空 + 派发行 note 如实陈述。
-`general-purpose` 只承接机械执行——**领域结论禁由通用代理产出**（W10），
-须问老板澄清领域，或用 `build_dispatch_for_expert(专家名, task)` 指定后重跑。
+**保持 fail-closed（D8，2026-11-30 老板拍板）**：域路由无专家时继续 `blocking`，**不派 `general-purpose`**，也不落实施锚点；
+领域结论禁由通用代理产出（W10），须问老板澄清领域，或用 `build_dispatch_for_expert(专家名, task)` 指定后重跑。
+机械任务（纯格式转换/批量执行）由主控直接执行（`AGENTS.md` 已允许），不占用派发通道。
 
 ## 语义精判分级处置（I-02 / I-03）
 

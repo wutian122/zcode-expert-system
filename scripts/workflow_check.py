@@ -298,6 +298,43 @@ def has_section(text, name):
     return _section_re(name).search(strip_code_fences(text)) is not None
 
 
+# 围栏行（``` 或 ~~~，允许缩进至多 3 格）。段尾扫描要按行维护状态，
+# 不能靠「成对围栏」正则——未闭合的围栏会让围栏内的 `#` 冒充标题。
+_FENCE_LINE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+
+
+def _first_heading_outside_fence(body, level):
+    """返回第一个「不在围栏内」的 ≤level 级标题的行首偏移；没有则 None。
+
+    修前实测（P1-2 P2）：`## Bug Investigation` 内写
+
+        ```bash
+        # 启动服务
+        ```
+
+    且围栏未闭合时，`_mask_code_fences` 的成对正则匹配不到该块，
+    `# 启动服务` 被当作 1 级标题 → 段解析在 fence 中途截断，`根因：…`
+    等后续证据全部丢失。逐行维护 fence 状态即可闭合这条路径。
+    """
+    heading = re.compile(r"^#{1,%d}[ \t]+\S" % level, re.M)
+    fence = None
+    offset = 0
+    for line in body.splitlines(True):
+        m = _FENCE_LINE_RE.match(line)
+        if m:
+            marker = m.group(1)
+            if fence is None:
+                fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence):
+                fence = None
+            offset += len(line)
+            continue
+        if fence is None and heading.match(line):
+            return offset
+        offset += len(line)
+    return None
+
+
 def section_body(text, name, keep_fences=False):
     """取某段正文（到下一个同级或更高级标题为止）。找不到返回 None。
 
@@ -320,10 +357,12 @@ def section_body(text, name, keep_fences=False):
         return None
     start = m.end()
     level = len(re.match(r"#+", scan[m.start():]).group(0))
-    rest_scan = scan[start:]
-    stop = re.search(r"^#{1,%d}[ \t]+\S" % level, rest_scan, re.M)
-    end = stop.start() if stop else len(rest_scan)
-    return clean[start:start + end]
+    # 段尾扫描必须维护 fence 状态（修复轮 2 / P1-2 P2）：修前靠
+    # `_mask_code_fences` 的「成对围栏」正则，围栏未闭合时围栏内的
+    # `# 启动服务` 会被当成 1 级标题，段解析在中途截断、证据全丢。
+    body = clean[start:]
+    end = _first_heading_outside_fence(body, level)
+    return body[:end] if end is not None else body
 
 
 def strip_quoted_markers(text):
@@ -1088,6 +1127,85 @@ BUG_EVIDENCE_TOKENS = (
     "双确认", "RED", "red-green", "全量回归",
 )
 
+# D4：Bug 证据的段内内容校验。修前只做 9 个 token 的**子串存在**判定——
+# 整段填「略」也能过（占位词表 TBD|TODO|适当的错误处理|同 Task N 不含「略」）。
+# 「略」是常用字（策略/忽略/简要），不做子串扫描：只在**整块有效内容全部
+# 由占位语构成**时判占位，避免误伤正常行文。
+# 修复轮 3 / P2-1：补「见上文/同上所述/稍后补/待确认」四种常见敷衍写法——
+# 它们与「同上/待补」同类，此前全部被当成证据。
+BUG_PLACEHOLDER_RE = re.compile(
+    r"^(?:略|同上|同上所述|同上文|见上|见上文|待补|稍后补|待定|待确认|"
+    r"暂无|略过|n/?a|todo|tbd|—|-|\.{2,}|…)$",
+    re.I)
+BUG_EVIDENCE_MIN_CHARS = 3
+_BUG_CMD_RE = re.compile(
+    r"(?:^|\s)(?:python|pytest|node|npm|git|bash|sh|curl|make)\b"
+    r"|\brc=|\bexit(?:=|_code|码)|passed|failed",
+    re.I)
+_BUG_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
+
+
+def _bug_evidence_blocks(body, token):
+    """取 token 的证据块：命中行本身；命中行是标题时连带其正文到下一个标题。
+
+    为什么不能只看「含 token 的行」：现有真实证据普遍写成 `### 根因调查` 标题
+    + 下一行内容，只看标题行会把全部合格式证据判成「信息量不足」。
+    """
+    lines = body.splitlines()
+    n = len(lines)
+    blocks = []
+    for i, line in enumerate(lines):
+        if token not in line:
+            continue
+        if _BUG_HEADING_RE.match(line):
+            j = i + 1
+            while j < n and not _BUG_HEADING_RE.match(lines[j]):
+                j += 1
+            blocks.append("\n".join(lines[i:j]))
+        else:
+            blocks.append(line)
+    return blocks
+
+
+def _bug_evidence_ok(block, token):
+    """证据块是否有最小信息量（D4 契约）。
+
+    拒绝：占位语（略/同上/见上/待补/N/A/TODO/TBD）、空内容（纯标题）。
+    最小信息量：反引号片段 / 命令行 / 数字 / ≥3 个非占位字符，四者其一。
+    （修复轮 2 / P1-2：门槛从 ≥6 降为 ≥3——「根因：缓存未命中」5 字、
+    「双确认：已完成」3 字都是真实证据，「短」不等于「空」。）
+    """
+    rest = block.replace(token, " ")
+    rest = re.sub(r"^\s{0,3}#{1,6}\s*", "", rest, flags=re.M)
+    rest = re.sub(r"^\s*[-*+]\s+", "", rest, flags=re.M).strip()
+    if not rest:
+        return False
+    segments = [s.strip() for s in
+                re.split(r"[\s，,；;。:：、/|（）()\[\]{}]+", rest) if s.strip()]
+    if segments and all(BUG_PLACEHOLDER_RE.match(s) for s in segments):
+        return False
+    if "`" in rest:
+        return True
+    if _BUG_CMD_RE.search(rest):
+        return True
+    if re.search(r"\d", rest):
+        return True
+    meaningful = "".join(
+        s for s in segments if not BUG_PLACEHOLDER_RE.match(s))
+    return len(meaningful) >= BUG_EVIDENCE_MIN_CHARS
+
+
+def _bug_evidence_fingerprint(block, token):
+    """证据块去标签后的指纹（P2-1：判「9 块同文」用）。
+
+    剥掉 token 标签、标题符号、标点与空白后比对：`### 根因\n已记录` 与
+    `### 双确认\n已记录` 的指纹相同——它们说的是同一句话，等于只写了一处。
+    """
+    rest = block.replace(token, " ")
+    rest = re.sub(r"^\s{0,3}#{1,6}\s*", "", rest, flags=re.M)
+    rest = re.sub(r"[\s\-*+，,；;。:：、/|（）()\[\]{}]+", "", rest)
+    return rest.lower()
+
 
 def check_S3(ctx, rep, wf):
     """计划文档：存在 + 必备段 + 任务标题 + 占位符 + 与 tasks.md 对齐。"""
@@ -1125,7 +1243,12 @@ def check_S3(ctx, rep, wf):
                     % (sec, sec),
                     id="S3.SECTION:%s" % sec, reason="missing:section")
 
-    # Bug P3 证据内容：只查段存在不够，关键证据词必须在段内出现。
+    # Bug P3 证据内容：只查段存在不够，关键证据词必须在段内出现，且**有内容**。
+    # D4：修前的 `t not in body` 是纯子串存在判定——整段填「略」照样通过。
+    # 契约：每个 token 的证据块必须含最小信息量（反引号片段 / 命令行 / 数字 /
+    # ≥3 个非占位字符）；占位语与纯标题一律不算证据。
+    # 注意与 light_wants 的交互：本节不读 light_wants——bug 规模下 S3 为「条」
+    # 模式时仍需执行，段名可省、证据内容不可省（不然「略」又一次合法）。
     if (ctx.get("scale_key") == "bug"
             and has_section(text, "Bug Investigation")):
         body = section_body(text, "Bug Investigation", keep_fences=True) or ""
@@ -1136,9 +1259,39 @@ def check_S3(ctx, rep, wf):
                     % ", ".join(missing),
                     id="S3.BUG_EVIDENCE", reason="missing:bug_evidence")
         else:
-            rep.add(label, "Bug 关键证据已落 P3", OK,
-                    "入口/根因/假设/方案/双确认/RED/red-green/全量回归 已记录",
-                    id="S3.BUG_EVIDENCE")
+            thin = []
+            fingerprints = set()
+            for t in BUG_EVIDENCE_TOKENS:
+                blocks = _bug_evidence_blocks(body, t)
+                ok_blocks = [b for b in blocks if _bug_evidence_ok(b, t)]
+                if not ok_blocks:
+                    thin.append(t)
+                    continue
+                fingerprints.add(_bug_evidence_fingerprint(ok_blocks[0], t))
+            if thin:
+                rep.add(label, "Bug 关键证据已落 P3", FAIL,
+                        "[malformed:bug_evidence_placeholder] "
+                        "`## Bug Investigation` 这些证据位只有占位语/空内容"
+                        "（需反引号片段、命令行、数字或 ≥3 个非占位字符）：%s"
+                        % ", ".join(thin),
+                        id="S3.BUG_EVIDENCE",
+                        reason="malformed:bug_evidence_placeholder")
+            elif len(fingerprints) == 1:
+                # P2-1（修复轮 3）：9 块同文即无信息——全填「已记录」恰好
+                # 达到 ≥3 门槛，每块单独看都「有内容」，整体却只写了一处。
+                rep.add(label, "Bug 关键证据已落 P3", FAIL,
+                        "[malformed:bug_evidence_placeholder] "
+                        "`## Bug Investigation` 9 个证据块去标签后内容**完全相同**"
+                        "（%r）——同文即无信息：9 处一致等于只写了一处，"
+                        "剩余证据位是抄写。请逐个补上该位特有的证据。"
+                        % (next(iter(fingerprints)),),
+                        id="S3.BUG_EVIDENCE",
+                        reason="malformed:bug_evidence_placeholder")
+            else:
+                rep.add(label, "Bug 关键证据已落 P3", OK,
+                        "入口/根因/假设/方案/双确认/RED/red-green/全量回归 已记录"
+                        "（含可核验内容）",
+                        id="S3.BUG_EVIDENCE")
 
     # 任务标题：无论「必」还是「简」都必须查——task-brief 脚本按它解析
     tasks = re.findall(r"^#+\s+Task\s+(\d+)\s*:", text, re.M)
@@ -1332,8 +1485,12 @@ def _check_dispatch_subagent_type(ctx, rep, label, rows):
         elif agent in whitelist:
             continue
         elif agent.lower() in GENERAL_PURPOSE_AGENTS:
+            # D8（2026-11-30 老板拍板）：域路由无专家时插件侧保持 fail-closed——
+            # 继续 blocking、不派 general-purpose、不落实施锚点。因此这条 soft
+            # 不是「插件合法降级」的放行契约，只是对**历史/手写派发行**的容忍
+            # （light 规模下机械执行可能由主控自己写下这些行）。新派发不应依赖它。
             if light or degraded:
-                soft.append("%s（%s）未绑定域专家（light/degraded 允许，"
+                soft.append("%s（%s）未绑定域专家（light/degraded 仅容忍历史行，"
                             "建议改派域专家）" % (role, raw))
             else:
                 hard.append("%s 用了 %s（仅 light/degraded 允许降级）"

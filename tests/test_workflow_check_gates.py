@@ -993,3 +993,275 @@ def test_bug_plan_with_empty_evidence_section_fails(proj):
     ev = [i for i in rep.items if i.get("id") == "S3.BUG_EVIDENCE"]
     assert ev and ev[0]["status"] == wc.FAIL
     assert ev[0].get("reason") == "missing:bug_evidence"
+
+
+# ---------------------------------------------------------------------------
+# L. D4 —— Bug 证据内容校验：占位语与最小信息量
+#
+# 根因（修前实测）：`## Bug Investigation` 只做 9 个 token 的子串存在判定，
+# 整段填「略」也能通过；占位词表（TBD|TODO|适当的错误处理|同 Task N）不含「略」。
+# 契约：每个 token 的证据块必须有最小信息量——反引号片段 / 命令行 / 数字 /
+# ≥6 个非占位字符；只写「略/同上/见上/待补/N/A/TODO/TBD」或纯标题即 FAIL。
+# ---------------------------------------------------------------------------
+
+BUG_TOKENS = ("入口分诊", "根因", "假设", "方案", "副作用",
+              "双确认", "RED", "red-green", "全量回归")
+
+
+def _bug_evidence_body(fill):
+    """按 9 个证据 token 生成 ## Bug Investigation 段，证据内容统一填 fill。"""
+    blocks = ["\n## Bug Investigation\n"]
+    for tok in BUG_TOKENS:
+        blocks.append("### %s\n%s\n" % (tok, fill))
+    return "\n".join(blocks)
+
+
+def _bug_evidence_item(rep):
+    hits = [i for i in rep.items if i.get("id") == "S3.BUG_EVIDENCE"]
+    assert hits, "S3.BUG_EVIDENCE 检查项必须产出"
+    return hits[0]
+
+
+def test_bug_evidence_all_lue_fails(proj):
+    """每个证据位都只写「略」→ 必须 FAIL（占位语不是证据）。"""
+    build(proj, plan=PLAN_FULL + _bug_evidence_body("略"))
+    _green(proj)
+    rep, _ = runp(proj, scale="bug")
+    item = _bug_evidence_item(rep)
+    assert item["status"] == wc.FAIL, (
+        "全填「略」的 Bug 证据段被判 %s——子串存在不等于证据存在"
+        % item["status"])
+    assert item.get("reason") == "malformed:bug_evidence_placeholder"
+
+
+def test_bug_evidence_without_command_fails(proj):
+    """只有极短空泛文字、没有命令/数字/反引号片段 → 必须 FAIL（信息量不足）。
+
+    修复轮 2（P1-2）变更：最小信息量门槛从 ≥6 字降为 ≥3 字（「根因：缓存未命中」
+    这类 3-5 字真实证据此前被误伤）。「已记录」恰为 3 字，属新门槛的合法证据，
+    故本用例改用 2 字空泛文字「已记」——锁定的仍是「信息量不足一律 FAIL」。
+    """
+    build(proj, plan=PLAN_FULL + _bug_evidence_body("已记"))
+    _green(proj)
+    rep, _ = runp(proj, scale="bug")
+    item = _bug_evidence_item(rep)
+    assert item["status"] == wc.FAIL, (
+        "只有「已记」这类空泛文字的 Bug 证据段被判 %s" % item["status"])
+    assert item.get("reason") == "malformed:bug_evidence_placeholder"
+
+
+# ---------------------------------------------------------------------------
+# L2（修复轮 2，P1-2）：短但真实的证据不得被误伤
+#
+# 修前实测（门槛 ≥6 非占位字符）：
+#   `根因：缓存未命中` → False（5 字，真实证据）
+#   `双确认：已完成`   → False（3 字，真实证据）
+#   `RED：已确认`      → False（3 字，真实证据）
+# 这些是合法 P3 证据，"短" 不等于 "空"。新门槛 ≥3 非占位字符，
+# 占位语（略/同上/见上/待补/待定/暂无/N/A/TODO/TBD）与空内容仍然 FAIL。
+# ---------------------------------------------------------------------------
+
+SHORT_REAL_EVIDENCE = [
+    ("根因：缓存未命中", "根因"),
+    ("双确认：已完成", "双确认"),
+    ("RED：已确认", "RED"),
+]
+
+
+@pytest.mark.parametrize("block,token", SHORT_REAL_EVIDENCE,
+                         ids=[b for b, _ in SHORT_REAL_EVIDENCE])
+def test_short_real_evidence_passes(block, token):
+    """短但真实的证据必须通过（最小信息量 ≥3 非占位字符）。"""
+    assert wc._bug_evidence_ok(block, token) is True, (
+        "真实短证据被误伤：%r（token=%s）" % (block, token))
+
+
+PLACEHOLDER_EVIDENCE = [
+    ("根因：略", "根因"),
+    ("根因：见上", "根因"),
+    ("双确认：待补", "双确认"),
+    ("RED：", "RED"),
+]
+
+
+@pytest.mark.parametrize("block,token", PLACEHOLDER_EVIDENCE,
+                         ids=[b for b, _ in PLACEHOLDER_EVIDENCE])
+def test_placeholder_and_empty_evidence_fail(block, token):
+    """占位语/空内容仍然 FAIL（门槛下降不等于放行占位）。"""
+    assert wc._bug_evidence_ok(block, token) is False, (
+        "占位语/空内容被判为证据：%r（token=%s）" % (block, token))
+
+
+def test_bug_evidence_placeholder_integration_still_fails(proj):
+    """整合口径：9 个证据位全填「略」仍必须 FAIL（回归护栏）。"""
+    build(proj, plan=PLAN_FULL + _bug_evidence_body("略"))
+    _green(proj)
+    rep, _ = runp(proj, scale="bug")
+    item = _bug_evidence_item(rep)
+    assert item["status"] == wc.FAIL, "全填「略」被判 %s" % item["status"]
+    assert item.get("reason") == "malformed:bug_evidence_placeholder"
+
+
+# ---------------------------------------------------------------------------
+# L3（修复轮 2，P1-2 P2）：fence 内的 `#` 行不得被当成段尾标题
+#
+# 修前实测：`## Bug Investigation` 下写
+#   ```bash
+#   # 启动服务
+#   ```
+# 时，`# 启动服务` 被当 `#` 级标题 → 段解析在 fence 中途截断，后续证据全部丢失。
+# 契约：扫描段尾时维护 fence 状态，fence 内的 `#` 不算标题。
+# ---------------------------------------------------------------------------
+
+FENCE_HASH_CLOSED = (
+    "\n## Bug Investigation\n"
+    "```bash\n"
+    "# 启动服务\n"
+    "根因：缓存未命中\n"
+    "```\n"
+    "\n## 下一段\n"
+    "x\n"
+)
+
+FENCE_HASH_UNCLOSED = (
+    "\n## Bug Investigation\n"
+    "```bash\n"
+    "# 启动服务\n"
+    "根因：缓存未命中\n"
+    "\n## 下一段\n"
+    "x\n"
+)
+
+
+@pytest.mark.parametrize("text,closed", [
+    (FENCE_HASH_CLOSED, True),
+    (FENCE_HASH_UNCLOSED, False),
+], ids=["fence-closed", "fence-unclosed"])
+def test_fence_hash_line_does_not_truncate_section(text, closed):
+    """fence 内 `#` 行不得截断段解析——证据不得丢。
+
+    闭合围栏：段尾必须停在 `## 下一段`（真实同级标题）。
+    未闭合围栏：其后整体仍属围栏内容，段尾到文件末尾——关键是
+    `根因：缓存未命中` 不得因 `# 启动服务` 被当标题而丢失。
+    """
+    body = wc.section_body(text, "Bug Investigation", keep_fences=True) or ""
+    assert "根因：缓存未命中" in body, (
+        "fence 内 `#` 行被当成标题，段解析提前截断（closed=%s）：%r"
+        % (closed, body))
+    if closed:
+        assert "下一段" not in body, (
+            "fence 外的真实同级标题仍必须截断段尾：%r" % body)
+
+
+def test_bug_evidence_real_content_passes(proj):
+    """含命令/数字/反引号片段的真实证据 → 必须 OK（不得误伤）。
+
+    修复轮 3（P2-1）输入调整：修前 9 位统一填同一句 `` `pytest -q` rc=1 ``，
+    新契约下「9 块去标签后完全相同」整体判占位，故改为逐位各异的真实证据。
+    本用例锁的仍是「真实证据不得误伤」，不是「同文也算证据」——
+    同文的判据由 test_uniform_filler_across_nine_blocks_fails 锁住。
+    """
+    build(proj, plan=PLAN_FULL + _bug_evidence_body_map({
+        "入口分诊": "`pytest -q` rc=0 且 scale=light",
+        "根因": "缓存未命中导致重复查询 3 次",
+        "假设": "假设连接池上限 5 太小",
+        "方案": "连接池调到 20 并加 2s 超时",
+        "副作用": "并发峰值内存上涨约 8MB",
+        "双确认": "`pytest -q` rc=0 全绿",
+        "RED": "红 2 例（见 run1）",
+        "red-green": "改后同命令全绿",
+        "全量回归": "812 passed",
+    }))
+    _green(proj)
+    rep, _ = runp(proj, scale="bug")
+    item = _bug_evidence_item(rep)
+    assert item["status"] == wc.OK, (
+        "真实证据（命令 + 数字）被判 FAIL：%s" % item.get("detail"))
+
+
+# ---------------------------------------------------------------------------
+# L4（修复轮 3 / P2-1）：D4 占位补全 + 「9 块同文」整体判占位
+#
+# 修前实测的两条漏网路径：
+#   ① 占位词表只有 略/同上/见上/待补/待定/暂无/N/A/TODO/TBD——
+#      「见上文/同上所述/稍后补/待确认」四种常见敷衍写法照样算证据；
+#   ② 9 个证据位**全填同一句话**（如「已记录」3 字，恰好达到 ≥3 门槛）
+#      → 每一块都「有个最小信息量」，门禁判 OK。同文即无信息：9 处一致
+#      等于只写了一处，剩余 8 处是抄写。
+# ---------------------------------------------------------------------------
+
+ROUND3_PLACEHOLDER_WORDS = ["见上文", "同上所述", "稍后补", "待确认"]
+
+
+@pytest.mark.parametrize("word", ROUND3_PLACEHOLDER_WORDS)
+def test_round3_placeholder_words_are_not_evidence(word):
+    """P2-1 补全的占位词必须判「不是证据」。"""
+    assert wc._bug_evidence_ok("根因：%s" % word, "根因") is False, (
+        "占位词「%s」仍被当作证据" % word)
+
+
+def _bug_evidence_body_map(mapping):
+    """按 9 个 token 生成证据段，每块填 mapping[token]。"""
+    blocks = ["\n## Bug Investigation\n"]
+    for tok in BUG_TOKENS:
+        blocks.append("### %s\n%s\n" % (tok, mapping[tok]))
+    return "\n".join(blocks)
+
+
+def test_uniform_filler_across_nine_blocks_fails(proj):
+    """9 个证据块去标签后完全相同 → 整体判占位 FAIL。
+
+    修前实测：全填「已记录」（3 字，恰达门槛）→ S3.BUG_EVIDENCE 判 OK。
+    """
+    build(proj, plan=PLAN_FULL + _bug_evidence_body("已记录"))
+    _green(proj)
+    rep, _ = runp(proj, scale="bug")
+    item = _bug_evidence_item(rep)
+    assert item["status"] == wc.FAIL, (
+        "9 块同文被判 %s——同文即无信息，9 处一致只写了一处"
+        % item["status"])
+    assert item.get("reason") == "malformed:bug_evidence_placeholder"
+    assert "完全相同" in (item.get("detail") or ""), (
+        "FAIL 文案必须点明「完全相同」这层判据，实际 %r" % item.get("detail"))
+
+
+DISTINCT_REAL_FILLS = {
+    "入口分诊": "入口判 light_by_default（run1 复现）",
+    "根因": "缓存未命中导致重复查询 3 次",
+    "假设": "假设连接池上限 5 太小",
+    "方案": "连接池调到 20 并加 2s 超时",
+    "副作用": "并发峰值内存上涨约 8MB",
+    "双确认": "pytest -q 全绿 rc=0",
+    "RED": "`pytest tests/test_a.py` 红 2 例",
+    "red-green": "改后同命令全绿",
+    "全量回归": "812 passed",
+}
+
+
+def test_distinct_real_blocks_pass(proj):
+    """9 块内容各异的真实证据 → 仍必须 OK（新判据不得误伤）。"""
+    build(proj, plan=PLAN_FULL + _bug_evidence_body_map(DISTINCT_REAL_FILLS))
+    _green(proj)
+    rep, _ = runp(proj, scale="bug")
+    item = _bug_evidence_item(rep)
+    assert item["status"] == wc.OK, (
+        "各块内容不同的真实证据被判 %s：%s"
+        % (item["status"], item.get("detail")))
+
+
+# ---------------------------------------------------------------------------
+# L5（修复轮 3 / P2-2）：FAIL 文案必须与实现一致（≥3 个非占位字符）
+# ---------------------------------------------------------------------------
+
+def test_fail_message_matches_three_char_threshold(proj):
+    """门槛实现是 ≥3，文案却写 ≥6——同一句 FAIL 自相矛盾。"""
+    build(proj, plan=PLAN_FULL + _bug_evidence_body("已记"))
+    _green(proj)
+    rep, _ = runp(proj, scale="bug")
+    item = _bug_evidence_item(rep)
+    assert item["status"] == wc.FAIL
+    detail = item.get("detail") or ""
+    assert "≥3 个非占位字符" in detail, (
+        "FAIL 文案未写与实现一致的 ≥3：%r" % detail)
+    assert "≥6 个非占位字符" not in detail, (
+        "FAIL 文案仍在写已废弃的 ≥6：%r" % detail)

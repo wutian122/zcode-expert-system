@@ -17,20 +17,200 @@ ZCode Dev Workflow —— 规模轴分诊 + 状态机 + 派发计划
     python zcode_dev_workflow.py triage "<任务描述>" [--files N] [--json]
     python zcode_dev_workflow.py stages <scale>
     python zcode_dev_workflow.py plan "<任务描述>" [--files N]
+    python zcode_dev_workflow.py keygen [<密钥路径>]
+    python zcode_dev_workflow.py doctor
     python zcode_dev_workflow.py states
     python zcode_dev_workflow.py transition <from> <to>
 """
 
 import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import secrets
+import subprocess
+import shutil
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKFLOW_PATH = os.path.join(BASE_DIR, "config", "workflow.json")
+
+# ---------------------------------------------------------------------------
+# 守卫锚点签名（M3 · docs/guard-fix-plan-v2.md §4）
+# ---------------------------------------------------------------------------
+#
+# 锚点从「可手写的三字段 JSON」升级为「需要密钥才能产出的凭据」：
+#   canonical = v2|plan_id|dispatch_id|scale|role|task_hash|issued_at|nonce|
+#               project_hash|agent
+#   task_hash = sha256(task UTF-8) 的 hex 前 32 位
+#   project_hash = sha256(归一后的项目根绝对路径)（跨项目重放挡板）
+#   agent = 该锚点对应的 subagent_type（去插件前缀/首尾空白；无则空串）
+#   signature = HMAC-SHA256(key, canonical) 的 hex
+# Node 侧（hooks/guard-dispatch.mjs）用同一 canonical 验签，两侧必须逐字节互通
+# （tests/test_guard_anchor.py::test_python_and_node_signatures_match 交叉验证）。
+# sig_version 升 "v2" 后 v1/无签名一律无效（D2 一刀切）。
+#
+# 密钥是**提高伪造门槛**，不是信任边界：同一 OS 账户可读密钥。真实边界仍是
+# 守卫的白名单主门。
+
+GUARD_SIG_VERSION = "v2"
+GUARD_KEY_ENV = "ZES_GUARD_KEY_FILE"
+GUARD_AGENT_PREFIX = "zcode-expert-system:"
+# 与守卫目录探测同序（M5 再统一 C7；此处只读不写）
+GUARD_KEY_HOSTS = (".zcode", ".claude", ".qoder", ".qoder-cn")
+GUARD_KEY_REL = ("expert-system", "guard", "guard.key")
+
+
+def guard_key_candidates():
+    """密钥候选路径：ZES_GUARD_KEY_FILE（测试注入）→ 四个宿主用户目录。"""
+    out = []
+    env = os.environ.get(GUARD_KEY_ENV)
+    if env:
+        out.append(env)
+    home = os.path.expanduser("~")
+    for host in GUARD_KEY_HOSTS:
+        out.append(os.path.join(home, host, *GUARD_KEY_REL))
+    return out
+
+
+def _key_bytes(raw):
+    """密钥文件 → 32 字节 key。64 hex 视为 hex；其余按原始字节（去首尾空白）。"""
+    text = raw.decode("utf-8", "replace").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{64}", text or ""):
+        return bytes.fromhex(text)
+    return raw.strip()
+
+
+def load_guard_key():
+    """读第一把可用密钥，返回 (path, key) 或 None。只读：不生成、不覆盖。"""
+    for path in guard_key_candidates():
+        try:
+            with io.open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        key = _key_bytes(raw)
+        if key:
+            return path, key
+    return None
+
+
+def ensure_guard_key(path=None):
+    """生成 32 字节 hex 密钥；**绝不覆盖**已有密钥（O_EXCL）。
+
+    供安装器与人工排障使用（CLI 自身不生成密钥：无密钥即不写锚点）。
+    重装不得换密钥——换密钥等于让存量锚点全部失效。
+    """
+    target = path or os.path.join(
+        os.path.expanduser("~"), GUARD_KEY_HOSTS[0], *GUARD_KEY_REL)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return target
+    except OSError:
+        return target
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(secrets.token_hex(32) + "\n")
+    return target
+
+
+def anchor_task_hash(task):
+    return hashlib.sha256((task or "").encode("utf-8")).hexdigest()[:32]
+
+
+def normalize_project_root(path):
+    """项目根归一：abspath → 正斜杠 → win32 小写 → 去尾部分隔符。
+
+    与 Node `normalizeRootPath` 逐字节同规则（Windows 大小写与 `\\`/`/` 混用
+    会让同一目录算出两个哈希，那条「跨项目重放」防线就会误伤合法锚点）。
+    """
+    root = os.path.abspath(path).replace("\\", "/")
+    if os.name == "nt":
+        root = root.lower()
+    if len(root) > 1 and root.endswith("/") and not re.fullmatch(r"[a-z]:/", root):
+        root = root.rstrip("/")
+    return root
+
+
+def find_project_root(path):
+    """从 path 向上找项目根——**与守卫 `findProjectRoot` 同规则**。
+
+    遇 `.git`（文件或目录）→ 停并返回；遇 `.superpowers` → 返回；到盘符根
+    仍无边界 → 返回起点。签发侧必须与守卫同口径，否则 `--root` 指向项目
+    子目录时锚点会落在守卫根本不枚举的位置（monorepo 子包永久 deny）。
+    """
+    start = os.path.abspath(path)
+    cur = start
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        if os.path.exists(os.path.join(cur, ".superpowers")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return start
+        cur = parent
+
+
+def guard_project_hash(path):
+    """`project_hash = sha256(归一后的项目根绝对路径)`。"""
+    return hashlib.sha256(
+        normalize_project_root(path).encode("utf-8")).hexdigest()
+
+
+def normalize_agent_name(value):
+    """派发名归一：去首尾空白 + 去 Claude 插件前缀（与 Node `normalizeAgent` 同规则）。"""
+    name = str(value or "").strip()
+    if name.startswith(GUARD_AGENT_PREFIX):
+        name = name[len(GUARD_AGENT_PREFIX):]
+    return name
+
+
+def anchor_canonical(plan_id, dispatch_id, scale, role, task, issued_at, nonce,
+                     project_hash, agent):
+    return "|".join([
+        GUARD_SIG_VERSION, plan_id, dispatch_id, scale, role,
+        anchor_task_hash(task), issued_at, nonce, project_hash, agent,
+    ])
+
+
+def sign_anchor_payload(payload, key):
+    """就地补 sig_version/key_id/signature（用 payload 现有 issued_at/nonce/
+    project_hash/agent）。"""
+    msg = anchor_canonical(
+        payload["plan_id"], payload["dispatch_id"], payload["scale"],
+        payload["role"], payload["task"], payload["issued_at"],
+        payload["nonce"], payload["project_hash"], payload["agent"])
+    payload["sig_version"] = GUARD_SIG_VERSION
+    payload["key_id"] = hashlib.sha256(key).hexdigest()[:8]
+    payload["signature"] = hmac.new(
+        key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    return payload
+
+
+def _utc_iso_now():
+    """ISO8601 UTC（毫秒 + Z），Node `Date.parse` 可直接解析。"""
+    return datetime.now(timezone.utc).isoformat(
+        timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _plan_id_for(plan):
+    """plan_id 稳定派生：sha1(task|scale|category)[:12]，写回 domain 并复用。"""
+    domain = plan.setdefault("domain", {})
+    if not domain.get("plan_id"):
+        seed = "%s|%s|%s" % (
+            plan.get("task"),
+            (plan.get("scale") or {}).get("scale"),
+            domain.get("category") or "")
+        domain["plan_id"] = hashlib.sha1(
+            seed.encode("utf-8")).hexdigest()[:12]
+    return domain["plan_id"]
 
 
 def _qualified_subagent_type(expert_name):
@@ -215,6 +395,52 @@ WRITE_SIGNALS = (
     # 这个告警」询问语境），只收祈使复合形态；裸「处置」句是已知覆盖
     # 缺口（见 README 残余风险），守护反例已固化于 test_scale_triage.py。
     "处置一下", "处置下",
+    # A1（v3.2.8，D1=(a)）中文改动动词补缺：删掉/清空/格式化/注释掉/打开/关闭/
+    # 重启/新增/做一个/改掉/去掉 此前或只在 NEW_BUILD_VERBS 登记、或完全缺席，
+    # 「删掉旧的日志清理脚本」「重启订单服务」被判只读，合规跳过 S1-S8 全部门禁。
+    # 刻意**不进 HARD_WRITE**：「怎么打开这个配置」是询问，由只读语境与疑问
+    # 语境（_is_question_only）兜住；「新增/做一个/做个」与 NEW_BUILD_VERBS
+    # 对齐（表间一致性由 test_p4_consistency.py 盯住）。
+    "删掉", "干掉", "移除掉", "去掉", "清掉", "清空", "格式化", "注释掉",
+    "打开", "关闭", "开启", "重启", "启动", "停机", "停用", "启用",
+    "新增", "做一个", "做个", "改成", "改掉", "换掉", "挪走", "搬到",
+    "补全", "填上", "修掉", "拆掉", "合并进", "覆盖掉", "上架", "下架",
+    # 修复轮 4（M1，审查建议）：发布/落地/采用/关掉 此前缺席，导致
+    # 「分析日志，然后发布到生产」「请分析这个方案，落地到生产」两拍句
+    # 因第二拍无词表信号仍判只读（跳过 S1-S8 全部门禁）。
+    # 「上线 / 启用」原已在表内，此处一并纳入回归锚（不得移除）。
+    # 同样**不进 HARD_WRITE**：名词化问句（「发布方案是什么」「上线流程
+    # 有哪些」）靠后缀剥离仍判只读。
+    "发布", "落地", "采用", "关掉",
+)
+
+# 英文写动作动词（A1）：此前 WRITE_SIGNALS 零英文动词，英文写任务全落只读。
+# 必须经 _word_hit **整词**匹配——裸子串会让 add 命中 address、fix 命中
+# prefix/fixture，把评审请求判成实施任务。刻意**只进写信号表、不进
+# HARD_WRITE**：HARD_WRITE 是中文硬写动词（会短路只读语境），英文词进去会
+# 让「看看 update 日志有什么风险」这类评审请求误落实施流程。
+# 多词动词（set up / tear down）不入表：未命中任何信号的新兜底是 light
+# （可升级不可降级），比硬塞一个会误伤的 `set` 更安全。
+ENGLISH_WRITE_VERBS = (
+    "implement", "implements", "refactor", "rewrite", "delete", "remove",
+    "drop", "create", "add", "build", "fix", "patch", "migrate", "upgrade",
+    "downgrade", "replace", "rename", "deploy", "rollback", "revert",
+    "optimize", "optimise", "scaffold", "generate", "export", "import",
+    "merge", "split", "extract", "wrap", "bump", "wire", "encapsulate",
+    "train", "clean", "update", "modify", "develop",
+    # P2-1（修复轮 2）：屈折形式补缺。修前「Updated the config and rerun
+    # the pipeline」「deleted the old logs」「removing deprecated code」全落
+    # light_by_default（「未命中任何写动作信号」），实际是明确的改动任务。
+    # 只补**词边界安全**的 -s/-ed/-ing 变形：_word_hit 走整词匹配，
+    # `added` 不会命中 address/padding，`merged` 不会命中 unmerged。
+    "added", "updates", "updated", "updating", "adds", "adding",
+    "deleted", "deleting", "removed", "removing", "creates", "created",
+    "creating", "fixed", "fixing", "patched", "patching",
+    "migrated", "migrating", "replaced", "replacing", "renamed", "renaming",
+    "deployed", "deploying", "generated", "generating",
+    "extracted", "extracting", "merged", "merging", "split",
+    "refactored", "refactoring", "rewritten", "rewriting",
+    "implemented", "implementing", "optimized", "optimizing",
 )
 
 # 新建类动词守卫表：能力词（无法/不能）+ 本表动词共现 → 「要新增东西」，
@@ -231,7 +457,7 @@ NEW_BUILD_VERBS = ("增加", "新增", "添加", "实现", "设计", "开发",
 # 出现这些词时，即使含「设计/方案/架构」等名词也判只读——
 # 「帮我看看这个设计合理吗」是评审请求，不是实现请求。
 READONLY_CONTEXT = (
-    "分析", "解释", "说明", "评估", "审查", "评审", "看看", "看一下", "看下",
+    "分析", "解释", "说明", "讲解", "评估", "审查", "评审", "看看", "看一下", "看下",
     "合理吗", "有没有问题", "有什么风险", "怎么理解", "是什么", "为什么",
     "对比", "比较", "调研", "排查一下原因", "诊断", "审计",
 )
@@ -374,6 +600,235 @@ def _chinese_word_hit(signal, text):
     return False
 
 
+def _write_hits(text):
+    """规模轴写动作命中（A1：主表 + 英文动词，统一走 _word_hit）。
+
+    裸子串 `s in text` 是 A1 的第二处根因：`add` 命中 address、`fix` 命中
+    prefix——词表补得再多，只要判定不是整词，结论仍不可信。中文词走
+    _chinese_word_hit（等价裸子串 + 尾部数字边界），英文词走整词边界。
+    """
+    hits = [s for s in WRITE_SIGNALS if _word_hit(s, text)]
+    hits += [v for v in ENGLISH_WRITE_VERBS if _word_hit(v, text)]
+    return hits
+
+
+# 纯疑问语境标记（A1 兜底改 light 后的只读保留通道）。
+#
+# 修复轮 2（P1-1）收紧：修前的标记表含裸「吗」「？」「?」，判定只要求
+# 「命中标记 且 无写信号」——实测「能顺手把超时时间调成 30 秒吗」
+# 「把它删了行不行？」「要不要先把开关关掉？」全部判 readonly_by_question。
+# readonly 是「跳过 S1-S8 全部门禁」的最大特权，不能由「句尾有个问号」授予。
+#
+# 新契约：只保留**解释型疑问**（求理解）——必须命中解释型标记，且不含
+# 祈使标记（见 QUESTION_IMPERATIVE_MARKERS），且无写信号。
+# 仅「吗/？」不构成只读依据。
+QUESTION_MARKERS = (
+    "怎么", "如何", "为什么", "是什么", "有哪些", "是否",
+    "区别", "含义", "什么", "怎么理解",
+)
+
+# 祈使标记：句中有「让谁去做某事」的指令成分——即使带「吗/？」也不是求理解。
+QUESTION_IMPERATIVE_MARKERS = (
+    "把", "帮我", "给我", "替我", "麻烦", "能不能帮我",
+    "要不要", "行不行", "可不可以",
+)
+
+# 名词化后缀：`<写动词>+方式/流程/…` 是「被讨论的对象」，不是写动作本身。
+# 少了这层豁免，「有哪些部署方式」会因主表收了「部署」被挡在疑问通道之外
+# （要求「无写信号」与要求「该句仍 readonly」互相打架）。
+QUESTION_NOMINAL_SUFFIXES = (
+    "方式", "流程", "方案", "方法", "机制", "区别", "策略", "步骤",
+    "规范", "文档",
+)
+
+# 只读语境的「第二拍」标记（P1-2，修复轮 3）：先问一句、再动手做一句。
+# 与「剥离后残留的写信号」同时成立时，才否决只读语境——单看标记会误伤
+# 「先/再」出现在非顺承位置的评审请求，单看写信号会误伤名词/定语用法。
+READONLY_EXECUTION_MARKERS = ("然后", "接着", "随后", "之后", "再", "先")
+
+
+# 名词化「被指称对象」的**左侧**指示词：`这个设计`/`这种部署` 是名词短语，
+# 不是动作。右侧后缀表只管「部署方式」，管不到「这个部署」——两个方向都要剥，
+# 否则只读语境的评审请求（「帮我看看这个设计合理吗」，`设计` 在 WRITE_SIGNALS
+# 里）会被自己句中的名词对象劫持，误落实施流程。
+WRITE_NOMINAL_PREFIXES = ("这个", "这种", "这次", "这项", "这些", "上述")
+
+# 处置动词（修复轮 4，M1）：指示词前一位是这些字时，指示词在指代**宾语**，
+# 不是把动词名词化——`把这个部署到生产` 里的「这个」是「部署」的宾语，
+# 整句是祈使执行；`这个部署方案` 才是名词短语。
+DISPOSAL_VERBS = ("把", "将", "让", "给", "对", "为", "替")
+
+# 分句分隔符（修复轮 4，M1）：只读分支必须按子句校验「第二拍」。
+# 修前只认顺承词（READONLY_EXECUTION_MARKERS），纯标点/换行分隔的两拍句
+# （「审查这个 PR，重启服务」「分析这个方案。部署到生产」「…\n部署到生产」）
+# 的第二拍执行被完全无视，整句拿到 readonly（＝跳过 S1-S8 全部门禁）。
+# 修复轮 5（M1 收口）：补 全角/半角冒号、破折号/减号、圆括号、竖线——
+# 「分析这个方案：部署到生产」「…——部署到生产」「…（部署到生产）」
+# 「…|部署到生产」此前切不出第二拍，整句 readonly。括号与竖线在中文里
+# 不是分句边界，切开会把括号内的写动词当成执行（fail-closed，已登记）。
+CLAUSE_SPLIT_RE = re.compile(r"[，。；、,.;\n：:—－（）()|]")
+
+# 分句校验里**不单独构成第二拍证据**的词：
+#   · 设计/规划/起草/制定/方案设计 —— 中文里同时是名词，与只读语境同句时
+#     既有契约按名词/定语用法处理（见 :757 对 `分析…并设计提高准确率` 的
+#     说明，`设计` 刻意不在 HARD_WRITE）；
+#   · 「并」——同形连词。WRITE_SIGNALS 收它只为「拆并」类重构表述，
+#     出现在「并设计…」里是连词而非动作，不能凭一个「并」否决只读。
+CLAUSE_SOFT_VERBS = ("设计", "规划", "起草", "制定", "方案设计", "并")
+
+# 顺序承接标记（修复轮 5，M1 收口）：同一分句内「只读词 → 标记 → 写动词」
+# 是两拍执行——只读词不得因为「整分句含只读词」就把其后的执行一并豁免。
+# 修前 `_has_execution_clause` 按整分句跳过，「分析后部署到生产」
+# 「分析并重启服务」「评估后上线」全部掉进只读通道。
+SEQUENTIAL_HANDOFF_MARKERS = ("之后", "后", "完", "再", "并")
+
+# 修复轮 6（P1）：此处原有 `SEQUENTIAL_HANDOFF_WINDOW = 3` 的距离约束已删除。
+# 修前「顺序标记 → 写动词」必须相隔 ≤3 字，否则不算承接——承接前缀里一旦夹
+# 状语或处置词组（`分析后立刻把整个服务重启` 的「立刻把整个服务」、
+# `分析后对生产环境做部署` 的「对生产环境做」），整句就被放行成 readonly
+# （＝跳过 S1-S8 全部门禁）。窗口本身不承担任何防护：真正的护栏是下方
+# `_write_hits(lead_text)`（承接前缀里出现任何写信号即不算承接，
+# `分析并设计提高准确率` 被「并」承接的是 soft 的「设计」，「提高」是它的
+# 宾语）与 lead_text 的只读词复查这一对判据，二者与距离无关。
+
+
+def _has_sequential_handoff(clause):
+    """分句内是否存在「只读词 → 顺序标记 → 写动词」的两拍承接。
+
+    只看同一分句：跨分句的第二拍由 `_has_execution_clause` 的既有判据负责。
+    写动词取 `_question_write_hits`（逐处剥离名词化对象）再滤掉 soft 族。
+    """
+    hits = [h for h in _question_write_hits(clause)
+            if h not in CLAUSE_SOFT_VERBS]
+    if not hits:
+        return False
+    readonly_positions = [clause.find(r) for r in READONLY_CONTEXT if r in clause]
+    if not readonly_positions:
+        return False
+    earliest_readonly = min(readonly_positions)
+    for marker in SEQUENTIAL_HANDOFF_MARKERS:
+        marker_pos = clause.find(marker)
+        while marker_pos != -1:
+            body_start = marker_pos + len(marker)
+            # 只读词必须在标记之前（「先评估、后执行」；「执行后评估」不走本判据）。
+            if marker_pos > earliest_readonly:
+                for h in hits:
+                    for pos in _iter_write_occurrences(clause, h):
+                        lead = pos - body_start
+                        # 修复轮 6（P1）：不再限制承接前缀长度（见上方常量处说明），
+                        # 只要求写动词出现在标记之后；是否算「承接」全由 lead_text
+                        # 的双护栏判定。
+                        if lead < 0:
+                            continue
+                        lead_text = clause[body_start:pos]
+                        if _write_hits(lead_text):
+                            continue
+                        if any(r in lead_text for r in READONLY_CONTEXT):
+                            continue
+                        return True
+            marker_pos = clause.find(marker, marker_pos + 1)
+    return False
+
+
+def _iter_write_occurrences(text, verb):
+    """逐个产出 verb 在 text 中的出现位置（英文按整词边界，不吃 address 里的 add）。"""
+    if verb.isascii():
+        pattern = re.compile(
+            r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(verb))
+        for m in pattern.finditer(text):
+            yield m.start()
+        return
+    start = text.find(verb)
+    while start != -1:
+        yield start
+        start = text.find(verb, start + 1)
+
+
+def _is_nominal_occurrence(text, start, verb):
+    """该处出现是否只是「被讨论的名词对象」（名词化豁免的唯一判据）。
+
+    两侧都要看：
+      右侧后缀：`部署方式`/`删除流程` —— 动词做定语修饰后缀名词；
+      左侧指示：`这个设计`/`这种部署` —— 动词被指示词指称为对象。
+    """
+    tail = text[start + len(verb):]
+    if any(tail.startswith(suf) for suf in QUESTION_NOMINAL_SUFFIXES):
+        return True
+    head = text[:start]
+    for pre in WRITE_NOMINAL_PREFIXES:
+        if not head.endswith(pre):
+            continue
+        before = head[:-len(pre)]
+        # 修复轮 4（M1）：左侧指示词前一位是处置动词时不是名词化。
+        # 修前 `_is_nominal_occurrence("把这个部署到生产", 3, "部署")` 为 True，
+        # 于是「帮我看看这个脚本，把这个部署到生产」的第二拍被当成名词对象豁免。
+        if before and before[-1] in DISPOSAL_VERBS:
+            continue
+        return True
+    return False
+
+
+def _question_write_hits(text):
+    """写信号命中：**按出现位置**剥离名词化对象（P1-1，修复轮 3）。
+
+    修前是「按动词」整类豁免（`any(h + suf in text)`）：文本里只要出现过一次
+    「部署方式」，该动词的**所有**出现都被清掉——
+    「有哪些部署方式，然后部署到线上」的第二处「部署」是真实执行，却因第一处
+    的名词化被连带豁免，整句掉进只读通道（= 跳过 S1-S8 全部门禁）。
+    现逐处判定：只要有一处不是名词化对象，该动词仍算写信号。
+    """
+    hits = []
+    for h in _write_hits(text):
+        for pos in _iter_write_occurrences(text, h):
+            if not _is_nominal_occurrence(text, pos, h):
+                hits.append(h)
+                break
+    return hits
+
+
+def _split_clauses(text):
+    """按 `[，。；、,.;\\n]` 切分并去掉空分句（修复轮 4，M1）。"""
+    return [c.strip() for c in CLAUSE_SPLIT_RE.split(text or "") if c.strip()]
+
+
+def _has_execution_clause(text):
+    """是否存在与只读语境**分开成句**的执行分句（修复轮 4，M1）。
+
+    判据：分句内没有任何只读语境词，且逐处剥离名词化对象后仍有写信号。
+
+    为什么不只看写信号：名词/定语用法无法穷尽（预案/日志/字段名/准确率…），
+    `应急响应预案帮我评估一下`「看看 update 日志里有什么风险」这类单拍评审
+    请求里的写动词都是被讨论的对象，裸判会把只读反向劣化成 light。
+    与只读语境同处一句的写信号维持豁免——只有它**独立成句**（标点/换行/
+    顺承词都算）才是「先问一句、再动手做一句」的第二拍。
+    修复轮 5（M1 收口）：含只读词的分句不再整句豁免——分句内「只读词 →
+    顺序标记（后/完/之后/再/并）→ 写动词」仍是第二拍（`_has_sequential_handoff`）。
+    """
+    for clause in _split_clauses(text):
+        if any(r in clause for r in READONLY_CONTEXT):
+            if _has_sequential_handoff(clause):
+                return True
+            continue
+        hits = [h for h in _question_write_hits(clause)
+                if h not in CLAUSE_SOFT_VERBS]
+        if hits:
+            return True
+    return False
+
+
+def _is_question_only(text):
+    """解释型疑问且无写信号——兜底改 light 后仍判只读的疑问通道。
+
+    三条件与：①命中解释型标记；②不含祈使标记；③无写信号（名词化对象态除外）。
+    """
+    t = text or ""
+    if not any(m in t for m in QUESTION_MARKERS):
+        return False
+    if any(m in t for m in QUESTION_IMPERATIVE_MARKERS):
+        return False
+    return not _question_write_hits(t)
+
+
 def _is_explain_intent(text):
     """任务是否在解释/说明一个概念，而不是修复一个故障。"""
     return any(w in (text or "") for w in EXPLAIN_INTENT_WORDS)
@@ -508,7 +963,7 @@ def classify_scale(task_description, file_count=None):
             if phenomenon_backed and not independent_ctx:
                 reasons.append(
                     "现象词有故障旁证（%s）→ 判 Bug" % "、".join(phenomenon_backed[:3]))
-            return _build("bug", scales, wf, reasons)
+            return _build("bug", scales, wf, reasons, fallback="bug_signal")
 
     # --- 1a（补救支路，R9）：显式修复动作 + 故障信号词，且无新功能语境 ---
     #
@@ -545,7 +1000,7 @@ def classify_scale(task_description, file_count=None):
                 "命中显式修复动作（%s）与故障信号（%s）→ 判 Bug"
                 % ("、".join(fix_hits[:3]), "、".join(other_bug_hits[:3]))
             )
-            return _build("bug", scales, wf, reasons)
+            return _build("bug", scales, wf, reasons, fallback="bug_signal")
 
     # --- 1b. 纯现象陈述：有强故障词/有旁证的现象词，且无新功能语境 ---
     #
@@ -561,7 +1016,7 @@ def classify_scale(task_description, file_count=None):
             "纯现象陈述：命中强故障词/现象旁证（%s）且无新功能语境 → 判 Bug"
             % "、".join(sorted(set(strong_hits + phenomenon_backed))[:4])
         )
-        return _build("bug", scales, wf, reasons)
+        return _build("bug", scales, wf, reasons, fallback="bug_signal")
     if pure_signal and feature_ctx_hits:
         reasons.append(
             "命中强故障词/现象旁证（%s），但与新功能语境（%s）并存 → 不判 Bug"
@@ -576,7 +1031,8 @@ def classify_scale(task_description, file_count=None):
     # 「帮我看看这个设计合理吗」是评审请求，不是实现请求。
     # 例外：同时含明确写动作（实现/改/加/重构…）时仍按改动处理。
     readonly_hits = [s for s in READONLY_CONTEXT if s in text]
-    write_hits = [s for s in WRITE_SIGNALS if s in text]
+    # A1：写动作命中统一走 _write_hits（整词匹配 + 英文动词），不再裸子串。
+    write_hits = _write_hits(text)
     HARD_WRITE = ("实现", "开发", "重构", "改", "加", "创建", "新建", "删除",
                   "修复", "迁移", "升级", "替换", "接入", "配置", "写")
     hard_write_hits = [s for s in HARD_WRITE if s in text]
@@ -593,42 +1049,94 @@ def classify_scale(task_description, file_count=None):
     )
     effective_hard_write = [] if explain_only else hard_write_hits
 
-    if readonly_hits and not effective_hard_write:
+    # P1-2（修复轮 3）：只读语境分支必须校验「祈使 / 后续执行」。
+    # 修前只判「无硬写动词」，而只读语境优先——「部署方案是什么？然后部署到 prod」
+    # 里「部署」不在 HARD_WRITE，第二段真实执行被完全无视，整句判 readonly。
+    #
+    # 为什么不是「剥离后仍有写信号就否决」：那会把受保护的评审请求一并降级
+    # （实测 5 红）——「应急响应预案帮我评估一下」（`应急响应`+预案）、
+    # 「看看 update 日志里有什么风险」（`update`+日志）、
+    # 「分析…并设计提高准确率」（`设计`+提高）里的动词都是**名词/定语用法**，
+    # 后缀表收不全（预案/日志/准确率…没有穷尽）。
+    # 因此改用「顺承标记 + 残留写信号」双条件：顺承标记（然后/再/先/接着…）
+    # 是句子里唯一的「第二拍」证据——先问、再动手。只读语境 + 无一拍执行
+    # = 评审请求，保持 readonly；带顺承且仍有写信号 = 两拍任务，收紧到 light。
+    # 修复轮 4（M1）：不再只依赖顺承词。两条证据任一成立即否决只读：
+    #   ① 顺承词（然后/再/先/接着…）+ 全文残留写信号（原有契约，保住无标点
+    #      的「先分析日志再部署到生产」）；
+    #   ② 分句校验：任一与只读语境分开成句的分句含未被名词化的写信号
+    #      （「审查这个 PR，重启服务」「分析这个方案。部署到生产」）。
+    execution_followup = (
+        (any(m in text for m in READONLY_EXECUTION_MARKERS)
+         and bool(_question_write_hits(text)))
+        or _has_execution_clause(text)
+    )
+    if readonly_hits and not effective_hard_write and not execution_followup:
         reasons.append(
             "只读语境（%s）且无硬写动作 → 判只读"
             % "、".join(readonly_hits[:3])
         )
-        return _build("readonly", scales, wf, reasons)
+        return _build("readonly", scales, wf, reasons,
+                      fallback="readonly_by_context")
+    # P1-1（修复轮 2）：解释型疑问通道必须先于「未命中写信号」兜底判定——
+    # 「<写动词>+方式/流程/…」的名词化对象不算写信号（_question_write_hits），
+    # 否则「有哪些部署方式」会因主表收了「部署」直接掉进 light。
+    if _is_question_only(text):
+        q_hits = [m for m in QUESTION_MARKERS if m in text]
+        reasons.append(
+            "解释型疑问（%s）且无写信号 → 判只读（求理解，不做事）"
+            % "、".join(q_hits[:3]))
+        return _build("readonly", scales, wf, reasons,
+                      fallback="readonly_by_question")
     if not write_hits:
-        reasons.append("未命中任何写动作信号（改/加/创建/修复/实现/优化…）")
-        return _build("readonly", scales, wf, reasons)
+        # A1 兜底方向（D1=(a)）：未命中写信号**不再**等于只读。
+        # readonly 是「跳过 S1-S8 全部门禁」的最大特权，不能由「未命中」
+        # 授予——世界上的动词无穷，词表必然有缺口。仅两条明确语境留只读：
+        #   ① 显式只读语境（上面那支）；② 解释型疑问（上面那支）。
+        # 其余一律 light：多跑门禁是方向正确的保守，不会静默放行。
+        reasons.append(
+            "未命中任何写动作信号（改/加/创建/修复/实现/implement/delete…）"
+            "且无只读语境 → 兜底判轻量（可升级不可降级）")
+        return _build("light", scales, wf, reasons,
+                      fallback="light_by_default")
 
     # --- 3. 大任务 ---
     large_hits = [s for s in LARGE_SIGNALS if s in text]
     if large_hits:
         reasons.append("命中架构级信号：%s" % "、".join(large_hits[:5]))
-        return _build("large", scales, wf, reasons)
+        return _build("large", scales, wf, reasons, fallback="write_signal")
     if file_count is not None and file_count >= scales["large"]["min_files"]:
         reasons.append("文件数 %d ≥ %d" % (file_count, scales["large"]["min_files"]))
-        return _build("large", scales, wf, reasons)
+        return _build("large", scales, wf, reasons, fallback="write_signal")
 
     # --- 4. 中任务 / 轻量 ---
     if file_count is not None:
         if file_count <= scales["light"]["max_files"]:
             reasons.append("文件数 %d ≤ %d，且无架构级信号" % (file_count, scales["light"]["max_files"]))
-            return _build("light", scales, wf, reasons)
+            return _build("light", scales, wf, reasons, fallback="write_signal")
         reasons.append("文件数 %d 落在 %d-%d 区间" % (
             file_count, scales["medium"]["min_files"], scales["medium"]["max_files"]))
-        return _build("medium", scales, wf, reasons)
+        return _build("medium", scales, wf, reasons, fallback="write_signal")
 
     # 无文件数：按描述中的多模块信号推断
     multi = [s for s in ("模块", "前端", "后端", "数据库", "接口", "服务", "组件") if s in text]
     if len(multi) >= 2:
         reasons.append("描述涉及多模块（%s），无文件数时保守判为中任务" % "、".join(multi[:4]))
-        return _build("medium", scales, wf, reasons)
+        return _build("medium", scales, wf, reasons, fallback="write_signal")
 
-    reasons.append("未提供文件数且未命中多模块信号，按轻量处理（保守起点，可升级不可降级）")
-    return _build("light", scales, wf, reasons)
+    # P1-1（修复轮 2）：疑问 + 写信号共现时的措辞必须中性。
+    # 「怎么打开这个配置」的「打开」是提问的宾语，不是已确认的改动意图；
+    # 判定保持 light（保守方向），但理由不得写成「命中写动作」制造错觉。
+    question_hits = [m for m in QUESTION_MARKERS if m in text]
+    if question_hits:
+        reasons.append(
+            "句中是疑问表达（%s），动作词只是提问的对象——未获确认改动意图；"
+            "按保守方向判轻量（起点可升级，不跳过门禁）"
+            % "、".join(question_hits[:3]))
+    else:
+        reasons.append(
+            "未提供文件数且未命中多模块信号，按轻量处理（保守起点，可升级不可降级）")
+    return _build("light", scales, wf, reasons, fallback="write_signal")
 
 
 def _has_failure_marker(text):
@@ -741,9 +1249,9 @@ def _phenomenon_as_nominal(text):
     return False
 
 
-def _build(scale_key, scales, wf, reasons):
+def _build(scale_key, scales, wf, reasons, fallback=None):
     spec = scales[scale_key]
-    return {
+    out = {
         "scale": scale_key,
         "label": spec["label"],
         "reasons": reasons,
@@ -757,6 +1265,13 @@ def _build(scale_key, scales, wf, reasons):
         # 当成一个「规模」，要求 trim_matrix 有对应行（N-08 首版踩过）。
         "ratchet": wf.get("scale_ratchet", "规模只能升级不能降级"),
     }
+    # A1 审计字段：这条结论是「谁批的」——write_signal（命中写动作）/
+    # bug_signal / readonly_by_context（显式只读语境）/ readonly_by_question
+    # （纯疑问句）/ light_by_default（保守兜底）。readonly 的授权来源
+    # 必须事后可查，否则「误判只读」永远只能靠复现猜。
+    if fallback:
+        out["fallback"] = fallback
+    return out
 
 
 def stages_for_scale(scale_key):
@@ -822,6 +1337,27 @@ def states_summary():
 # ---------------------------------------------------------------------------
 # 派发计划：角色 × 专家 二维组合
 # ---------------------------------------------------------------------------
+
+def _domain_low_confidence(domain):
+    """「域结论是否低置信」的唯一判据（P2-3，修复轮 3）。
+
+    修前 build_dispatch_plan 两处（readonly 分支 / 非只读分支）各内联一份
+    `weak_single or (semantic_selection_required and conf < LOW_CONFIDENCE_THRESHOLD)`，
+    加上 zcode_expert_system.is_low_confidence 就是**三份**判据：改一处不改另一处，
+    blocking 与 clarify_options 的结论就会互相矛盾。现在阈值与 weak_single 的
+    判定全部委托 is_low_confidence，本函数只负责「域结论准入」这一层
+    （非 heuristic 结论不是词元猜的，不适用低置信阻断）。
+
+    为什么仍在函数内 import：与 _route_domain 同款取舍——zcode_expert_system
+    顶层会拉起 llm_client/embedding 探测，上提会改变 CLI 冷启动与
+    tests/test_domain_routing_mandatory.py 对「函数内 import」的打点契约（A3/A9）。
+    """
+    if not domain.get("semantic_selection_required"):
+        return False
+    from zcode_expert_system import is_low_confidence
+    return bool(is_low_confidence(domain.get("confidence"),
+                                  domain.get("confidence_detail")))
+
 
 def _route_domain(task_description, persist=True):
     """域轴路由（D6 第二拍）：全规模（含 readonly）都必须完成。
@@ -910,16 +1446,46 @@ def _write_dispatch_artifact(plan, role="analyst", dispatch=None, root=None):
 
     root 必须指向老板项目根，而不是插件/技能安装目录；None 时回退 cwd，
     兼容既有库调用。部署后安装目录可能只读或会被重装删除。
+    收口轮 10：root 先经 `find_project_root`（与守卫 `findProjectRoot` 同规则）
+    归一；若归一结果≠root（如 --root 指到子目录/子包），按真实项目根签发并
+    记 `anchor_error` 告警——否则锚点会落在守卫不枚举的位置，造成永久 deny。
+
+    M3（plan v2 §4.2/§4.3）：payload 增加 issued_at/nonce/sig_version/key_id/
+    signature。**无密钥即不写锚点**（记 anchor_error）——半可信锚点在守卫侧
+    等同于无锚点，写它只会制造「看起来有证据」的假象。
+
+    收口轮 9（canonical v2）：另写 `project_hash`（sha256 归一后的项目根）与
+    `agent`（该锚点对应的 subagent_type 归一值，无则空串）。project_hash 挡
+    「锚点+账本整包搬到另一个项目」的重放；agent 让审计增强链只承认「本次请求
+    的那位专家」的锚点。两者都进 HMAC，改一个字节即失效。
     """
     try:
         d = dispatch or {}
         name = d.get("display_name") or plan["domain"].get("expert_name")
-        if "plan_id" not in plan["domain"]:
-            seed = "%s|%s|%s" % (plan.get("task"), plan["scale"]["scale"],
-                                 plan["domain"].get("category") or "")
-            plan["domain"]["plan_id"] = hashlib.sha1(
-                seed.encode("utf-8")).hexdigest()[:12]
-        plan_id = plan["domain"]["plan_id"]
+        plan_id = _plan_id_for(plan)
+        key = load_guard_key()
+        if not key:
+            plan["domain"]["anchor_error"] = (
+                "缺守卫签名密钥（未找到 %s，或 ~/<host>/%s）：不写无签名锚点。"
+                "请运行安装器生成密钥（绝不覆盖已有密钥），或在 shell 里执行 "
+                "python zcode_dev_workflow.py keygen 后重跑 plan。"
+                % (GUARD_KEY_ENV, "/".join(GUARD_KEY_REL)))
+            return
+        project_root = find_project_root(root or os.getcwd())
+        requested_root = os.path.abspath(root or os.getcwd())
+        if normalize_project_root(project_root) != \
+                normalize_project_root(requested_root):
+            # 收口轮 10（findProjectRoot 对偶）：守卫从子目录 cwd 向上找根，
+            # 签发侧若把 --root 子目录当项目根，锚点会写到守卫看不到的地方。
+            # 选择「用真实根签发 + 告警」而非「拒写」：保持 monorepo 子包可用，
+            # 同时把 root≠项目根这件事显式暴露给主控。
+            plan["domain"]["anchor_root_warning"] = True
+            plan["domain"]["anchor_error"] = (
+                "锚点签发根与项目根不一致：root=%s，findProjectRoot=%s（与守卫"
+                "同规则）。已按项目根签发，使守卫在子目录 cwd 下仍能验签；"
+                "请确认 --root 未指向项目子目录/子包。"
+                % (requested_root, project_root)
+            )
         payload = {
             "plan_id": plan_id,
             "dispatch_id": "%s:%s" % (plan_id, role),
@@ -939,7 +1505,15 @@ def _write_dispatch_artifact(plan, role="analyst", dispatch=None, root=None):
             "degraded": bool(plan["domain"].get("degraded")),
             "generated_at": datetime.now().isoformat(),
         }
-        project_root = os.path.abspath(root or os.getcwd())
+        # canonical v2 的 project_hash/agent 必须在签名前进 payload：
+        # 守卫验签用同一顺序，任何字段缺席都会让两侧 canonical 错位。
+        payload["project_hash"] = guard_project_hash(project_root)
+        payload["agent"] = normalize_agent_name(payload["subagent_type"])
+        # 签名字段晚于 payload 主体：issued_at/nonce 必须先进 payload，
+        # 再按 canonical 顺序算 HMAC（顺序固定，两侧实现都不得重排）。
+        payload["issued_at"] = _utc_iso_now()
+        payload["nonce"] = secrets.token_hex(16)
+        sign_anchor_payload(payload, key[1])
         sdd_root = os.path.join(project_root, ".superpowers", "sdd")
         ts = datetime.now().strftime("%Y%m%d-%H%M%S%f")
         dispatch_dir = os.path.join(sdd_root, "dispatch-%s" % ts)
@@ -1071,6 +1645,20 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
     )
     plan["domain"] = domain
 
+    # --- M3：账本 plan_id 标记（与 ## Scale 同批写入） -------------------
+    # 守卫放行 general-purpose 需以下条件同时成立，其中两条落在账本上：
+    # ① progress.md 前 60 行含 `<!-- plan_id: <12hex> -->`；② 该 plan_id 与
+    # 签名锚点一致，且锚点 project_hash 等于本项目的根哈希（同根枚举已由
+    # 搜索链保证，不再单独作为防护）。plan 输出这里把标记原样给出，主控写账本
+    # 时照抄，不再让「plan_id 从哪来」靠猜（缺失即 deny，方向是更严）。
+    plan_id = _plan_id_for(plan)
+    plan["ledger"] = {
+        "plan_id": plan_id,
+        "marker": "<!-- plan_id: %s -->" % plan_id,
+        "where": ".superpowers/sdd/<plan>/progress.md 首 60 行，与 `## Scale` 同批写入",
+        "anchor_sig_version": GUARD_SIG_VERSION,
+    }
+
     # 路由异常 → 显式降级三件套（D5/I1）：degraded（_route_domain 已置）
     # + blocking，不再静默把「路由失败」伪装成正常计划。
     if domain.get("degraded"):
@@ -1118,10 +1706,16 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
     # 恒为 heuristic（本插件不配 LLM），所以只要 top_candidates 非空就必然置位；
     # 真正决定「分类可不可靠」的是 confidence，不是这个布尔值。
     from zcode_expert_system import LOW_CONFIDENCE_THRESHOLD
-    readonly_low_conf = bool(
-        domain.get("semantic_selection_required")
-        and (domain.get("confidence") or 0) < LOW_CONFIDENCE_THRESHOLD
-    )
+    # B2（D7=(a)）：单弱词（weak_single）必须显式阻断——conf 恒被封顶 0.5，
+    # 阈值判据（< 0.5）永远看不到它。只判阈值不判 weak_single，等于让
+    # 「单个 2 字关键词巧合命中」直接派专家。
+    # P2-3（修复轮 3）：判据本体只在 _domain_low_confidence 一处，此处不再内联。
+    domain_weak_single = bool(
+        (domain.get("confidence_detail") or {}).get("weak_single"))
+    readonly_low_conf = _domain_low_confidence(domain)
+    weak_single_suffix = (
+        "（weak_single 单弱词：只命中单个 2 字关键词，置信度恒封顶 0.5，"
+        "阈值判据看不见这条弱证据）" if domain_weak_single else "")
 
     if scale["scale"] == "readonly":
         plan["note"] = "只读任务：直接分析输出，不进入实施流程"
@@ -1146,9 +1740,9 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
             plan.setdefault("blocking", (
                 "只读任务低置信度阻断（P2）：分类置信度 %.3f < %s 且语义精判未完成，"
                 "词元兜底专家「%s」与任务语义可能无关，不得直接派发。"
-                "须向老板澄清领域，或用 build_dispatch_for_expert(专家名, 任务) 指定后重跑。"
+                "须向老板澄清领域，或用 build_dispatch_for_expert(专家名, 任务) 指定后重跑。%s"
                 % (domain.get("confidence") or 0, LOW_CONFIDENCE_THRESHOLD,
-                   expert_name)
+                   expert_name, weak_single_suffix)
             ))
             plan["clarify_options"] = (
                 [{"category": domain.get("category"), "expert": expert_name}]
@@ -1205,53 +1799,32 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
     # 语义无关，不得直接派发。高置信度 + heuristic（I-03）分类可靠，
     # 保留派发，semantic_recheck 动作与 blocking 提醒主控复核 score_detail。
     from zcode_expert_system import LOW_CONFIDENCE_THRESHOLD
-    low_conf_heuristic = bool(
-        domain.get("semantic_selection_required")
-        and (domain.get("confidence") or 0) < LOW_CONFIDENCE_THRESHOLD
+    # B2（D7=(a)）同口径：weak_single 即便 conf 恰为 0.5 也阻断——
+    # 它的 0.5 是「封顶」而不是「达标」，阈值判据看不见这条弱证据。
+    # P2-3（修复轮 3）：与只读分支共用唯一判据 _domain_low_confidence，
+    # 本处不再内联阈值/weak_single 比较（三份判据必然漂移）。
+    low_conf_heuristic = _domain_low_confidence(domain)
+    # P1-3（修复轮 2）：blocking 与 dispatches 必须同口径。
+    # 修前实测：`build_dispatch_plan('随便一段没有信号的话')` blocking=True，
+    # dispatches 却仍含 implementer(general-purpose) + reviewer(代码审查员)——
+    # 主控只读 dispatches 就会照派，blocking 等于没有阻断力。
+    # 新契约：blocking 为真（低置信 / 域路由失败 / 无专家）时，dispatches 只保留
+    # orchestrator 的澄清指令（semantic_recheck / clarify_domain）。
+    impl_dispatched = False
+    clarify_options = (
+        [{"category": domain.get("category"), "expert": implementer_type}]
+        + [{"category": c, "expert": None}
+           for c in (domain.get("alternatives") or [])]
     )
-    # Implementer
-    if not low_conf_heuristic and implementer_type:
-        impl_dispatch = {
-            "role": "implementer",
-            "subagent_type": _qualified_subagent_type(implementer_type),
-            "display_name": implementer_type,
-            "display_label": f"专家：{implementer_type}",
-            "prompt_prefix": _role_contract_prefix("implementer"),
-            "note": "实施者禁止派子代理；不得超出 brief 范围",
-        }
-        plan["dispatches"].append(impl_dispatch)
-        _write_dispatch_artifact(plan, role="implementer",
-                                 dispatch=impl_dispatch, root=root)
-    elif not low_conf_heuristic:
-        # I1 降级统一：no-expert 是第二降级发射点，note 如实陈述——
-        # general-purpose 只承接机械执行，领域结论禁由通用代理产出（不说谎话）
-        domain["degraded"] = True
-        degraded_dispatch = {
-            "role": "implementer",
-            "subagent_type": "general-purpose",
-            "display_name": "通用执行代理",
-            "display_label": "代理：通用执行代理",
-            "prompt_prefix": _role_contract_prefix("implementer"),
-            "note": "域路由未产出领域专家（conf=%s）：实施降级为 general-purpose "
-                    "仅承接机械执行；领域结论禁由通用代理产出，"
-                    "须澄清领域或指定专家后重新路由"
-                    % domain.get("confidence"),
-        }
-        plan["dispatches"].append(degraded_dispatch)
-        # W1：降级派发也落盘审计锚点（degraded=true），供守卫读盘与事后对账。
-        _write_dispatch_artifact(plan, role="implementer",
-                                 dispatch=degraded_dispatch, root=root)
-        # S6 终审修复（M-3）：no-expert 且 top_candidates 空（conf=0）时，
-        # 语义精判段不会置 blocking——此处 setdefault 收口 R3 字面缺口
-        # （degraded=true 必有 blocking；既有 blocking 不覆盖，与 I-1 同款口径）
-        plan.setdefault("blocking", (
-            "域路由未产出领域专家（conf=%s）：degraded=true——"
-            "领域结论禁由 general-purpose 产出，须问老板澄清领域，"
-            "或用 zcode_expert_system.build_dispatch_for_expert(专家名, 任务) "
-            "指定后重新路由。"
-            % domain.get("confidence")
-        ))
-    else:
+
+    def _add_clarify(action, note):
+        plan["dispatches"].append({
+            "role": "orchestrator",
+            "action": action,
+            "note": note,
+        })
+
+    if low_conf_heuristic:
         # I-02：低置信度 + heuristic，分类不可靠——不派 implementer/reviewer。
         # semantic_recheck 动作与 blocking 已在语义精判段置入，此处补明确
         # 的 blocked 说明，让主控看到「为什么没派、下一步怎么做」。
@@ -1268,19 +1841,66 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
         plan.setdefault("blocking", (
             "低置信度误派阻断（I-02）：分类置信度 %.3f < %s 且语义精判未完成，"
             "词元兜底专家与任务语义无关，不得直接派发。须向老板澄清领域，"
-            "或用 build_dispatch_for_expert(专家名, 任务) 指定后重跑。"
-            % (domain.get("confidence") or 0, LOW_CONFIDENCE_THRESHOLD)
+            "或用 build_dispatch_for_expert(专家名, 任务) 指定后重跑。%s"
+            % (domain.get("confidence") or 0, LOW_CONFIDENCE_THRESHOLD,
+               weak_single_suffix)
         ))
-        plan["clarify_options"] = (
-            [{"category": domain.get("category"), "expert": implementer_type}]
-            + [{"category": c, "expert": None}
-               for c in (domain.get("alternatives") or [])]
-        )
+        plan["clarify_options"] = clarify_options
+    elif plan.get("blocking"):
+        # P1-3：域路由失败已置 blocking（degraded 三件套）——此时任何
+        # implementer/reviewer 派发都与 blocking 自相矛盾，只留澄清指令。
+        _add_clarify(
+            "clarify_domain",
+            "域路由失败已置 blocking：本计划不构成领域判断，"
+            "不得按 dispatches 派发实施者/审查者（本次未派）。"
+            "须向老板澄清领域，或用 "
+            "zcode_expert_system.build_dispatch_for_expert(专家名, 任务) "
+            "指定专家后重跑。")
+        plan.setdefault("clarify_options", clarify_options)
+    elif implementer_type:
+        impl_dispatch = {
+            "role": "implementer",
+            "subagent_type": _qualified_subagent_type(implementer_type),
+            "display_name": implementer_type,
+            "display_label": f"专家：{implementer_type}",
+            "prompt_prefix": _role_contract_prefix("implementer"),
+            "note": "实施者禁止派子代理；不得超出 brief 范围",
+        }
+        plan["dispatches"].append(impl_dispatch)
+        impl_dispatched = True
+        _write_dispatch_artifact(plan, role="implementer",
+                                 dispatch=impl_dispatch, root=root)
+    else:
+        # 无专家（第二降级发射点）：degraded + blocking，且**不派**任何实施者。
+        # 修前这里派 general-purpose 实施者 + 审查者，与刚置上的 blocking
+        # 自相矛盾（W1 的「降级也落盘」因此也失去意义：没有派发，就没有锚点）。
+        domain["degraded"] = True
+        # N-01：conf=0 时 domain.category 只是 DEFAULT_CATEGORY 兜底
+        # （business-support），不是真实的领域判断——加 no_signal 标记，
+        # 避免消费方把「无信号」误读成「商务支持任务」。
+        if not (domain.get("confidence") or 0):
+            domain["no_signal"] = True
+        # S6 终审修复（M-3）：no-expert 且 top_candidates 空（conf=0）时，
+        # 语义精判段不会置 blocking——此处 setdefault 收口 R3 字面缺口
+        # （degraded=true 必有 blocking；既有 blocking 不覆盖，与 I-1 同款口径）
+        plan.setdefault("blocking", (
+            "域路由未产出领域专家（conf=%s）：degraded=true——"
+            "无实施者、无审查者（dispatches 只剩澄清指令）；"
+            "领域结论禁由 general-purpose 产出，须问老板澄清领域，"
+            "或用 zcode_expert_system.build_dispatch_for_expert(专家名, 任务) "
+            "指定后重新路由。"
+            % domain.get("confidence")
+        ))
+        _add_clarify(
+            "clarify_domain",
+            "域路由未产出领域专家（conf=%s）：degraded=true——"
+            "本次不派实施者/审查者，须先澄清领域或指定专家后重跑。"
+            % domain.get("confidence"))
+        plan.setdefault("clarify_options", clarify_options)
 
     # Reviewer：独立性由实际配对 + git 状态推导（含理由，便于账本记录）
-    # 低置信度被阻断时无实施者，无需审查者（语义精判段的 semantic_recheck
-    # 动作已覆盖主控复核动作）。
-    if not low_conf_heuristic:
+    # P1-3：只有真的派了实施者才需要审查者——blocking 计划不得带 reviewer。
+    if impl_dispatched:
         reviewer_type, independence, independence_reason = _pick_reviewer(
             implementer_type,
             has_git=has_git,
@@ -1383,12 +2003,12 @@ def _pick_reviewer(implementer_type, has_git=True, implementer_category=None):
             "交付中须显式声明该降级"
         )
 
-    # 实施者缺失（域路由失败已降级 general-purpose）：
+    # 实施者缺失（域路由未产出领域专家 → 按 D8 走 blocking，不派 general-purpose）：
     # 没有领域实施者时「独立审查」的语义已弱化，必须显式降级
     if not implementer_type:
         return primary, "L1", (
-            "实施者缺失（域路由不可用，已降级 general-purpose），"
-            "无从校验域级独立性；主控需人工确认审查有效性"
+            "实施者缺失（域路由未产出领域专家 → 按 D8 走 blocking，不派 "
+            "general-purpose 兜底），无从校验域级独立性；主控需人工确认审查有效性"
         )
 
     def different_domain(candidate, candidate_cat):
@@ -1587,6 +2207,45 @@ def _main(argv):
         print(json.dumps(build_dispatch_plan(argv[2], files=files, root=root),
                          ensure_ascii=False, indent=2))
         return 0
+
+    if cmd == "keygen":
+        # M3：生成锚点签名密钥（32 字节 hex）。**绝不覆盖已有密钥**——
+        # 重装换密钥等于让存量锚点全部失效。无参数时写到 ~/.zcode/ 下
+        # 最后一个候选位置（与守卫目录探测一致）。
+        target = argv[2] if len(argv) > 2 else None
+        created = ensure_guard_key(target)
+        found = load_guard_key()
+        print("key_file=%s" % created)
+        print("exists=%s" % os.path.exists(created))
+        if found:
+            print("key_id=%s" % hashlib.sha256(found[1]).hexdigest()[:8])
+        else:
+            print("key_id=(unreadable)")
+            return 1
+        return 0
+
+    if cmd == "doctor":
+        # M5（plan v2 §7.3）：转发到守卫的只读诊断，避免两处各写一套判定。
+        # doctor 的契约（MOUNTED/MODE/MODE_SOURCE/AUDIT_DIR/KEY/HOST/PROBE）
+        # 只有一份实现：hooks/guard-dispatch.mjs --doctor。此处只做等价的
+        # 「找 node + 找守卫 + 透传 stdout/rc」，不解析、不改写输出。
+        hook = os.path.join(BASE_DIR, "hooks", "guard-dispatch.mjs")
+        if not os.path.exists(hook):
+            print("找不到守卫：%s" % hook, file=sys.stderr)
+            return 2
+        node = shutil.which("node")
+        if not node:
+            print("环境无 node，无法运行守卫诊断（doctor 需要 node）", file=sys.stderr)
+            return 2
+        args = [node, hook, "--doctor"]
+        # 终审轮 11：混合宿主需要显式指定目标宿主。**白名单**匹配后再透传，
+        # 绝不把 argv 原样拼进命令（防 `--host=x; ...` 这类注入）。
+        for extra in argv[2:]:
+            if extra in ("--host=zcode", "--host=claude-code", "--host=qoder"):
+                args.append(extra)
+        proc = subprocess.run(args, env=os.environ.copy(),
+                              stdin=subprocess.DEVNULL)
+        return proc.returncode
 
     if cmd == "states":
         print(json.dumps(states_summary(), ensure_ascii=False, indent=2))

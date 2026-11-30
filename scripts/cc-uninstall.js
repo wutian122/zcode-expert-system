@@ -12,6 +12,12 @@
  *      known_marketplaces.json 中**本插件**的条目（其他插件一字不动）
  *   4. 删除市场目录（~/.claude/plugins/marketplaces/<marketplace>/）
  *   5. 删除本插件缓存子目录（不触碰其他插件的缓存）
+ *   6. 守卫用户级数据（v3.2.8）：
+ *      - 默认：删本插件的临时探针 `guard-probe.jsonl` 与失败计数
+ *        `guard-audit-failures.json`；**保留** `guard.key`、`mode.default`
+ *        与审计日志（`guard-audit.jsonl` / `audit-sidecar-*.jsonl`）——
+ *        重装不换密钥、存量锚点不失效，审计仍可追溯。
+ *      - `--purge`：整个 `~/.claude/expert-system` 删除（含审计与密钥）。
  *
  * 注册残留（I1）：老实现在 CLI 失败时只打警告，随后照删目录并打印
  * 「🎉 卸载完成」，用户机器上留下幽灵注册。现在删目录前先做回退清理，
@@ -26,6 +32,54 @@ const { spawnSync } = require('child_process');
 
 const PLUGIN_NAME = 'zcode-expert-system';
 const MARKETPLACE = 'zcode-local';
+
+/** 守卫用户级数据根：<home>/.claude/expert-system（与 install-claude-code.js 同源） */
+function claudeExpertHome(homeDir) {
+  return path.join(homeDir, '.claude', 'expert-system');
+}
+
+function claudeGuardDir(homeDir) {
+  return path.join(claudeExpertHome(homeDir), 'guard');
+}
+
+/** 默认卸载要清理的临时运行时文件（探针 / 审计失败计数）。 */
+const GUARD_EPHEMERAL = ['guard-probe.jsonl', 'guard-audit-failures.json'];
+
+/**
+ * 守卫数据清理（v3.2.8）。
+ *   默认：只删临时探针与失败计数，保留 guard.key / mode.default / 审计日志。
+ *   --purge：删除整个 expert-system 目录。
+ * 返回 {kept: string[], removed: string[]}，供日志与测试断言。
+ */
+function cleanGuardData(homeDir, purge, log2) {
+  const root = claudeExpertHome(homeDir);
+  const dir = claudeGuardDir(homeDir);
+  if (purge) {
+    if (fs.existsSync(root)) {
+      fs.rmSync(root, { recursive: true, force: true });
+      log2(`✅ 已彻底清除（--purge）：${root}（含 guard.key / mode.default / 审计日志）`);
+    }
+    return { kept: [], removed: ['<expert-system>'] };
+  }
+  const kept = [];
+  const removed = [];
+  if (!fs.existsSync(dir)) return { kept, removed };
+  for (const name of fs.readdirSync(dir)) {
+    if (GUARD_EPHEMERAL.includes(name)) {
+      fs.rmSync(path.join(dir, name), { force: true });
+      removed.push(name);
+      log2(`✅ 已清理守卫临时文件：${name}`);
+    } else {
+      kept.push(name);
+    }
+  }
+  if (kept.length) {
+    log2('ℹ️  守卫数据按口径保留（重装不换密钥、存量锚点不失效）：');
+    log2(`   · ${dir}：${kept.join('、')}`);
+    log2('   · 审计日志属可追溯记录，默认保留；彻底删除请加 --purge。');
+  }
+  return { kept, removed };
+}
 
 function log(msg) { console.log(msg); }
 
@@ -154,6 +208,7 @@ function unregisterEntries(homeDir, log2) {
 function uninstallClaudeCode(opts = {}) {
   const homeDir = opts.homeDir || require('os').homedir();
   const dryRun = Boolean(opts.dryRun);
+  const purge = Boolean(opts.purge);
   const log2 = opts.logger || log;
   const id = `${PLUGIN_NAME}@${MARKETPLACE}`;
 
@@ -170,7 +225,13 @@ function uninstallClaudeCode(opts = {}) {
     for (const dir of pluginCacheDirs(homeDir)) {
       log2(`  [dry-run] 将删除缓存: ${dir}`);
     }
-    log2(`ℹ️  Claude Code 侧卸载不受 --purge 影响（purge 仅作用于 ZCode 侧的运行时数据）`);
+    if (purge) {
+      log2(`  [dry-run] 将删除整个守卫数据目录: ${claudeExpertHome(homeDir)}`
+        + '（含 guard.key / mode.default / 审计日志）');
+    } else {
+      log2(`  [dry-run] 将清理守卫临时文件: ${GUARD_EPHEMERAL.join('、')}（于 ${claudeGuardDir(homeDir)}）`);
+      log2('  [dry-run] 将保留 guard.key / mode.default / guard-audit.jsonl / audit-sidecar-*.jsonl');
+    }
     return { ok: true };
   }
 
@@ -216,6 +277,9 @@ function uninstallClaudeCode(opts = {}) {
     }
   }
 
+  // v3.2.8：守卫数据按口径处理（默认保留密钥/模式/审计，--purge 全清）。
+  const guardResult = cleanGuardData(homeDir, purge, log2);
+
   // 终态自检：注册还在就不许说「卸载完成」。
   const residual = [];
   if (pluginInstalled(homeDir)) residual.push('installed_plugins.json');
@@ -231,12 +295,25 @@ function uninstallClaudeCode(opts = {}) {
     return { ok: false };
   }
   log2('🎉 卸载完成。ZCode 侧不受影响。');
+  if (!purge && (guardResult.kept.length || guardResult.removed.length)) {
+    log2('   守卫数据：密钥/模式/审计已保留（加 --purge 可一并清除）；'
+      + `临时文件已清理 ${guardResult.removed.length} 个。`);
+  }
+  log2('');
+  log2('验证卸载：');
+  log2(`  node "${path.join(__dirname, '..', 'hooks', 'guard-dispatch.mjs')}" --doctor --host=claude-code`);
+  log2('  → 首行应为 MOUNTED=false；理由见 MOUNTED_BASIS：');
+  log2('    no_mount_evidence（无注册/无审计）或');
+  log2('    audit_stale_plugin_missing（审计还在但插件文件已删除，属正常卸载后状态）。');
   return { ok: true };
 }
 
 module.exports = {
   uninstallClaudeCode,
   unregisterEntries,
+  claudeExpertHome,
+  claudeGuardDir,
+  cleanGuardData,
   PLUGIN_NAME,
   MARKETPLACE,
   pluginInstalled,

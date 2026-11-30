@@ -11,6 +11,17 @@ name: wf-plan
 
 模板：`templates/plan-sections.md`（含 Baseline / Review / Rulings / Integration Verification / Review Focus / File Scope 段模板）
 
+## 账本 `plan_id` 标记（硬约束）
+
+`python zcode_dev_workflow.py plan "<任务>"` 输出里的 `ledger.marker`（形如
+`<!-- plan_id: <12hex> -->`）必须**原样**抄进 `.superpowers/sdd/<plan>/progress.md`
+首 60 行，与 `## Scale` 同批写入（模板已留标记位）。
+
+守卫把账本 marker 与签名锚点（`dispatch.json`，canonical v2）做双链绑定：
+marker 缺失 / 格式不符 / 与锚点 `plan_id` 不一致 / 锚点 `project_hash` 不属于
+本项目 → `general-purpose` 一律 deny（fail-closed）。不要手写 plan_id，也不要
+沿用别的计划或别的项目的 marker。
+
 ## 必备头部
 
 ```markdown
@@ -62,6 +73,7 @@ name: wf-plan
 ## 退出条件（G3）
 
 - [ ] 必备段齐全
+- [ ] 账本 `plan_id` marker 已由 `ledger.marker` 原样写入（首 60 行，与 `## Scale` 同批）
 - [ ] `### Task N:` 数 与 tasks.md 叶子对齐（1 Task ≥ 1 叶子）
 - [ ] 无占位符
 - [ ] Self-Review 五项全过

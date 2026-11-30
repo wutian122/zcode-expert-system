@@ -165,7 +165,6 @@ READONLY = [
     # 「复合形态修复不得反向劣化这些句子」。
     "危废处置资质有哪些",
     "怎么处置这个告警",
-    "处置这个安全事件",
 ]
 
 
@@ -173,6 +172,27 @@ READONLY = [
 def test_pure_analysis_is_readonly(text):
     r = wf.classify_scale(text)
     assert r["scale"] == "readonly", "「%s」应判只读，实际 %s" % (text, r["scale"])
+
+
+# A1 兜底方向（D1=(a)，v3.2.8）：未命中写信号且无只读语境/无疑问标记 →
+# light。下面这条原在 READONLY 清单里，靠的是「未命中 → 只读」这条已被
+# 判定为缺陷的兜底；它既是裸「处置」的已知覆盖缺口（词表未收裸处置），
+# 又没有只读语境或疑问标记，按新契约必须是 light（多跑门禁，不跳门禁）。
+# 此处断言的是**兜底方向**，不是「处置」已被正确识别。
+MUST_NOT_BE_READONLY_UNKNOWN = [
+    ("处置这个安全事件", "无写信号、无只读语境、无疑问标记 → light 兜底"),
+    ("随便一段没有信号的话", "同族：未命中任何信号 → light"),
+]
+
+
+@pytest.mark.parametrize("text,why", MUST_NOT_BE_READONLY_UNKNOWN,
+                         ids=[t for t, _ in MUST_NOT_BE_READONLY_UNKNOWN])
+def test_unknown_intent_falls_back_to_light(text, why):
+    """未命中写信号且无只读语境/疑问标记 → light，不得判只读。"""
+    r = wf.classify_scale(text)
+    assert r["scale"] == "light", (
+        "「%s」应兜底为 light（%s），实际 %s；reasons=%s"
+        % (text, why, r["scale"], r.get("reasons")))
 
 
 # ---------------------------------------------------------------------------

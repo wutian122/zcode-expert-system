@@ -195,3 +195,86 @@ def test_classify_task_str_contract():
         cat = zes.classify_task(text)
         assert isinstance(cat, str)
         assert cat in zes.CATEGORIES
+
+
+# ---------------------------------------------------------------------------
+# 6. B2：单弱词（weak_single）必须显式阻断派发（D7=(a)+(b)）
+#
+# 根因：weak_single 时置信度恒被封顶到 0.5（_confidence_from_scores 的
+# abs_score 封顶 × margin），而阻断判据是 `confidence < 0.5`——恰好不触发，
+# `min(confidence, 0.5)` 也恒等无效。单 2 字关键词命中即被静默采信。
+# ---------------------------------------------------------------------------
+
+WEAK_SINGLE_TASK = "招聘"          # 只命中一个 2 字关键词 → weak_single（light）
+WEAK_SINGLE_READONLY_TASK = "评估一下预算"  # weak_single + 只读语境 → readonly
+NON_WEAK_HALF_TASK = "修复用户登录接口的鉴权 bug"  # conf 恰为 0.5，但非 weak_single
+
+
+def test_weak_single_blocks_routing():
+    """weak_single 必须要求语义复核，且 routing_warning 点名 weak_single。"""
+    res = zes.zcode_expert_system(WEAK_SINGLE_TASK, persist=False)
+    detail = res["confidence_detail"]
+    assert detail.get("weak_single") is True, (
+        "用例前提失效：%r 的 confidence_detail.weak_single 应为 True，实际 %r"
+        % (WEAK_SINGLE_TASK, detail.get("weak_single")))
+    assert res["semantic_selection_required"] is True, (
+        "weak_single 必须置 semantic_selection_required=True，不得静默采信词元专家")
+    warning = res.get("routing_warning") or ""
+    assert "weak_single" in warning, (
+        "routing_warning 必须点名 weak_single，否则主控看不出「为什么不能采信」；"
+        "实际 %r" % warning)
+
+
+def test_weak_single_blocks_dispatch_plan():
+    """weak_single 在派发计划层必须给出 blocking + clarify_options，不派实施者。"""
+    import zcode_dev_workflow as wf
+
+    plan = wf.build_dispatch_plan("写个招聘启事")
+    domain = plan.get("domain") or {}
+    assert (domain.get("confidence_detail") or {}).get("weak_single") is True, (
+        "用例前提失效：该任务应为 weak_single，实际 %r"
+        % (domain.get("confidence_detail") or {}).get("weak_single"))
+    assert plan.get("blocking"), "weak_single 必须置 blocking（不得按词元专家直接派发）"
+    assert plan.get("clarify_options"), "blocking 必须给出 clarify_options 供老板澄清"
+    roles = [d.get("role") for d in plan.get("dispatches") or []]
+    assert "implementer" not in roles, (
+        "weak_single 不得派发 implementer（分类只是单字巧合）；实际派发=%s" % roles)
+    assert "reviewer" not in roles, (
+        "weak_single 不得派发 reviewer（无实施者，审查独立性无从谈起）；实际派发=%s"
+        % roles)
+
+
+def test_weak_single_readonly_blocks_analyst():
+    """只读路径同样不得按 weak_single 词元专家派 analyst。"""
+    import zcode_dev_workflow as wf
+
+    plan = wf.build_dispatch_plan(WEAK_SINGLE_READONLY_TASK)
+    assert plan["scale"]["scale"] == "readonly", (
+        "用例前提失效：%r 应判 readonly，实际 %s"
+        % (WEAK_SINGLE_READONLY_TASK, plan["scale"]["scale"]))
+    assert plan.get("blocking"), "readonly + weak_single 必须 blocking"
+    assert plan.get("clarify_options"), "readonly + weak_single 必须给 clarify_options"
+    roles = [d.get("role") for d in plan.get("dispatches") or []]
+    assert "analyst" not in roles, (
+        "weak_single 不得派 analyst（词元巧合不是领域判断）；实际派发=%s" % roles)
+
+
+def test_confidence_exactly_threshold_non_weak_single_not_blocked():
+    """非 weak_single 的 conf==0.5 用例：不阻断（行为明确，防误伤）。
+
+    0.5 是「单个充分命中的关键词」的合法分档（abs_score 封顶 0.5），
+    并非弱证据。D7=(b) 的 `<=0.5` 若字面落地会把这些正常短任务一并阻断
+    （实测「实现用户登录接口」「分析一下这个模块的架构」conf 均为 0.5），
+    因此采用等效处理：阈值判据不变 + weak_single 显式识别。
+    """
+    import zcode_dev_workflow as wf
+
+    _cat, conf, _alts, detail = zes.classify_task_with_evidence(NON_WEAK_HALF_TASK)
+    assert detail.get("weak_single") is False, "用例前提失效：该任务不应是 weak_single"
+    assert conf == 0.5, "用例前提失效：该任务置信度应恰为 0.5，实际 %r" % conf
+
+    plan = wf.build_dispatch_plan(NON_WEAK_HALF_TASK)
+    roles = [d.get("role") for d in plan.get("dispatches") or []]
+    assert "implementer" in roles, (
+        "非 weak_single 的 0.5 任务应保留 implementer 派发（不得一刀切阻断）；"
+        "实际派发=%s，blocking=%r" % (roles, plan.get("blocking")))

@@ -474,10 +474,11 @@ def test_user_tests_dir_blocks_backup_autodelete(sandbox, tmp_path):
 
 
 def test_modified_agent_file_backed_up_before_overwrite(sandbox, tmp_path):
-    """用户改过的 agent 文件在重装覆盖前必须有 .bak-* 备份。
+    """用户改过的 agent 文件在重装覆盖前必须有备份（轮 16：归档到 backups/）。
 
     修前：agents 写入直接 writeFileSync 覆盖（技能目录有 backupDir，
     agents 目录没有）——用户/其他插件投放的同名文件静默丢失。
+    轮 16 起改为内容级判定 + 统一归档区，不再生成 agents/*.bak-* 侧车。
     """
     env, home = sandbox
     src = make_source(tmp_path)
@@ -489,7 +490,8 @@ def test_modified_agent_file_backed_up_before_overwrite(sandbox, tmp_path):
 
     assert run_installer(src, env).returncode == 0
     assert agent.read_text(encoding="utf-8") == original, "重装未把内容恢复为源版本"
-    baks = list((zcode(home) / "agents").glob("expert-engineering-code-reviewer.md.bak-*"))
+    baks = list((zcode(home) / "expert-system" / "backups").rglob(
+        "expert-engineering-code-reviewer.md"))
     assert baks, "覆盖前未备份，用户定制内容丢失"
     assert "用户定制标记" in baks[0].read_text(encoding="utf-8"), "备份内容不是用户定制版"
 
@@ -1076,16 +1078,20 @@ def test_uninstall_purge_deletes_backup_with_user_files(sandbox, tmp_path):
 
 
 def test_uninstall_deletes_empty_backup_without_purge(sandbox, tmp_path):
-    """双向反例：只含插件产物的备份（无用户文件），无 --purge 也应清掉。"""
+    """双向反例：只含插件产物的备份（无用户文件），无 --purge 也应清掉。
+
+    轮 15 起判定升级为**内容级**：这里必须造一份「与安装源逐文件一致」的
+    备份（直接复制部署出的技能目录）。旧夹具手写了 `旧版技能说明` / `{}`
+    这类与源不同的内容——按新口径那属于用户原地修改，应当保留。
+    """
     env, home = sandbox
     src = make_source(tmp_path)
     assert run_installer(src, env).returncode == 0
 
-    # 模拟一次中断/历史遗留的备份：里面只有插件自己的产物
+    # 模拟一次中断/历史遗留的备份：内容是插件自己的产物（逐文件与源一致）
+    deployed = zcode(home) / "skills" / "zcode-expert-system"
     bak = zcode(home) / "skills" / "zcode-expert-system.bak-1000"
-    (bak / "config").mkdir(parents=True)
-    (bak / "SKILL.md").write_text("旧版技能说明\n", encoding="utf-8")
-    (bak / "config" / "workflow.json").write_text("{}\n", encoding="utf-8")
+    shutil.copytree(deployed, bak)
 
     proc = subprocess.run(
         ["node", str(src / "scripts" / "install.js"), "--uninstall", "--zcode"],

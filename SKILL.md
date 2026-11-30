@@ -1,10 +1,10 @@
 ---
 name: zcode-expert-system
 description: Use when a task spans design, development, security, marketing, testing, research, finance, legal, healthcare or any other professional domain and needs routing to a specialist, or when the task is a software engineering task that needs a disciplined workflow (requirements → spec → plan → TDD → review → delivery). 331 experts in 32 top-level categories with two-axis routing (scale → workflow stages, domain → expert), nine-stage dev workflow with gates and evidence. Also use when the user says 专家 / 会诊 / 多专家 / 专业分析 / 任务路由 / 任务分解 / 工作流 / 研发流程.
-version: "3.2.7"
+version: "3.2.8"
 ---
 
-# ZCode Expert System v3.2.7
+# ZCode Expert System v3.2.8
 
 **运行平台**：ZCode / Claude Code / Qoder Desktop。宿主只影响安装目录与派发名格式，
 两轴路由、九阶段门禁证据链与 `/wf:*` 命令协议完全一致。
@@ -243,6 +243,64 @@ python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/z
 
 > **纯 Markdown 检查表一定会被跳过，所以必须机械可验。**
 
+### 守卫能力边界（v3.2.8，别把门槛当边界）
+
+- **是**：拦截「非注册专家名」的 `Agent`/`Task`/`Workflow` 派发；enforce 下空/坏 stdin 与
+  审计不可用一律 fail-closed；`general-purpose` 需签名锚点 + 账本 `plan_id` 双链才降级。
+- **不是**：不是身份边界。同一 OS 账户可读 `guard.key`，签名只是把伪造成本从「写三行
+  JSON」抬到「定位密钥 + 复现 canonical 串 + 算 HMAC」。真实边界是白名单主门。
+- **不覆盖**：宿主编译产物、其他宿主工具名（matcher 只认三种）、审计集中上报与轮转、
+  宿主不注入 `tool_name` 的场景（切 enforce 前须 48h shadow 观测 `input_shape` 全为 `ok`）。
+- **可见性**：锚点对其项目根的后代可见（同根不同 cwd 属同一项目）；不要在 `%TEMP%` 这类
+  共享可写目录生成锚点。
+- **诊断**：`--doctor` 的 `MOUNTED=false`（**首行**）就是「零防护」，它宁可误报未挂载也不
+  谎报已防护；逐宿主 `MOUNTED[zcode|claude|qoder]` 各读自己的证据（别的宿主的 settings
+  不得替它作证；ZCode 只认 `~/.zcode/cli/config.json` 一份，`~/.zcode/config.json` 与
+  `~/.zcode/settings.json` 是别的工具会写的非权威文件，不作挂载证据），`--host=<host>`
+  可显式指定目标宿主（argv 白名单，不吃 payload）。挂载成立时 `MOUNTED_BASIS` 形如
+  `hooks_enabled_true:<path>`，直接点名胜出的那个文件。
+  判定还要求**部署副本在位**（`<宿主>/…/hooks/guard-dispatch.mjs` 存在）：卸载后
+  `hooks.enabled` 仍为 true，doctor 报 `hooks_enabled_true_plugin_missing:<path>`；
+  审计仍在但插件已删，报 `audit_stale_plugin_missing`——两者都是「未挂载」的明确理由。
+  `PROBE=ok` 只在 `guard-probe.jsonl` 的 `guard_version` 匹配时成立，声明 `SessionStart`
+  本身不算实证（`PROBE_SUPPORTED` 单独报告）。
+
+### 安装 / 卸载 / 诊断命令（v3.2.8）
+
+```bash
+# 安装（三宿主可多选；脚本化用 --targets）
+node scripts/install.js                                  # 交互菜单：ZCode / Claude Code / Qoder
+node scripts/install.js --targets zcode
+node scripts/install.js --targets claude-code            # 等价 install-claude-code.js
+node scripts/install.js --targets qoder                  # 等价 install-qoder.js
+node scripts/install.js --targets zcode,claude-code,qoder
+node scripts/install.js --dry-run                         # 只看计划，零写盘
+
+# 卸载（默认保留守卫密钥/模式/审计；--purge 全清）
+node scripts/install.js --uninstall [--zcode|--claude-code|--qoder|--all] [--purge] [--dry-run]
+node scripts/install-claude-code.js --uninstall [--purge]
+node scripts/install-qoder.js --uninstall [--purge]
+
+# 诊断（三宿主）
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=claude-code
+node "<Qoder技能目录>/hooks/guard-dispatch.mjs" --doctor --host=qoder
+```
+
+卸载口径（三宿主一致）：
+
+| 项 | 默认 | `--purge` |
+|---|---|---|
+| 插件文件 / 注册 / Hook | 删除 | 删除 |
+| `guard.key`、`mode.default` | 保留（重装不换密钥、锚点不失效） | 删除 |
+| `guard-audit.jsonl`、`audit-sidecar-*.jsonl` | 保留（审计证据） | 删除 |
+| `guard-probe.jsonl`、`guard-audit-failures.json` | 删除（避免卸载后 `PROBE=ok` 假象） | 删除 |
+| `expert-system/context/` 运行时数据 | 保留 | 删除 |
+
+ZCode 还需手动开启 `hooks.enabled` 并对插件根授信（trust grant）——插件侧不代写
+用户级配置；Claude Code 侧装完执行 `/reload-plugins` 或重启；Qoder 两目录并存时
+优先 `~/.qoder`，操作国内版设 `QODER_HOME=~/.qoder-cn`（安装与卸载同规则）。
+
 ---
 
 ## 九、域路由（既有能力，保留）
@@ -367,7 +425,7 @@ python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/z
 | `commands/wf/*.md` | 12 个 /wf:* 斜杠命令（triage/check/plan/… 的机械动作入口） |
 | `templates/*.md` | 人工取用模板：plan-sections（计划 12 必备段）/ progress（SDD 账本·七态）/ task-report（任务报告）/ review-report（审查报告）/ bug-report（Bug 报告）/ minimal-contract（最小执行契约） |
 | `hooks/hooks.json`（ZCode）/ `hooks/claude-hooks.json`（Claude）/ `hooks/qoder-hooks.json` + `~/.qoder/settings.json` 或 `~/.qoder-cn/settings.json`（Qoder）+ `hooks/prepend-global-rules-reminder.mjs` | UserPromptSubmit 每轮注入触发规则 |
-| `hooks/guard-dispatch.mjs` | PreToolUse 派发守卫（三宿主）：拦截非注册 Agent/Task/Workflow 派发；`ZES_GUARD_MODE`=shadow(默认)/enforce/off；审计 `expert-system/guard/guard-audit.jsonl` |
+| `hooks/guard-dispatch.mjs` | PreToolUse 派发守卫（三宿主）：拦截非注册 Agent/Task/Workflow 派发；有效模式 = strictest(`ZES_GUARD_MODE`, **所有存在宿主**的 `~/.<host>/expert-system/guard/mode.default`)，序 `off<shadow<enforce`，审计每行记 `mode` + `mode_source`（host_env/installer_default/builtin_shadow）+ `mode_default_path`；宿主判定显式（`ZES_GUARD_HOST` > 宿主 env > 宿主目录证据），审计记 `host` + `host_source`（explicit/legacy）；`--doctor [--host=…]` 只读诊断（**首行** MOUNTED、逐宿主 MOUNTED[zcode|claude|qoder]、HOST/HOST_SOURCE/TARGET_HOST、PLUGIN_ROOT/HOOK_FILE/MODE/MODE_SOURCE/MODE_DEFAULT_PATH/AUDIT_DIR/KEY/PROBE/PROBE_SUPPORTED），`--probe` 由 SessionStart 写 `guard-probe.jsonl`；审计 `expert-system/guard/guard-audit.jsonl`，写失败→重试→侧车→单行 stderr→计数，enforce 连续 3 次失败断路器 deny(`audit_unavailable`)。锚点签名：HMAC-SHA256 canonical v2 + 账本 `plan_id` 双链 + 24h TTL + 项目根边界（验签失败一律按「无锚点」处理） |
 | `scripts/install.js` | 统一部署 / 卸载入口（ZCode / Claude Code / Qoder 目标；bin/cli.js 转调） |
 | `scripts/install-qoder.js` | Qoder 用户级部署 / 状态 / 卸载（Skill / Commands / Agents / Hook）；自动探测 `~/.qoder` 或 `~/.qoder-cn` |
 | `tests/*.py` | 回归防线（pytest 全量必须绿；改动后跑 `python -m pytest tests/ -q`） |

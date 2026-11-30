@@ -1,4 +1,4 @@
-# ZCode Expert System v3.2.7
+# ZCode Expert System v3.2.8
 
 **English** · [简体中文](README_CN.md)
 
@@ -14,25 +14,47 @@ The same package deploys to all three hosts. ZCode reads `.zcode-plugin/` and `h
 | Claude Code | `.claude-plugin/plugin.json` | `hooks/claude-hooks.json` (`type: command`) | `agents/` inside plugin | `zcode-expert-system:后端架构师` (qualified name) |
 | Qoder Desktop | user-level dirs + deployment manifest | `~/.qoder/settings.json` → `UserPromptSubmit` + `PreToolUse` guard | `~/.qoder/agents/` | `后端架构师` (Chinese bare name) |
 
-## 🆕 What's new in v3.2.7
+## 🆕 What's new in v3.2.8
 
-- **Dispatch guard (`PreToolUse`)** across all three hosts: `hooks/guard-dispatch.mjs`
-  blocks non-registered `Agent`/`Task`/`Workflow` dispatches (mode via `ZES_GUARD_MODE`,
-  default `shadow`). Fail-closed hardening: strict mode parsing (typos ⇒ enforce),
-  unverifiable Workflow `resumeFromRunId` ⇒ deny, and `general-purpose` degradation
-  now requires both a readonly/light ledger **and** a machine-written `dispatch.json`
-  anchor (a hand-written ledger alone is rejected).
-- **qoder-cn (`.qoder-cn`) adaptation**: installers, context store, and guard now
-  detect `.qoder-cn` when `QODER_HOME` is absent; installer menu shows the real dir.
-- **Evidence & consistency**: `workflow_check.py --emit-evidence`, `S5.DISPATCH_SUBAGENT_TYPE`
-  (covers analyst/investigator + manager slugs + prefix), M7/M9 fixes, dispatch
-  artifacts for all roles.
+- **Scale-axis fail-open fixed (A1)**: `classify_scale` had zero English write verbs and
+  treated "no write signal hit" as `readonly` — the widest privilege in the system. English
+  verb table + whole-word matching (`_word_hit`), the missing Chinese verbs, and the default
+  now falls back to `light` instead of `readonly`. Pure questions (question marker, no write
+  signal) stay `readonly`; `reasons` records the `fallback=` basis so every downgrade is
+  explainable.
+- **Guard contract matches its documentation (C3 / P1-2)**: empty, blank, unparsable,
+  non-object and `tool_name`-less stdin are no longer normalized to `{}` (which returned
+  rc=0 silently); all five shapes deny under `enforce` as `unparsable_stdin` and record
+  `input_shape` + `stdin_len` (never the payload). Audit write failures no longer disappear
+  into `catch {}`: retry → sidecar → one stderr line → counter, with an `enforce` breaker
+  after 3 consecutive failures (`audit_unavailable`) and automatic recovery on the next
+  successful write.
+- **Anchor hardening**: HMAC-SHA256 signed anchors (canonical v2, adds `project_hash` +
+  `agent`), ledger `plan_id` double-link, 24h TTL, project-root-scoped search replacing
+  `depth<8`, and per-host key order (`~/.qoder` before `~/.qoder-cn`, matching the installer).
+- **Routing/evidence fixes**: `weak_single` (one 2-char keyword hit) now forces semantic
+  re-review instead of being silently trusted at exactly the 0.5 threshold (B2); Bug-evidence
+  checks reject placeholder-filled sections and require minimum information (D4).
+- **Mount surface**: `node hooks/guard-dispatch.mjs --doctor [--host=zcode|claude-code|qoder]`
+  (also `python zcode_dev_workflow.py doctor`) is read-only and prints **MOUNTED on the
+  first line**, then per-host `MOUNTED[zcode|claude|qoder]` (each host reads only its own
+  evidence, so a Qoder install can no longer vouch for ZCode), `HOST` / `HOST_SOURCE`
+  (`explicit|legacy`) / `TARGET_HOST`, `PLUGIN_ROOT` / `HOOK_FILE` / `MODE` / `MODE_SOURCE` /
+  `MODE_DEFAULT_PATH` / `AUDIT_DIR` / `KEY` / `PROBE` + `PROBE_SUPPORTED`. Installers write the
+  user-level `mode.default` (default `shadow`, never overwritten) and generate `guard.key`;
+  `PROBE=ok` requires a `guard-probe.jsonl` line whose `guard_version` matches, so a declared
+  `SessionStart` alone stays `degraded`. Host detection is explicit: `ZES_GUARD_HOST` beats
+  host env (`ZCODE_*` / `CLAUDE_*` / `QODER_*`), then host-home evidence — a stray empty
+  `~/.qoder` no longer steals the verdict.
+
+The v3.2.7 baseline (three-host `PreToolUse` guard, qoder-cn detection, evidence emission)
+is unchanged; v3.2.8 tightens the same contract.
 
 ## 🏗️ Plugin Architecture
 
 ### System Overview
 
-ZCode Expert System v3.2.7 is an expert-routing system for ZCode, Claude Code, and Qoder Desktop. It ships the full persona prompts of **331 specialists** from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
+ZCode Expert System v3.2.8 is an expert-routing system for ZCode, Claude Code, and Qoder Desktop. It ships the full persona prompts of **331 specialists** from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
 
 | Axis | Question | Implementation |
 |---|---|---|
@@ -134,6 +156,43 @@ name = self-review, regardless of the self-declared category),
 `S6.L0_REQUIRES_DISPATCH` and `S6.REVIEW_IDENTITIES`. Deleting the ledger while
 briefs/reports remain is itself a failure — deleting evidence is not cleanup.
 Covered by `tests/test_dispatch_evidence.py`.
+
+### Scale-axis residual risks (fix round 4)
+
+The readonly branch no longer relies on sequencing words alone: the task text is
+split on `[，。；、,.;\n：:—－（）()|]`, and any clause that stands apart from a readonly-context
+clause and still carries a non-nominalized write signal vetoes readonly
+(`审查这个 PR，重启服务`, `分析这个方案。部署到生产` → light). Remaining, accepted
+limitations:
+
+- **Fixed (round 5): in-clause sequential handoff**: a readonly word no longer exempts
+  the execution that follows it — inside one clause, `readonly word → sequential marker
+  (后/完/之后/再/并) → write verb` is a two-beat task. `分析这个方案并部署到生产`,
+  `评估这个方案，分析后部署到生产`, `看看这个报告，分析并重启服务`,
+  `评审这个方案，评估后上线` are all light (they were readonly in round 4).
+  Residual: `分析这个方案，后续工作再谈` stays readonly (no table signal in beat 2).
+- **Fixed (round 5): separator completion**: `分析这个方案：部署到生产`,
+  `分析这个方案——部署到生产`, `分析这个方案（部署到生产）`,
+  `分析这个方案|部署到生产` are now light (full-width/half-width colon, dashes,
+  parentheses and pipe are clause separators).
+- **Residual (round 5): enumeration mistaken for a clause boundary**: the ideographic
+  comma is not a clause boundary in Chinese enumerations, so write verbs inside list
+  items read as a second beat — `评估一下这个方案，从部署、监控、回滚几个方面` is light,
+  `分析这个模块，架构、部署、测试都讲讲` is large. Accepted mis-injury (readonly → more
+  gates, fail-closed); fixing it needs enumeration detection.
+- **Residual (round 5): verbs missing from the table**: `看一下这个报告，敲定最终版本`
+  stays readonly (`敲定` is not in `WRITE_SIGNALS`) — same family as the noun/attributive
+  gap above, pending a vocabulary decision.
+- **Noun / attributive usage cannot be exhausted**: 预案 / 日志 / 准确率 / field names
+  are not covered by the nominal-suffix table, so write verbs in the same clause as
+  readonly context stay exempt and may still cost a readonly verdict
+  (`应急响应预案帮我评估一下`, `看看 update 日志里有什么风险`). The design/plan family
+  (设计 / 规划 / 起草 / 制定) likewise never forms a second beat on its own, so
+  `分析这个模块并设计提高准确率` stays readonly.
+- **Close/open asymmetry**: `这个开关怎么关` is readonly (bare 关 is not a signal) while
+  `怎么关闭这个开关` is light — kept deliberately, pending a vocabulary decision.
+- **English verbs**: `review the deploy plan` is light (`deploy` is matched as a whole
+  word; there is no English readonly-context table).
 
 ### Role × Specialist Matrix (Workflow Roles)
 
@@ -462,6 +521,20 @@ registered by convention-based scanning of `agents/`.
 
 Restart the selected host after installation (the Agent list is loaded at session start).
 
+Then verify the guard on every host (same command shape; the **first line** is the verdict):
+
+```bash
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=claude-code
+node "<Qoder skill dir>/hooks/guard-dispatch.mjs" --doctor --host=qoder
+```
+
+Only `MOUNTED=true` means the guard actually runs; `MOUNTED=false` is zero protection
+(the reason is in `MOUNTED_BASIS`, and each `MOUNTED[zcode|claude|qoder]` line reads only
+its own evidence). On ZCode you must additionally enable hooks in Settings → Plugins,
+grant trust to the plugin root, and restart the session; on Claude Code run
+`/reload-plugins` or restart; on Qoder restart or start a new task.
+
 ### uninstall
 
 ```bash
@@ -492,18 +565,134 @@ files, commands, Agents and Hook/registration entries.
   `<!-- zcode-expert-system:qoder-adapter -->` ownership marker when the
   manifest is lost). User commands/agents with the same name are preserved, and
   only this plugin's `UserPromptSubmit` and `PreToolUse` guard entries are removed
-  from `~/.qoder/settings.json`. Backups and the runtime context store are kept by
-  default; `--purge` deletes them.
+  from `~/.qoder/settings.json`. Skill directories are judged at **content
+  level** (baseline = the install source reproduced for that skill): notes you
+  added or in-place edits get the directory **renamed** to `.bak-<ts>` and the
+  path is printed; `--purge` is the only path that deletes it. Commands/agents
+  you edited (content differs from the install source) are archived to
+  `expert-system/backups/qoder-<kind>-<ts>/` before removal. Backups and the
+  runtime context store are kept by default; `--purge` deletes them.
 - **ZCode**: manifest-driven deletion only (never prefix sweeps), with the old
-  skill directory backed up before overwrite. `skills/zcode-expert-system.bak-*`
-  backups are cleaned automatically only when they contain nothing but plugin
-  output; a backup holding user-added files is kept and its path is printed.
-  `--purge` additionally removes those backups and
-  `~/.zcode/expert-system/context/`.
+  skill directory backed up before overwrite. User data is judged at
+  **content-level**: every file in a skill directory or backup is compared
+  against the current install source (size + sha256; `SKILL.md` is normalized on
+  the *source* side to produce the expected bytes while the live copy is read
+  raw, so frontmatter you add counts as a change). Extra files or any changed
+  content count as your data. So `skills/zcode-expert-system.bak-*` is cleaned
+  automatically only when it is a pure plugin copy; a backup holding an added
+  file or an **in-place edit** of a plugin file is kept and its path is printed.
+  The live `skills/zcode-expert-system` directory is checked the same way: if it
+  holds your data it is renamed to `.bak-<ts>` and kept instead of being deleted
+  (the rename happens before the plugin cache is removed and aborts the uninstall
+  if it fails). **Commands and agents** follow the same rule: before an install
+  overwrite or a manifest-driven uninstall delete, their bytes are compared with
+  the install source; edited files are moved to
+  `expert-system/backups/<host>-<kind>-<ts>/<relative path>` (for example
+  `zcode-commands-<ts>/wf/plan.md`) and printed, while unchanged files leave no
+  backup litter. Legacy `.bak-*` sidecar backups are cleaned only when they are
+  pure plugin copies. `--purge` is the only path that removes those backups, the
+  backup area and `~/.zcode/expert-system/context/`.
 
 In a non-interactive terminal the historical default remains Claude Code + ZCode.
 
+All three hosts share the same retention rules (the unified `install.js` entry;
+`--purge` is the only exception):
+
+| Item | Default uninstall | `--purge` |
+|---|---|---|
+| Plugin files / registration / hooks / marketplace dir | removed | removed |
+| `expert-system/guard/guard.key` | **kept** (reinstall keeps the key; existing anchors stay valid) | removed |
+| `expert-system/guard/mode.default` | **kept** (your manual mode choice survives reinstall) | removed |
+| `expert-system/guard/guard-audit.jsonl`, `audit-sidecar-*.jsonl` | **kept** (audit evidence) | removed |
+| `expert-system/guard/guard-probe.jsonl`, `guard-audit-failures.json` | removed (otherwise the doctor keeps reporting `PROBE=ok` after uninstall) | removed |
+| `expert-system/context/` runtime data | kept | removed |
+| Live skill dir `skills/zcode-expert-system` | removed when it is a pure plugin copy; holds your data (extra file / in-place edit) → renamed to `.bak-<ts>` and kept, path printed | removed |
+| Skill backups `skills/*.bak-*` | pure plugin copies removed; backups holding user data (extra file / changed content) kept and printed | all removed |
+| Commands and agents (`commands/**`, `agents/*.md`) | bytes compared with the install source before overwrite/delete; edited files move to `expert-system/backups/<host>-<kind>-<ts>/` and are printed, unchanged files produce no backup | backup area removed too |
+
+```bash
+node scripts/install.js --uninstall --zcode        # one host
+node scripts/install.js --uninstall --all          # all hosts
+node scripts/install.js --uninstall --zcode --purge
+node scripts/install.js --uninstall --all --dry-run  # zero writes
+```
+
+After uninstalling, verify: the **first line must be `MOUNTED=false`**, and
+`MOUNTED_BASIS` explains why:
+
+```
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
+```
+
+- `hooks_enabled_missing` — the host never enabled `hooks.enabled` (normal).
+- `hooks_enabled_true_plugin_missing:<path>` — `hooks.enabled` is still true but
+  the plugin is gone. Turn hooks off in Settings → Plugins, or reinstall; do not
+  read this as "still protected".
+- `settings_registered_plugin_missing` (Claude / Qoder) — `settings.json` still
+  registers `guard-dispatch.mjs`, but the deployed guard file is gone (neither the
+  skills copy nor the plugin cache holds it). Registration is a *declaration*, not
+  proof it runs; reinstalling clears this basis.
+- `audit_stale_plugin_missing` (Claude / Qoder) — the audit log is retained by
+  design while the plugin files are deleted; this is the normal post-uninstall state.
+
+### Guard troubleshooting
+
+| Symptom | Check / fix |
+|---|---|
+| First line `MOUNTED=false` | The guard is **not running** (zero protection). ZCode: `hooks_enabled_missing` means enable hooks in Settings → Plugins, grant trust, then restart the session; `hooks_enabled_true_plugin_missing` is explained above. Claude/Qoder: `no_mount_evidence` means reinstall and confirm the hook registration exists. Each `MOUNTED[zcode|claude|qoder]` line reads only its own evidence. |
+| `anchor_error` / anchor signature failure | Missing or rotated key: `guard.key` lives at `~/.<host>/expert-system/guard/guard.key` (kept by default uninstall; `--purge` deletes it). Without a key the guard treats the anchor as absent — `general-purpose` downgrade is refused, `anchor_error` is recorded, and no half-trusted evidence is emitted. Re-generate the anchor after a key change; `--purge` invalidates old anchors by definition. |
+| Before switching to `enforce` | Run `shadow` for a full 48h: every audit line's `input_shape` must be `ok` (not `empty`/`unparsable`/`non_object`/`missing_tool_name`) and `reason_code` must not pile up. Then set `mode.default` to `enforce`. Mode resolution is strictest-wins: any host writing `enforce` takes effect and `ZES_GUARD_MODE=off` cannot lower it. |
+| `PROBE=degraded` | `SessionStart` is declared but no probe line for this version exists yet (no new session since install), or the host does not support it (`PROBE_SUPPORTED=false`, as with Qoder). The first `PreToolUse` audit line serves as fallback evidence. |
+
 ## ⚙️ Configuration
+
+### Enabling the dispatch guard on ZCode (3 manual steps)
+
+ZCode loads plugin hooks **only** from `<pluginRoot>/hooks/hooks.json`, and the host's hook
+runner is constructed behind `config.hooks?.enabled` — which is off by default. The plugin
+cannot flip that switch (writing unverified user-level settings would fake protection), so
+after `zcode-expert-system install` do these three steps:
+
+1. Settings → Plugins → `zcode-expert-system`: enable hooks (`hooks.enabled=true`).
+2. Grant trust for the plugin root (`trust grant` on the printed path); untrusted workspace
+   hooks are skipped by the host.
+3. Restart the ZCode session (hooks load at session start; hot reload does not apply).
+
+Then verify — the **first line** must read `MOUNTED=true` (the per-host
+`MOUNTED[zcode]` line is the authoritative one when several hosts are installed):
+
+```
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
+python zcode_dev_workflow.py doctor        # same output, forwarded
+```
+
+`MOUNTED=false` means the guard is **not** running (zero protection): the doctor reports it
+rather than pretending. `MOUNTED[zcode|claude|qoder]` are evaluated independently (ZCode only
+reads `~/.zcode/cli/config.json` `hooks.enabled` — `~/.zcode/config.json` and
+`~/.zcode/settings.json` are non-authoritative files other tools may write, so they are **not**
+mount evidence and an `enabled:true` there cannot turn the doctor green; when mounted,
+`MOUNTED_BASIS=hooks_enabled_true:<path>` names the winning file. Claude/Qoder accept a
+registered `guard-dispatch.mjs` in their settings (provided the deployed copy is present —
+otherwise `settings_registered_plugin_missing`) or their own growing audit), and `MOUNTED`
+repeats the target host, which is `unknown` (hence `false`) when no host signal exists.
+`MODE_SOURCE` answers "who chose this mode": `host_env` / `installer_default` /
+`builtin_shadow`, with `MODE_DEFAULT_PATH` naming the winning file.
+
+### Mode default (no env injection on process hooks)
+
+`process`-type hooks have no `env` field, so `ZES_GUARD_MODE` cannot be injected through
+`hooks.json`. The installers write `<hostHome>/expert-system/guard/mode.default` (default
+`shadow`, **never overwritten** on reinstall) — this holds for the **standard** install only
+(Claude Code via local marketplace registration, plus the ZCode/Qoder installers). The
+`ZES_CLAUDE_INSTALL=legacy` fallback, or a run without the `claude` CLI, only copies files
+into the old cache directory: the legacy fallback install does not write guard.key/mode.default,
+so "reinstall keeps the key" has nothing to keep there. The effective mode is
+`strictest(host env, every existing <hostHome>/expert-system/guard/mode.default)` over
+`off < shadow < enforce` — tightening only: `ZES_GUARD_MODE=off` cannot downgrade an
+installer-written `enforce`, and a stricter default written by one host is honoured even when
+another host (or a stray empty host directory) is detected first. No
+`guard-config.json` is added inside the plugin: nothing writable by the controlled side may
+look like a trust root.
 
 ### No separate LLM/Embedding service needed
 
@@ -554,6 +743,91 @@ readonly/light scale). It runs in one of three modes via `ZES_GUARD_MODE`:
 `shadow` (default — audit only, never blocks), `enforce` (deny + exit 2), or `off`.
 Failures are fail-closed under `enforce`. Every decision is appended to
 `<host-home>/expert-system/guard/guard-audit.jsonl`. It never reads `tool_input.prompt`.
+If the audit write fails it retries once (two attempts total); a persistent failure falls
+back to a sidecar and arms a consecutive-failure breaker. **Each invocation writes exactly
+one audit row and at most one stderr line.**
+
+**Guard-side residual risks (round-7/8 measurements, accepted biases):**
+
+- **Counter read/write landing zones could disagree (fixed this round)**: the failure
+  counter `guard-audit-failures.json` has two candidate landing zones (audit dir and
+  `os.tmpdir()/zes-guard-sidecar/`). Reading used to take only the *first existing* file while
+  a failed write fell back to TMP, so a stale read-only/locked counter (consecutive=0) left in
+  the audit dir was read forever: every call computed 0+1, the breaker never armed and
+  `enforce` returned rc=0 indefinitely (a permanent fail-open); a stale value ≥3 caused the
+  mirror-image permanent deny. `readFailureState` now takes `max(consecutive)` across **all**
+  landing zones, and a successful write (including reset-to-zero) removes the stale file at the
+  other landing zone (best effort). Measured on the locked-stale-counter reproduction: before
+  the fix 4 consecutive calls returned 0,0,0,0; after it 0,0,2,2. With a stale value of 2, the
+  pre-fix build reset nothing and stayed at rc=2 after one successful audit write; the fixed
+  build recovers (0,0).
+- **`tool_name` surrounding whitespace is now normalized (case stays sensitive)**:
+  `" Agent"` / `"Agent "` were outside the three-tool set, so they returned rc=0 with zero
+  audit rows — a whitespace-padded dispatch slipped past the guard. The guard now `trim()`s
+  `tool_name` and compares exactly against `Agent`/`Task`/`Workflow`, so padded values enter
+  the normal dispatch decision and audit (the row records the trimmed name). Case variants
+  such as `"agent"` are still treated as non-dispatch and allowed without audit — the host
+  matcher only emits the three exact spellings, so no such variant can be a real dispatch.
+- **Non-atomic counter read-modify-write**: `guard-audit-failures.json` is read, incremented
+  and rewritten without a lock, so concurrent `PreToolUse` calls can overwrite each other and
+  delay the breaker. This only shifts *when* a long-running audit outage is detected; single
+  decisions stay correct.
+- **A working sidecar does not clear the breaker**: only a successful *main* audit write
+  resets the counter. While the main audit stays unwritable, `enforce` keeps denying with
+  `audit_unavailable` even though `audit-sidecar-<date>.jsonl` records every call.
+- **Both landing zones unwritable ⇒ `enforce` denies immediately (fixed this round)**: when
+  `ZES_GUARD_LOG_DIR` is a regular file and `TMP/TEMP/TMPDIR` points below it, the counter
+  cannot be persisted and the breaker would never grow. Now "audit failed **and** failure
+  state is not persistable" denies on the **first** call under `enforce` (the reason states
+  it explicitly); under `shadow` it only warns on one stderr line and allows. Measured:
+  before the fix 4 consecutive calls returned rc=0 with empty stderr; after it, 3 calls all
+  return rc=2 with exactly one stderr line each.
+- **tmp sidecar is shared across hosts**: `os.tmpdir()/zes-guard-sidecar/` and its counter are
+  shared by every host/session on the machine, so one host's failures can trip another host's
+  breaker early (timing only, never wrong allows). Set `ZES_GUARD_LOG_DIR` per host to isolate.
+- **A host that omits `tool_name` is denied across the board**: the shape check requires
+  `tool_name` to be a non-empty string; missing / numeric / boolean / array / blank values all
+  map to `missing_tool_name`, which under `enforce` rejects **every** tool call, not just
+  `Agent`/`Task`/`Workflow`. Before switching to `enforce`, run `shadow` for a full 48h and
+  confirm every `input_shape` in `guard-audit.jsonl` is `ok`.
+- **Signed anchors (v3.2.8, canonical v2): the signature raises the bar, it is not a
+  trust boundary.** A `general-purpose` dispatch is released only when all of these hold:
+  the ledger `progress.md` carries `<!-- plan_id: <12hex> -->` in its first 60 lines, the
+  `dispatch.json` anchor verifies with HMAC-SHA256 over
+  `v2|plan_id|dispatch_id|scale|role|task_hash|issued_at|nonce|project_hash|agent`,
+  `anchor.plan_id === ledger.plan_id`, and `anchor.project_hash === sha256(normalized
+  project root)`. Anchors older than 24h (or dated >5min in the future) are rejected as
+  `anchor_expired`; a valid signature bound to another project root is rejected as
+  `anchor_project_mismatch`, so copying a whole "valid anchor + valid ledger" bundle from
+  another project no longer works. The "anchor and ledger share one `.superpowers/sdd`
+  root" clause is **structurally always true** under root-scoped enumeration and is no
+  longer counted as an independent defence: C5 (cross-plan / cross-project stitching) is
+  closed by `project_hash + plan_id + root-scoped enumeration`.
+  **Old anchors without `signature`/`sig_version`, or with any `sig_version` other than
+  v2, no longer release `general-purpose`** — that is deliberate (a grace window would
+  keep a known exploitable path open); re-run `plan` and copy the emitted `ledger.marker`
+  into the ledger to recover. The key lives at
+  `~/.<host>/expert-system/guard/guard.key` (override with `ZES_GUARD_KEY_FILE`, create
+  with `python zcode_dev_workflow.py keygen` — never overwritten). **Any process running
+  as the same OS account can read that key**, so the signature only turns "write three
+  lines of JSON" into "locate the key, reproduce the canonical string, compute the HMAC".
+  The real boundary remains the whitelist gate (registered expert names). With no key the
+  CLI writes **no** anchor and records `anchor_error` instead of emitting a half-trusted
+  one. Search stops at the project root (`.git`, else `.superpowers`, else cwd).
+- **Residual risk: an anchor is visible to descendants of its project root.** Same root,
+  different cwd is the same project — that is intended (dispatching from a subdirectory
+  must not look "anchor-less"). If a shared, world-writable directory such as `%TEMP%`
+  becomes the project root (a leftover `.superpowers` below it), its descendants can
+  borrow the anchor: the risk is still there. **Avoid generating anchors in shared
+  locations like `%TEMP%`.** A nested directory that is itself a project root (has
+  `.git`) still does not inherit ancestor anchors. Separately, **when the ledger has no
+  valid plan_id marker in its first 60 lines, `general-purpose` is denied outright
+  (fail-closed)**; the template placeholder `<!-- plan_id: 待 plan 输出填写 -->` is not a
+  marker until it is replaced.
+- **Residual risk (D4): mechanical evidence checks prove information is present, not true.**
+  The Bug-evidence gate rejects placeholder-filled sections and requires at least one of
+  command / number / backticked fragment per token, but it cannot tell whether the command
+  was ever run or the root cause is correct. Semantic review stays with the S6 review expert.
 
 Explicit entry points that actually exist:
 
@@ -772,4 +1046,4 @@ Questions or suggestions? Open a GitHub Issue.
 
 ---
 
-**ZCode Expert System v3.2.7** — smarter collaboration between AI experts 🚀
+**ZCode Expert System v3.2.8** — smarter collaboration between AI experts 🚀

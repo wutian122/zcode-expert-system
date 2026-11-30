@@ -37,8 +37,10 @@
  * 用法：
  *   node scripts/install.js              安装 / 升级
  *   node scripts/install.js --dry-run    只打印计划，零写入
- *   node scripts/install.js --uninstall  卸载（保留 ~/.zcode/expert-system 下的用户运行时数据）
+ *   node scripts/install.js --uninstall  卸载（默认保留 guard.key / mode.default 与审计日志）
  *   node scripts/install.js --uninstall --dry-run  只打印卸载计划
+ *   node scripts/install.js --uninstall --zcode|--claude-code|--qoder|--all [--purge]
+ *        --purge 连密钥、模式默认值、审计日志、context 运行时数据一并清除
  */
 
 const fs = require('fs');
@@ -46,6 +48,9 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
+// 守卫用户级落位（mode.default / guard.key）——与 hooks/guard-dispatch.mjs
+// 同口径的唯一写入口（plan v2 §4.3、§7.4）。
+const guardMode = require('./guard-mode');
 
 const PLUGIN_NAME = 'zcode-expert-system';
 const SKILL_NAME = 'zcode-expert-system';
@@ -71,8 +76,9 @@ const LEGACY_PLUGIN_ID = `${PLUGIN_NAME}@${MARKETPLACE}`;
 // --dry-run：只打印计划，不动磁盘。所有写/删操作都经 guard() 收口。
 const DRY_RUN = process.argv.includes('--dry-run');
 
-// --purge：卸载时连用户运行时数据（context/）与备份目录一起清理，彻底删除。
-// 不加此标志时保留 context/（属用户数据），仅清理部署残留（备份、空目录、空 expert-system）。
+// --purge：卸载时连用户运行时数据一起清理——context/、备份目录、以及守卫的
+// guard.key / mode.default / 审计日志，实现「卸载后不留任何本插件数据」。
+// 不加此标志时保留上述守卫与运行时数据（重装不换密钥、存量锚点不失效）。
 const PURGE = process.argv.includes('--purge');
 
 /** 执行一个破坏性动作；dry-run 时只打印不执行。 */
@@ -149,6 +155,10 @@ const SKIP_NAMES = new Set([
   // vendor/skills/zes-* 由步骤 1c' 单独部署为兄弟目录，
   // 不得被 copyDir(PROJECT_ROOT, skillDest) 整树嵌进技能目录。
   'vendor',
+  // 审计/本地调查产物（修复轮 16）：`-X/` 是审计工作目录，根 `dispatch.json`
+  // 是守卫的派发审计样本。两者都不是插件运行时资产，整树复制进插件缓存
+  // 等于把用户审计日志搬进分发包。
+  '-X', 'dispatch.json',
 ]);
 
 // 运行时产物目录：相对于项目根的 POSIX 风格路径，部署时整体跳过
@@ -689,74 +699,300 @@ function removePath(target, label) {
 }
 
 /**
- * 覆盖目录前先改名备份，返回 { path, hasUserFiles }。
+ * 覆盖/删除目录前的「用户数据」判定——**内容级**（轮 15 · P2-B）。
  *
- * `hasUserFiles` 判定：备份目录里是否存在「本插件不会产出」的文件。
- * 插件产出的顶层条目是固定集合（见 PLUGIN_OUTPUTS）；集合外的文件说明
- * 用户自己加过东西，此时**备份不得自动删除**——自动清理等于换个方式
- * 销毁用户数据。
+ * 旧实现 `hasUserFiles` 只比顶层文件名：用户对插件文件（如
+ * `references/stage-S1-design.md`）的**原地修改**在重装生成备份后被判
+ * 「无用户文件」而自动 rmSync——用户改的那一行连同备份一起消失。
+ *
+ * 新口径：以**当前安装源**为基准逐文件比对（size 先筛、相等再比 sha256）。
+ * 判定基准 = 安装器真实写进技能目录的那棵树，即把 `PROJECT_ROOT` 按
+ * 步骤 1b/1c/1d 的同一套变换复现一遍：
+ *   · 每层跳过 `SKIP_NAMES`，深层再跳过 `SKIP_REL_PATHS`（如 context/store）；
+ *   · 顶层剔除 `SKILL_OUTPUT_REMOVED`（package.json / .zcode-plugin / bin /
+ *     observability.py）；
+ *   · `scripts/install.js`、`scripts/_deploy_run_tmp.js` 不随部署；
+ *   · 顶层 `SKILL.md` 按 `normalizeSkillMd` 规范化后再比（否则每个纯副本
+ *     都会被判「内容不同」，空备份永久清不掉）。
+ * 变换规则与安装代码同源，复制规则改了这里自然跟上（轮 14 · P1-2 的教训）。
+ *
+ * 判定结果：备份里存在「多余文件」（源树没有）或「内容不同」（源树有但内容
+ * 变了）即视为用户修改；源树读不到 / 文件读不到 → 保守判「有用户数据」。
  */
-const PLUGIN_OUTPUTS = new Set([
-  'SKILL.md', 'README.md', 'README_CN.md', 'LICENSE', 'package.json',
-  'zcode_expert_system.py', 'zcode_dev_workflow.py', 'skill_entry.py',
-  'config', 'agents', 'references', 'templates', 'commands', 'context',
-  'docs', 'hooks', 'scripts', 'bin', '.zcode-plugin',
-  // copyDir(PROJECT_ROOT, skillDest) 会把源树根的这些条目一并带进部署目录
-  // （见步骤 1c 的剔除清单：只剔 package.json / .zcode-plugin / bin）。
-  // 它们不是用户内容——漏登记会让每个备份都被判 hasUserFiles=true，
-  // 「空备份自动清理」永久失效（C1 复审实测：`.claude-plugin` 即是此例）。
-  '.claude-plugin', '.claude', '.gitignore', 'icon.png', '.zcode',
-  // 'tests' 已移除（P8 批次三 Task 8）：源树从不部署 tests/，把它算进
-  // 「插件产物」会让用户自建的 tests/ 在备份时被判 hasUserFiles=false
-  // 而连备份一起删——数据销毁方向。
-]);
+const SKILL_OUTPUT_REMOVED = new Set(['package.json', '.zcode-plugin', 'bin',
+  'observability.py']);
+
+const INSTALL_SOURCE_SKIP_REL = new Set(['scripts/install.js',
+  'scripts/_deploy_run_tmp.js']);
+
+function sha256(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+// 安装源参考树：rel(posix) → sha256，整个进程只建一次。
+let REFERENCE_TREE = null;
+
+function referenceTree() {
+  if (REFERENCE_TREE) return REFERENCE_TREE;
+  const map = new Map();
+  let readable = true;
+  const walk = (dir, relPrefix) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      readable = false;
+      return;
+    }
+    for (const entry of entries) {
+      if (SKIP_NAMES.has(entry.name)) continue;
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (SKIP_REL_PATHS.has(rel) || INSTALL_SOURCE_SKIP_REL.has(rel)) continue;
+      if (!relPrefix && SKILL_OUTPUT_REMOVED.has(entry.name)) continue;
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs, rel);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      let buf;
+      try {
+        buf = fs.readFileSync(abs);
+      } catch {
+        readable = false;
+        continue;
+      }
+      if (rel === 'SKILL.md') {
+        buf = Buffer.from(normalizeSkillMd(buf.toString('utf8')), 'utf8');
+      }
+      map.set(rel, { size: buf.length, digest: sha256(buf) });
+    }
+  };
+  walk(PROJECT_ROOT, '');
+  REFERENCE_TREE = { map, readable: readable && map.size > 0 };
+  return REFERENCE_TREE;
+}
 
 /**
- * 备份目录里是否含「本插件不会产出」的文件（用户自建内容）。
+ * 检查目录里是否有「用户数据」：返回 { hasUserFiles, reasons, unverified }。
  *
- * 安装侧（backupDir）与卸载侧（步骤 5a 的备份清理）共用同一判定：
- * 两处口径必须一字不差，否则会出现「安装时判定有用户文件而保留、
- * 卸载时却按另一套规则当垃圾删掉」的数据销毁路径。
- * 读不到目录时返回 true——宁可不删。
+ * 安装侧（backupDir）、卸载侧（步骤 3 在用目录 / 步骤 5a 备份清理）共用
+ * 同一判定——三处口径必须一字不差，否则会出现「一处判定有用户文件而保留、
+ * 另一处却按另一套规则当垃圾删掉」的数据销毁路径。
+ * 参考树不可用 / 目录读不到 → hasUserFiles=true（宁可不删）。
  */
-function hasUserFiles(dir) {
-  try {
-    return fs.readdirSync(dir).some((name) => !PLUGIN_OUTPUTS.has(name));
-  } catch {
-    return true;
+function inspectUserFiles(dir) {
+  const ref = referenceTree();
+  if (!ref.readable) {
+    return { hasUserFiles: true, unverified: true,
+      reasons: ['安装源不可读，无法比对（保守保留）'] };
   }
+  const reasons = [];
+  let unverified = false;
+  const walk = (abs, relPrefix) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(abs, { withFileTypes: true });
+    } catch {
+      unverified = true;
+      reasons.push(`无法读取：${relPrefix || '.'}`);
+      return;
+    }
+    for (const entry of entries) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const child = path.join(abs, entry.name);
+      if (entry.isDirectory()) {
+        walk(child, rel);
+        continue;
+      }
+      if (!entry.isFile()) {          // 符号链接等非常规条目：一律按用户数据
+        reasons.push(`多余文件（非常规）：${rel}`);
+        continue;
+      }
+      if (!ref.map.has(rel)) {
+        reasons.push(`多余文件：${rel}`);
+        continue;
+      }
+      const expect = ref.map.get(rel);
+      let stat;
+      try {
+        stat = fs.statSync(child);
+      } catch {
+        unverified = true;
+        reasons.push(`无法读取：${rel}`);
+        continue;
+      }
+      // size 先筛：不等即判「内容不同」，省掉一次读盘+哈希。
+      // 修复轮 16 · P2-2：SKILL.md 也恢复 size 预筛——期望字节是**源侧规范化
+      // 后**的长度，live 侧比的是原始字节长度（不再先 normalize live）。
+      if (stat.size !== expect.size) {
+        reasons.push(`内容不同：${rel}`);
+        continue;
+      }
+      let buf;
+      try {
+        buf = fs.readFileSync(child);
+      } catch {
+        unverified = true;
+        reasons.push(`无法读取：${rel}`);
+        continue;
+      }
+      // 修复轮 16 · P2-2：live 侧**只读原始字节**。旧实现对 live SKILL.md 也
+      // 跑 normalizeSkillMd，老板新加进 frontmatter 的字段被抹平 → 误判
+      // 「无改动」并连备份一起清掉。期望值已在 referenceTree 侧规范化，
+      // 这里必须逐字节比（源 = 规范化后字节，live = 磁盘原文）。
+      if (sha256(buf) !== expect.digest) reasons.push(`内容不同：${rel}`);
+    }
+  };
+  walk(dir, '');
+  return { hasUserFiles: reasons.length > 0, unverified, reasons };
+}
+
+/** 兼容包装：只看布尔。 */
+function hasUserFiles(dir) {
+  return inspectUserFiles(dir).hasUserFiles;
 }
 
 function backupDir(target) {
   if (!fs.existsSync(target)) return null;
   const bak = `${target}.bak-${Date.now()}`;
   act(`备份 ${target} → ${bak}`, () => fs.renameSync(target, bak));
-  if (DRY_RUN) return { path: null, hasUserFiles: false };
+  if (DRY_RUN) return { path: null, hasUserFiles: false, reasons: [] };
 
-  return { path: bak, hasUserFiles: hasUserFiles(bak) };
+  const verdict = inspectUserFiles(bak);
+  return { path: bak, hasUserFiles: verdict.hasUserFiles, reasons: verdict.reasons };
 }
 
-function writeAgentFile(dest, rendered) {
+/** 用户数据证据的一句话摘要（日志用，避免刷屏）。 */
+function userDataHint(reasons) {
+  const shown = (reasons || []).slice(0, 3).join('；');
+  const more = (reasons || []).length > 3 ? `；等 ${reasons.length} 处` : '';
+  return shown + more;
+}
+
+// ---------- commands / agents 的归档备份区（修复轮 16 · P2-3）----------
+//
+// 统一口径（覆盖与按清单删除共用）：先与「源期望内容」逐字节比，内容不同
+// = 老板改过 → 移入 `<hostHome>/expert-system/backups/<host>-<kind>-<ts>/<相对
+// 路径>` 保留并打印路径；内容相同 → 直接覆盖/删除，不产生备份垃圾。
+// `--purge` 才连备份区一起删（ZCode 侧即整个 expert-system/ 目录）。
+// 时间戳按进程固定：同一次安装/卸载的所有归档落进同一个 `<kind>` 目录。
+const ARCHIVE_STAMP = new Date().toISOString().replace(/[:.]/g, '-');
+
+function archiveRoot(zcodeDir, kind) {
+  return path.join(zcodeDir, 'expert-system', 'backups',
+    `zcode-${kind}-${ARCHIVE_STAMP}`);
+}
+
+/**
+ * 内容与期望不同 → 把 dest 移入归档区（保留相对路径）。
+ *
+ * @returns {string|null} 归档后的绝对路径；文件不存在或内容相同 → null
+ * @throws 读不到现有文件时抛出（**不得无备份覆盖**，宁可直接失败）
+ */
+function archiveIfChanged(dest, expectedBuf, { zcodeDir, kind, rel }) {
+  if (!fs.existsSync(dest)) return null;
+  let current;
+  try {
+    current = fs.readFileSync(dest);
+  } catch (err) {
+    throw new Error(
+      `无法读取待覆盖的 ${kind} 文件（拒绝无备份覆盖）：${dest}：${err.message}`);
+  }
+  if (current.equals(expectedBuf)) return null;
+  const target = path.join(archiveRoot(zcodeDir, kind), rel);
+  act(`备份被改动的 ${kind} 文件 ${rel} → ${target}`, () => {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.renameSync(dest, target);
+  });
+  if (!DRY_RUN) {
+    log(`  备份被改动的 ${kind} 文件（内容与安装源不同）：${target}`);
+  }
+  return target;
+}
+
+/** 源树里某个 agents/*.md 对应的期望部署内容（渲染后）；源里没有 → null。 */
+const EXPECTED_AGENT_CACHE = new Map();
+
+function expectedAgentContent(fileName) {
+  if (EXPECTED_AGENT_CACHE.has(fileName)) return EXPECTED_AGENT_CACHE.get(fileName);
+  const srcFile = path.join(PROJECT_ROOT, 'agents', fileName);
+  let rendered = null;
+  if (fs.existsSync(srcFile)) {
+    try {
+      const raw = fs.readFileSync(srcFile, 'utf8');
+      if (fileName.startsWith('manager-')) {
+        rendered = buildAgentFile(
+          fileName.slice('manager-'.length, -'.md'.length), raw, MANAGER_COLORS);
+      } else if (fileName.startsWith('expert-')) {
+        const eid = fileName.slice(0, -'.md'.length);
+        rendered = buildAgentFile(
+          eid, raw, CATEGORY_COLORS, EXPERT_CATEGORY[eid] || 'business-support');
+      }
+    } catch {
+      rendered = null;
+    }
+  }
+  EXPECTED_AGENT_CACHE.set(fileName, rendered);
+  return rendered;
+}
+
+/**
+ * 清理历史 `.bak-*` 侧车备份（P3-2 旧实现无条件删）——**内容级**：
+ * 只有与当前安装源渲染结果逐字节一致的「纯插件副本」才自动清理；
+ * 含用户改动、或无法与源比对的一律保留并打印（修复轮 16 · P2-3 ③）。
+ */
+function cleanupAgentSidecars(agentsDir, baseName) {
+  let names;
+  try {
+    names = fs.readdirSync(agentsDir).filter(n => n.startsWith(`${baseName}.bak-`));
+  } catch {
+    return;
+  }
+  if (!names.length) return;
+  const expected = expectedAgentContent(baseName);
+  for (const old of names) {
+    const p = path.join(agentsDir, old);
+    if (expected === null) {
+      log(`  保留旧备份 ${old}（无法与安装源比对，按用户数据保留）`);
+      continue;
+    }
+    let content;
+    try {
+      content = fs.readFileSync(p, 'utf8');
+    } catch {
+      continue;
+    }
+    if (content !== expected) {
+      log(`  保留旧备份 ${old}（含用户改动）`);
+      continue;
+    }
+    act(`清理纯插件副本备份 ${old}`, () => fs.rmSync(p, { force: true }));
+    if (!DRY_RUN) log(`  已清理纯插件副本备份 ${old}`);
+  }
+}
+
+function writeAgentFile(dest, rendered, opts = {}) {
   // agents/ 覆盖前备份（P8 批次三 Task 8）：此前直接 writeFileSync 覆盖，
   // 用户自建/其他插件投放的同名 manager-*/expert-* 文件会静默丢失——
   // 技能目录有 backupDir，这里对齐「覆盖前备份」契约，并更进一步：
   // 内容未变化时整段跳过（幂等重装不产生 .bak 垃圾）。
-  // 备份不进 deployedAgentNames 清单 → 卸载按清单删，不触碰 .bak-*。
+  // 修复轮 16 · P2-3：改为「内容比对 + 归档到 backups/zcode-agents-<ts>/」，
+  // 与卸载侧、Qoder 侧同一口径；历史 .bak-* 侧车按内容级判定清理。
+  const base = path.basename(dest);
+  if (opts.agentsDir) cleanupAgentSidecars(opts.agentsDir, base);
   if (fs.existsSync(dest)) {
     const current = fs.readFileSync(dest, 'utf8');
     if (current === rendered) return;            // 幂等：内容一致不写不备
-    const bak = `${dest}.bak-${Date.now()}`;
-    // P3-2：覆盖前清理历史 .bak-*，仅保留最近 N=1 个备份（即删除全部旧 .bak，
-    // 只留本次新生成的一个），避免重复部署累积 .bak-* 垃圾。
-    const dir = path.dirname(dest);
-    const base = path.basename(dest);
-    const existingBaks = fs.readdirSync(dir).filter(n => n.startsWith(base + '.bak-')).sort();
-    const N = 1;
-    for (const old of existingBaks.slice(0, Math.max(0, existingBaks.length - (N - 1)))) {
-      fs.rmSync(path.join(dir, old), { force: true });
+    if (opts.zcodeDir) {
+      archiveIfChanged(dest, Buffer.from(rendered, 'utf8'),
+        { zcodeDir: opts.zcodeDir, kind: 'agents', rel: base });
+      fs.writeFileSync(dest, rendered, 'utf8');
+      return;
     }
+    const bak = `${dest}.bak-${Date.now()}`;
     fs.renameSync(dest, bak);                    // 备份失败即抛：不得无备份覆盖
-    log(`  备份被改动的子代理 ${path.basename(dest)} → ${path.basename(bak)}`);
+    log(`  备份被改动的子代理 ${base} → ${path.basename(bak)}`);
   }
   fs.writeFileSync(dest, rendered, 'utf8');
 }
@@ -1085,6 +1321,38 @@ function deployQoder() {
 }
 
 /**
+ * Claude Code 侧守卫的 doctor 路径：优先 marketplace 部署副本，回退旧缓存副本。
+ * 安装完成提示必须给出可复制的 `--doctor --host=claude-code` 自检命令。
+ */
+function claudeGuardCommand(homeDir, version) {
+  const candidates = [
+    path.join(homeDir, '.claude', 'plugins', 'marketplaces', 'zcode-local',
+      PLUGIN_NAME, 'hooks', 'guard-dispatch.mjs'),
+    path.join(homeDir, '.claude', 'plugins', 'cache', 'claude-plugins-official',
+      PLUGIN_NAME, version, 'hooks', 'guard-dispatch.mjs'),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
+/**
+ * ZCode 手动挂载指引（D6=(a)，plan v2 §7.2）：插件侧**不写**用户级 settings
+ * ——「ZCode 读用户级 hooks 配置」是未验证假设，把未验证假设塞进安装器就是
+ * 又造一个「看起来装了其实没装」。所以把可验证的三步交给老板，并给出
+ * 一条只读自检命令。**首行**必须是 MOUNTED 提示（`--host=zcode` 显式指定宿主，
+ * 避免混装机器上被别的宿主证据串味）：这是唯一能区分真防护与错觉的判据。
+ */
+function printZcodeMountGuide(pluginRoot) {
+  log('');
+  log('⚠️  派发守卫还需要 3 步人工确认（ZCode 插件 hooks 默认关闭，插件侧无法代开）：');
+  log('  1. 设置 → 插件 → zcode-expert-system：开启 hooks（hooks.enabled=true）');
+  log(`  2. 对插件根授予信任（trust grant）：${pluginRoot}`);
+  log('  3. 重启 ZCode 会话（hooks 仅在会话启动时加载，热更新不生效）');
+  log(`  核对：node "${path.join(pluginRoot, 'hooks', 'guard-dispatch.mjs')}" --doctor --host=zcode`);
+  log('  → 该命令首行应为 MOUNTED=true（另有 MOUNTED[zcode|claude|qoder] 逐宿主行）；');
+  log('    若 MOUNTED=false，ZCode 侧守卫当前零防护');
+}
+
+/**
  * 部署插件。
  *
  * @param {string[]} targets 要部署的目标，取值 'zcode' / 'claude-code' / 'qoder'。
@@ -1131,10 +1399,14 @@ function install(targets = ['zcode', 'claude-code']) {
     if (wantClaude) {
       log('  Claude Code: 执行 /plugin，应出现 zcode-expert-system');
       log('  派发专家：zcode-expert-system:<专家中文名>');
+      log(`  守卫自检：node "${claudeGuardCommand(homeDir, version)}" --doctor --host=claude-code`);
+      log('  → 首行是 MOUNTED（false 即当前零防护，理由见 MOUNTED_BASIS）');
     }
     if (wantQoder && !qoderFailed) {
       log('  Qoder: 重启或新建任务，输入 /wf:triage 验证命令');
       log('  派发专家：直接使用中文专家名');
+      log('  守卫自检：node "<Qoder 技能目录>/hooks/guard-dispatch.mjs" --doctor --host=qoder');
+      log('  → 首行是 MOUNTED（false 即当前零防护，理由见 MOUNTED_BASIS）');
     }
     if (qoderFailed) process.exitCode = 1;
     return;
@@ -1243,8 +1515,9 @@ function install(targets = ['zcode', 'claude-code']) {
   // 改为：目录级只剔 package.json / .zcode-plugin / bin，scripts 里逐文件
   // 只剔坏副本 install.js 与开发期残留。
   if (!DRY_RUN) {
-    for (const rel of ['package.json', 'observability.py', '.zcode-plugin',
-                       'bin']) {
+    // 剔除清单与备份判定同源（SKILL_OUTPUT_REMOVED / INSTALL_SOURCE_SKIP_REL）：
+    // 安装删了什么，参考树就不把什么算进去，两处不允许各写一份。
+    for (const rel of SKILL_OUTPUT_REMOVED) {
       const target = path.join(skillDest, rel);
       if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
     }
@@ -1278,6 +1551,19 @@ function install(targets = ['zcode', 'claude-code']) {
     }
   }
   done('✅ 插件级 hooks 已写入: hooks/');
+
+  // 1i. 守卫用户级落位（P0-1 · plan v2 §4.3/§7.4）
+  //
+  // 两个文件都不在插件目录里：`ZES_GUARD_MODE` 无法经 hooks.json 注入（process
+  // 型钩子 schema 无 env 字段），而密钥放插件目录等于放在受控方可写处。
+  // **已存在一律不覆盖**：重装换密钥 = 存量锚点全灭；覆盖模式 = 抹掉老板的选择。
+  const modeRes = guardMode.writeModeDefault(zcodeDir, guardMode.DEFAULT_MODE,
+    { dryRun: DRY_RUN, logger: log });
+  const keyRes = guardMode.ensureGuardKey(zcodeDir,
+    { dryRun: DRY_RUN, logger: log });
+  done(`✅ 守卫用户级配置: mode.default=${modeRes.mode || 'unreadable'}`
+    + ` (${modeRes.path}), guard.key key_id=${keyRes.keyId || '-'}`);
+
 
   // 1f. 插件级 commands -> <pluginRoot>/commands/
   const commandsSrc = path.join(PROJECT_ROOT, 'commands');
@@ -1324,8 +1610,19 @@ function install(targets = ['zcode', 'claude-code']) {
         if (entry.isDirectory()) {
           walkCommands(srcPath, dstPath, rel);
         } else if (entry.isFile() && entry.name.endsWith('.md')) {
-          fs.copyFileSync(srcPath, dstPath);
-          deployedCommands.push(rel);
+          // 修复轮 16 · P2-3：覆盖前先与源期望内容比字节——老板改过 →
+          // 归档到 expert-system/backups/zcode-commands-<ts>/<rel>；未改 → 直覆盖。
+          const expected = fs.readFileSync(srcPath);
+          const existed = fs.existsSync(dstPath);
+          const unchanged = existed && fs.readFileSync(dstPath).equals(expected);
+          if (!unchanged) {
+            if (existed) {
+              archiveIfChanged(dstPath, expected,
+                { zcodeDir, kind: 'commands', rel });
+            }
+            fs.copyFileSync(srcPath, dstPath);
+          }
+          deployedCommands.push(rel);       // 幂等：内容一致不写不备
         }
       }
     };
@@ -1378,7 +1675,8 @@ function install(targets = ['zcode', 'claude-code']) {
       if (!DRY_RUN) {
         const raw = fs.readFileSync(path.join(agentsSrc, file), 'utf8');
         writeAgentFile(path.join(agentsDest, outName),
-          buildAgentFile(slug, raw, MANAGER_COLORS));
+          buildAgentFile(slug, raw, MANAGER_COLORS),
+          { zcodeDir, agentsDir: agentsDest });
       }
       deployedAgentNames.push(outName);
       managerCount += 1;
@@ -1389,7 +1687,8 @@ function install(targets = ['zcode', 'claude-code']) {
         const raw = fs.readFileSync(path.join(agentsSrc, file), 'utf8');
         const cat = EXPERT_CATEGORY[eid] || 'business-support';
         writeAgentFile(path.join(agentsDest, file),
-          buildAgentFile(eid, raw, CATEGORY_COLORS, cat));
+          buildAgentFile(eid, raw, CATEGORY_COLORS, cat),
+          { zcodeDir, agentsDir: agentsDest });
       }
       deployedAgentNames.push(file);
       expertCount += 1;
@@ -1479,14 +1778,15 @@ function install(targets = ['zcode', 'claude-code']) {
 
   // ---------- 5. 部署成功 → 视情况清理旧版备份 ----------
   //
-  // **只有确认备份里没有用户自己的文件时才删**。
-  // 若用户在该目录里加过东西（PLUGIN_OUTPUTS 之外的条目），
-  // 自动清理等于换个方式销毁用户数据——保留并明确告知路径，
+  // **只有确认备份与安装源逐文件一致时才删**（轮 15 · P2-B 内容级判定）。
+  // 用户在该目录里加过文件、或原地改过插件文件（如 references/stage-S1-design.md），
+  // 自动清理等于换个方式销毁用户数据——保留并明确告知路径与证据，
   // 让用户自己决定什么时候删。
   if (skillBackup && skillBackup.path && !DRY_RUN) {
     if (skillBackup.hasUserFiles) {
-      log(`⚠️  旧版备份含用户自己的文件，已保留：${skillBackup.path}`);
-      log('   确认无需后可手工删除。');
+      log(`⚠️  旧版备份含用户数据（内容级判定：${userDataHint(skillBackup.reasons)}），已保留：`
+        + skillBackup.path);
+      log('   安装流程不会自动清理含用户数据的备份；确认无需后请手工删除该目录。');
     } else {
       try {
         fs.rmSync(skillBackup.path, { recursive: true, force: true });
@@ -1502,6 +1802,7 @@ function install(targets = ['zcode', 'claude-code']) {
   if (DRY_RUN) {
     log('ℹ️  dry-run 结束：以上为计划执行的动作，磁盘未改动。');
     log('   去掉 --dry-run 即真正执行。');
+    printZcodeMountGuide(pluginRoot);
     if (qoderFailed) process.exitCode = 1;
     return;
   }
@@ -1511,12 +1812,17 @@ function install(targets = ['zcode', 'claude-code']) {
   log(`  1. 设置 → 插件：应出现 ${PLUGIN_NAME} v${version}`);
   log(`  2. 设置 → 子智能体：应出现 ${managerCount} 个新增总经理`);
   log('  3. 会话中直接下达专业任务（/wf:triage、/wf:plan、/wf:check 为显式入口）');
-  if (wantClaude) log('  Claude Code 侧已同时部署（/plugin 中查看）');
+  if (wantClaude) {
+    log('  Claude Code 侧已同时部署（/plugin 中查看）');
+    log(`     自检：node "${claudeGuardCommand(homeDir, version)}" --doctor --host=claude-code`);
+    log('     → 首行是 MOUNTED（false 即当前零防护，理由见 MOUNTED_BASIS）');
+  }
   if (wantQoder && !qoderFailed) log('  Qoder 侧已同时部署（重启/新建任务后可用 /wf:*）');
   if (qoderFailed) {
     log('  ⚠️  Qoder 侧部署失败；ZCode/Claude 已正常完成');
     process.exitCode = 1;
   }
+  printZcodeMountGuide(pluginRoot);
 }
 
 function uninstall() {
@@ -1561,15 +1867,54 @@ function uninstall() {
   }
   removeIconMarketplace(zcodeDir);
 
-  // 2. 移除插件缓存目录
+  // 2. 移除独立技能目录（**先于任何破坏性删除** · 修复轮 16 卫生项）
+  //
+  // **不得整删含用户数据的在用目录**（轮 15 · P2-A）。这个目录是用户目录：
+  // 老板可能在里头写笔记、放临时脚本，或原地改过插件文件（如
+  // references/stage-S1-design.md）。旧实现无条件 removePath，等于「卸载顺手
+  // 销毁用户数据」，而且经 act() 执行、连一行日志都没有。
+  // 现在的口径与备份清理**共用同一个内容级判定**（inspectUserFiles）：
+  //   · 纯插件副本 → 照删
+  //   · 含用户数据 → 不删，重命名为 .bak-<ts> 按备份口径保留并打印路径
+  //   · --purge → 才连同用户数据一起删除
+  //
+  // 顺序（修复轮 16）：rename 保留必须排在删插件缓存之前，且 rename 失败
+  // 立即抛错中止——否则「缓存已删、rename 又失败」就没有回滚点了。
+  const legacySkillDir = path.join(zcodeDir, 'skills', SKILL_NAME);
+  const liveVerdict = fs.existsSync(legacySkillDir)
+    ? inspectUserFiles(legacySkillDir) : null;
+  const preservedBackups = new Set();   // 本流程已明确报告过的保留目录（5a 不重复扫）
+  if (liveVerdict && liveVerdict.hasUserFiles) {
+    const hint = userDataHint(liveVerdict.reasons);
+    if (PURGE) {
+      removePath(legacySkillDir, `删除技能目录（--purge：含用户数据 ${hint}）`);
+    } else {
+      const bak = `${legacySkillDir}.bak-${Date.now()}`;
+      if (DRY_RUN) {
+        log(`  [dry-run] 将重命名技能目录（含用户数据：${hint}）→ `
+          + `${path.basename(bak)} 保留`);
+      } else {
+        try {
+          fs.renameSync(legacySkillDir, bak);
+        } catch (err) {
+          throw new Error(
+            '重命名技能目录失败，已中止卸载（未删除插件缓存，用户数据仍在原路径）：'
+            + `${legacySkillDir} → ${bak}：${err.message}`);
+        }
+        preservedBackups.add(path.basename(bak));
+        log(`ℹ️  技能目录含用户数据（${hint}），已重命名为备份保留：${bak}`);
+        log('   确认无需后可手工删除，或加 --purge 连同用户数据一起清除。');
+      }
+    }
+  } else {
+    removePath(legacySkillDir, '删除技能目录');
+  }
+
+  // 2b. 移除插件缓存目录（破坏性步骤，排在用户数据的 rename 保留之后）
   const pluginRoot = path.join(
     zcodeDir, 'cli', 'plugins', 'cache', MARKETPLACE, PLUGIN_NAME
   );
   removePath(pluginRoot, '删除插件缓存');
-
-  // 3. 移除独立技能目录
-  const legacySkillDir = path.join(zcodeDir, 'skills', SKILL_NAME);
-  removePath(legacySkillDir, '删除技能目录');
 
   // 3c. 移除 vendored 技能（按部署清单精确删除，绝不按前缀扫）
   const skillsManifestFile = path.join(zcodeDir, 'expert-system', 'deployed-skills.json');
@@ -1605,18 +1950,34 @@ function uninstall() {
   }
 
   // 3b. 移除命令兜底目录（按清单精确删除本插件投放的命令文件）
+  //
+  // 修复轮 16 · P2-3：删除前先与源期望内容比字节。老板改过的命令**不直接删**，
+  // 归档到 `expert-system/backups/zcode-commands-<ts>/<rel>` 保留并打印；
+  // 未改 → 照删（不留垃圾）。`--purge` 由 5d 连备份区一起清。
   const cmdManifestFile = path.join(zcodeDir, 'expert-system', 'deployed-commands.json');
   let cmdRemoved = 0;
+  let cmdArchived = 0;
   if (fs.existsSync(cmdManifestFile)) {
     try {
       const cmdManifest = JSON.parse(fs.readFileSync(cmdManifestFile, 'utf8'));
       const rels = Array.isArray(cmdManifest.commands) ? cmdManifest.commands : [];
       for (const rel of rels) {
         const target = path.join(zcodeDir, 'commands', rel);
-        if (fs.existsSync(target)) {
-          removeFile(target, `删除命令 ${target}`);
-          cmdRemoved += 1;
+        if (!fs.existsSync(target)) continue;
+        const srcPath = path.join(PROJECT_ROOT, 'commands', rel);
+        let expected = null;
+        try {
+          expected = fs.readFileSync(srcPath);
+        } catch {
+          expected = null;   // 源里已没有该命令：无法比对 → 按清单删（不假装归档）
         }
+        if (expected && archiveIfChanged(target, expected,
+          { zcodeDir, kind: 'commands', rel })) {
+          cmdArchived += 1;
+          continue;
+        }
+        removeFile(target, `删除命令 ${target}`);
+        cmdRemoved += 1;
       }
       act(`删除命令清单 ${cmdManifestFile}`, () => fs.rmSync(cmdManifestFile, { force: true }));
       // 清理命令子目录（仅在已空时；非空说明有别处文件，保留）
@@ -1628,6 +1989,10 @@ function uninstall() {
       // P1：同技能清单——dry-run 下 cmdRemoved 只是「清单里现存的文件数」，
       // 不是已删除数。措辞改由 done() 在 dry-run 下陈述真实事实。
       done(`✅ 已按清单删除 ${cmdRemoved} 个命令文件（未触碰其他插件）`);
+      if (cmdArchived) {
+        log(`ℹ️  ${cmdArchived} 个命令含用户改动，已归档到 `
+          + `${archiveRoot(zcodeDir, 'commands')}（--purge 才删除）`);
+      }
     } catch (err) {
       log(`⚠️  命令清单读取失败，保留目录不删: ${err.message}`);
     }
@@ -1655,15 +2020,29 @@ function uninstall() {
   }
 
   if (deployed && Array.isArray(deployed.agents)) {
+    let agentsArchived = 0;
     for (const name of deployed.agents) {
       const target = path.join(agentsDest, name);
       if (!fs.existsSync(target)) continue;
+      // 修复轮 16 · P2-3：与源渲染内容比字节——老板改过的子代理归档保留，
+      // 未改的照删。源里已没有该 agent（无法比对）→ 按清单删。
+      const expected = expectedAgentContent(name);
+      if (expected !== null && archiveIfChanged(
+        target, Buffer.from(expected, 'utf8'),
+        { zcodeDir, kind: 'agents', rel: name })) {
+        agentsArchived += 1;
+        continue;
+      }
       removeFile(target, `删除子代理 ${target}`);
       if (name.startsWith('manager-')) removedMgr += 1;
       else if (name.startsWith('expert-')) removedExp += 1;
     }
     act(`删除安装清单 ${manifestFile}`, () => fs.rmSync(manifestFile, { force: true }));
     log('ℹ️  已按安装清单精确删除（未触碰其他插件的子代理）');
+    if (agentsArchived) {
+      log(`ℹ️  ${agentsArchived} 个子代理含用户改动，已归档到 `
+        + `${archiveRoot(zcodeDir, 'agents')}（--purge 才删除）`);
+    }
   } else if (fs.existsSync(agentsDest)) {
     log('⚠️  未找到安装清单：跳过子代理删除。');
     log('   若确需清理残留，请手工检查后逐个删除——脚本不按前缀扫，');
@@ -1679,30 +2058,32 @@ function uninstall() {
   //   - 已空的命令目录 commands/wf/（文件删完后若空则删目录）
   //   - 已空的 expert-system/ 目录（清单删完后若空则删目录）
   //
-  // --purge 时额外清理用户运行时数据 expert-system/context/ 与含用户文件的
+  // --purge 时额外清理用户运行时数据 expert-system/context/ 与含用户数据的
   // 备份目录，实现彻底删除（默认都保留，属用户数据）。
 
   // 5a. 备份目录（只删 .bak-<ts> 形式，不误删用户自建的其他目录）
   //
-  // C1（2026-11-26）：卸载**默认只删空备份**。备份是安装时 rename 出来的
-  // 旧技能目录，里面可能有用户自己写的文件（笔记、自定义 references 等）；
-  // 旧实现在无 --purge 时无条件 rmSync，等于「卸载顺手销毁用户数据」，
-  // 且真实模式经 act() 静默执行、连一行日志都没有。现在的口径与安装侧
-  // 完全一致（同一个 hasUserFiles 判定）：含用户文件的备份保留并打印路径，
-  // 只有显式 --purge 才删除。
+  // C1（2026-11-26）：卸载**默认只删纯插件副本的备份**。备份是安装时 rename
+  // 出来的旧技能目录，里面可能有用户自己写的文件（笔记、自定义 references 等）
+  // 或对插件文件的原地修改；旧实现在无 --purge 时无条件 rmSync，等于
+  // 「卸载顺手销毁用户数据」，且真实模式经 act() 静默执行、连一行日志都没有。
+  // 现在的口径与安装侧完全一致（同一个 inspectUserFiles 内容级判定）：
+  // 含用户数据的备份保留并打印路径与证据，只有显式 --purge 才删除。
   const skillsBase = path.join(zcodeDir, 'skills');
   if (fs.existsSync(skillsBase)) {
     for (const entry of fs.readdirSync(skillsBase, { withFileTypes: true })) {
       if (!entry.isDirectory() || !entry.name.startsWith(`${SKILL_NAME}.bak-`)) continue;
+      if (preservedBackups.has(entry.name)) continue;   // 步骤 3 已报告，不重复
       const bakPath = path.join(skillsBase, entry.name);
-      const userFiles = hasUserFiles(bakPath);
-      if (userFiles && !PURGE) {
-        log(`ℹ️  备份含用户自己的文件，保留：${bakPath}`);
-        log('   确认无需后可手工删除，或加 --purge 连同用户文件一起清除。');
+      const verdict = inspectUserFiles(bakPath);
+      if (verdict.hasUserFiles && !PURGE) {
+        log(`ℹ️  备份含用户数据（内容级判定：${userDataHint(verdict.reasons)}），保留：`
+          + bakPath);
+        log('   确认无需后可手工删除，或加 --purge 连同用户数据一起清除。');
         continue;
       }
       const bakFiles = countFiles(bakPath);
-      const reason = userFiles ? '（--purge：含用户文件）' : '（空备份）';
+      const reason = verdict.hasUserFiles ? '（--purge：含用户数据）' : '（空备份）';
       act(`删除备份目录 ${bakPath}${reason}`,
         () => fs.rmSync(bakPath, { recursive: true, force: true }));
       done(`✅ 已删除备份目录${reason}：${bakPath}（${bakFiles} 个文件）`);
@@ -1716,13 +2097,39 @@ function uninstall() {
       () => fs.rmSync(wfDir, { recursive: true, force: true }));
   }
 
-  // 5c. 已空的 expert-system 目录（清单已删后）
+  // 5c. 守卫用户级数据（v3.2.8 口径明确化）
+  //
+  // 默认卸载**保留** `expert-system/guard/` 下的密钥、模式默认值与审计日志，
+  // 只清理本插件自己的临时运行时文件：
+  //   · guard.key / mode.default：重装沿用 → 不换密钥、存量锚点不失效
+  //   · guard-audit.jsonl / audit-sidecar-*.jsonl：审计证据，属可追溯记录
+  //   · guard-probe.jsonl / guard-audit-failures.json：本项目的临时状态，
+  //     留着会让卸载后的 --doctor 继续报 PROBE=ok（假象），默认清掉
+  // --purge 时整个 expert-system/ 一并删除（含上述保留项）。
   const esDir = path.join(zcodeDir, 'expert-system');
+  const guardDir = path.join(esDir, 'guard');
+  const GUARD_EPHEMERAL = ['guard-probe.jsonl', 'guard-audit-failures.json'];
+  const guardKept = [];
+  if (!PURGE && fs.existsSync(guardDir)) {
+    for (const name of fs.readdirSync(guardDir)) {
+      if (GUARD_EPHEMERAL.includes(name)) {
+        removeFile(path.join(guardDir, name), `删除守卫临时文件 ${name}`);
+      } else {
+        guardKept.push(name);
+      }
+    }
+  }
   if (fs.existsSync(esDir) && fs.readdirSync(esDir).length === 0) {
     act(`删除已空的 expert-system 目录 ${esDir}`,
       () => fs.rmSync(esDir, { recursive: true, force: true }));
-  } else if (fs.existsSync(esDir) && !DRY_RUN) {
-    log(`ℹ️  expert-system/ 仍有用户数据，保留（加 --purge 可连同运行时数据一起清除）`);
+  } else if (!PURGE && guardKept.length) {
+    log('ℹ️  守卫数据已按口径保留（重装不换密钥、存量锚点不失效）：');
+    log(`   · ${guardDir}：${guardKept.join('、')}`);
+    log('   · 审计日志（guard-audit.jsonl / audit-sidecar-*.jsonl）保留，属可追溯记录');
+    log('   临时探针与失败计数（guard-probe.jsonl / guard-audit-failures.json）已清理。');
+    log('   彻底删除请加 --purge（连密钥、模式、审计与运行时数据一并清除）。');
+  } else if (!PURGE && fs.existsSync(esDir)) {
+    log(`ℹ️  ${esDir} 仍有用户数据，保留（加 --purge 可连同运行时数据一起清除）`);
   }
 
   // 5d. --purge：连用户运行时数据一起清除
@@ -1732,14 +2139,25 @@ function uninstall() {
       removePath(ctxDir, '删除运行时数据 context/');
     }
     if (fs.existsSync(esDir)) {
-      act(`删除 expert-system 目录 ${esDir}`,
+      act(`删除 expert-system 目录 ${esDir}（含 guard.key / mode.default / 审计日志）`,
         () => fs.rmSync(esDir, { recursive: true, force: true }));
     }
-    done(`✅ 已彻底清除（--purge）：运行时数据与残留目录全部删除`);
+    done('✅ 已彻底清除（--purge）：密钥、模式默认值、审计日志与运行时数据全部删除');
   }
 
   log('');
+  if (DRY_RUN) {
+    log('ℹ️  dry-run 结束：以上为卸载计划，磁盘未改动。去掉 --dry-run 即真正执行。');
+    return;
+  }
   log('🎉 卸载完成，请重启 ZCode。');
+  log('');
+  log('验证卸载：');
+  log(`  node "${path.join(PROJECT_ROOT, 'hooks', 'guard-dispatch.mjs')}" --doctor --host=zcode`);
+  log('  → 首行应为 MOUNTED=false；理由见 MOUNTED_BASIS：');
+  log('    hooks_enabled_missing（宿主未开 hooks）或');
+  log('    hooks_enabled_true_plugin_missing:<path>（hooks.enabled 仍为 true，');
+  log('    但插件已卸载 —— 请在 设置 → 插件 关闭 hooks，或重装后重新开启）。');
 }
 
 const arg = process.argv[2];
@@ -1831,7 +2249,9 @@ async function main() {
     for (const target of targets) {
       if (target === 'claude-code') {
         const { uninstallClaudeCode } = require('./cc-uninstall');
-        uninstallClaudeCode({ homeDir: os.homedir(), dryRun: DRY_RUN, logger: log });
+        uninstallClaudeCode({
+          homeDir: os.homedir(), dryRun: DRY_RUN, purge: PURGE, logger: log,
+        });
       } else if (target === 'qoder') {
         uninstallQoder();
       } else if (target === 'zcode') {
@@ -1856,7 +2276,21 @@ async function main() {
     log('  node scripts/install.js --uninstall --claude-code  只卸载 Claude Code');
     log('  node scripts/install.js --uninstall --qoder        只卸载 Qoder');
     log('  node scripts/install.js --uninstall --all          三者都卸载');
-    log('  node scripts/install.js --uninstall --zcode --purge  卸载 ZCode 并清除所有残留');
+    log('  node scripts/install.js --uninstall --zcode --purge  卸载 ZCode 并彻底清除用户运行时数据');
+    log('  node scripts/install.js --uninstall --all --dry-run  只看卸载计划，零写盘');
+    log('');
+    log('卸载口径（三宿主一致，--purge 为唯一例外）：');
+    log('  默认：删插件文件/注册/Hook，保留 <hostHome>/expert-system/guard/ 下的');
+    log('        guard.key、mode.default 与审计日志（guard-audit.jsonl /');
+    log('        audit-sidecar-*.jsonl）——重装不换密钥、存量锚点不失效；');
+    log('        本插件的临时探针（guard-probe.jsonl）与失败计数');
+    log('        （guard-audit-failures.json）默认清理。');
+    log('  --purge：连 guard.key / mode.default / 审计日志 / context 运行时数据');
+    log('        与安装备份一起删除，卸载后不留任何本插件数据。');
+    log('  用户数据（内容级判定：多余文件或内容被改即算）：');
+    log('        · 在用技能目录 skills/zcode-expert-system 含用户数据 → 不删，');
+    log('          重命名为 .bak-<ts> 保留并打印路径；--purge 才删除');
+    log('        · skills/*.bak-* 含用户数据 → 默认/重装都不自动删，--purge 才删');
     log('  非交互终端 --uninstall 无标志时回退 Claude Code + ZCode（历史默认）');
     return;
   }

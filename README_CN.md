@@ -1,4 +1,4 @@
-# ZCode Expert System v3.2.7 - ZCode 专家体系
+# ZCode Expert System v3.2.8 - ZCode 专家体系
 
 [English](README.md) · **简体中文**
 
@@ -14,23 +14,42 @@
 | Claude Code | `.claude-plugin/plugin.json` | `hooks/claude-hooks.json`（`type: command`） | 插件内 `agents/` | `zcode-expert-system:后端架构师`（限定名） |
 | Qoder Desktop | 用户级目录 + 部署清单 | `~/.qoder/settings.json` → `UserPromptSubmit` + `PreToolUse` 守卫 | `~/.qoder/agents/` | `后端架构师`（中文裸名） |
 
-## 🆕 v3.2.7 更新要点
+## 🆕 v3.2.8 更新要点
 
-- **派发守卫（`PreToolUse`）** 覆盖三宿主：`hooks/guard-dispatch.mjs` 拦截未注册的
-  `Agent`/`Task`/`Workflow` 派发（模式由 `ZES_GUARD_MODE` 控制，默认 `shadow`）。
-  三项 fail-closed 加固：mode 严格白名单（拼错即按 enforce）、Workflow 续跑
-  （`resumeFromRunId`）无法验证即拒绝、`general-purpose` 降级须同时具备
-  readonly/light 账本**与** CLI 机器锚点 `dispatch.json`（仅手写账本一律拒绝）。
-- **qoder-cn（`.qoder-cn`）适配**：安装器、上下文目录、守卫在缺 `QODER_HOME` 时
-  自动探测 `.qoder-cn`；安装菜单显示真实目录。
-- **证据与一致性**：`workflow_check.py --emit-evidence`、`S5.DISPATCH_SUBAGENT_TYPE`
-  （覆盖 analyst/investigator + manager slug + 前缀）、M7/M9 修复、全 role 派发锚点。
+- **规模轴 fail-open 修复（A1）**：`classify_scale` 原先英文写动词表为零、且把「未命中写
+  信号」解释成 `readonly`（系统里特权最大的一档）。现补英文动词表 + 整词匹配
+  （`_word_hit`）、补齐缺失中文动词，兜底改为 `light` 而非 `readonly`。纯疑问句
+  （有疑问标记、无写信号）仍留 `readonly`；`reasons` 记录 `fallback=` 依据，每次降级
+  都可解释。
+- **守卫契约与文档一致（C3 / P1-2）**：空、纯空白、不可解析、非对象、缺 `tool_name`
+  五种 stdin 不再被归一成 `{}`（曾静默 rc=0 放行）；enforce 一律 deny
+  （`unparsable_stdin`），只记 `input_shape` + `stdin_len`（绝不记正文）。审计写失败不再
+  被 `catch {}` 吞掉：重试 → 侧车 → 单行 stderr → 计数，enforce 连续 3 次失败触发断路器
+  （`audit_unavailable`），下一次写成功自动恢复。
+- **锚点加固**：HMAC-SHA256 签名锚点（canonical v2，含 `project_hash` 与 `agent`）、
+  账本 `plan_id` 双链、24h TTL、以项目根为搜索边界（替代 `depth<8`）、密钥宿主候选顺序
+  `~/.qoder` 在 `~/.qoder-cn` 之前（与安装器一致，C7）。
+- **路由/证据修复**：`weak_single`（单个 2 字关键词命中）现在强制语义复核，不再因置信度
+  恰好等于 0.5 阈值被静默采信（B2）；Bug 证据段拒绝占位语填满并要求最小信息量（D4）。
+- **挂载面**：`node hooks/guard-dispatch.mjs --doctor [--host=zcode|claude-code|qoder]`
+  （等价 `python zcode_dev_workflow.py doctor`）只读输出，**首行 MOUNTED**，随后逐宿主
+  `MOUNTED[zcode|claude|qoder]`（各读自己的证据，Qoder 的安装不再替 ZCode 作证）、
+  `HOST` / `HOST_SOURCE`（`explicit|legacy`）/ `TARGET_HOST`、`PLUGIN_ROOT` / `HOOK_FILE` /
+  `MODE` / `MODE_SOURCE` / `MODE_DEFAULT_PATH` / `AUDIT_DIR` / `KEY` / `PROBE` +
+  `PROBE_SUPPORTED`。安装器写用户级 `mode.default`（缺省 `shadow`，**已存在不覆盖**）并生成
+  `guard.key`；`PROBE=ok` 要求 `guard-probe.jsonl` 有 `guard_version` 匹配的行，只声明
+  `SessionStart` 仍是 `degraded`。宿主判定改为显式：`ZES_GUARD_HOST` 优先，其次宿主 env
+  （`ZCODE_*` / `CLAUDE_*` / `QODER_*`），最后看宿主目录证据——空的 `~/.qoder` 再也不能
+  抢走判定。
+
+v3.2.7 基线（三宿主 `PreToolUse` 守卫、qoder-cn 探测、证据发射）保持不变，v3.2.8 是把同一
+份契约收紧。
 
 ## 🏗️ 架构设计
 
 ### 系统概述
 
-ZCode Expert System v3.2.7 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
+ZCode Expert System v3.2.8 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
 
 | 轴 | 回答问题 | 实现 |
 |---|---|---|
@@ -134,7 +153,16 @@ ZCode Expert System v3.2.7 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
 
 - **误伤族**（readonly→light，符合「宁可偏重」偏置——误走一趟流程的代价低于漏判跳过门禁）：「采纳大家的建设性意见」「事件响应时间的P95统计怎么做」「这个搭建方案需要多少钱」「搭建环境教程」类名词短语。守护测试已锁定评审反例（「帮我看看这个搭建方案合理吗」「搭建方案是什么」仍 readonly）。
 - **覆盖缺口**：「处理这个安全隐患」「处置这个安全事件」仍判只读——裸「处置 / 处理」误伤面大（名词语境「危废处置资质」「异常处理」），本轮只收「一下/下」复合形态；裸词修复待后续决策。
-- **已知同构缺口**：`NEW_BUILD_VERBS` 中「做一个 / 做个 / 新增」字面不在 `WRITE_SIGNALS` 且无单字子串覆盖——实测「做一个登录页面」「新增日志功能」仍误判只读（与「搭建」缺陷完全同形态），已在一致性测试中显式豁免留档，修复待决策。
+- **已消除（修复轮 4）**：`做一个 / 做个 / 新增` 复合形态已登记 `WRITE_SIGNALS`，此前「新建类请求误判只读」的缺口不再存在（实测判 light），过时的「误判只读」表述已删除。
+- **两拍句的分句校验边界（修复轮 4，分隔符补全见修复轮 5）**：只读语境分支不再只认顺承词，现按 `[，。；、,.;\n：:—－（）()|]` 分句，任一与只读语境分开成句的分句含未被名词化的写信号即否决只读。
+  - ① **纯标点两拍已修复**：`部署方案是什么。部署到 prod` 这类「句号无顺承词」的句子现判 light（本轮前为 readonly，属已消除的残余）。
+  - ② **已修（修复轮 5）：同分句的顺序承接**：只读词不再豁免其后的执行——分句内「只读词 → 顺序标记（后/完/之后/再/并）→ 写动词」判为两拍。实测 `分析这个方案并部署到生产`、`评估这个方案，分析后部署到生产`、`看看这个报告，分析并重启服务`、`评审这个方案，评估后上线` 均判 light（修复轮 4 时均为 readonly）。残留：`分析这个方案，后续工作再谈` 仍判只读——第二拍无词表信号。
+  - ③ **名词/定语用法无法穷尽**：预案 / 日志 / 准确率 / 字段名等名词对象没有穷尽的后缀表，与只读语境同处一句的写动词维持豁免，仍可能**误伤只读**（`应急响应预案帮我评估一下`、`看看 update 日志里有什么风险` 均按既定行为判只读）；`设计 / 规划 / 起草 / 制定` 家族同样不单独构成第二拍（`分析这个模块并设计提高准确率` 仍只读）。
+  - ④ **关 / 开不对称**：`这个开关怎么关` 判只读（裸「关」不在词表），`怎么关闭这个开关` 判 light（「关闭」是词表写信号）——刻意保留的不对称，待后续词表决策。
+  - ⑤ **英文写动词**：`review the deploy plan` 判 light（`deploy` 走整词匹配，英文侧没有对应的只读语境词表）。
+  - ⑥ **已修（修复轮 5）：分隔符补全**：`分析这个方案：部署到生产`、`分析这个方案——部署到生产`、`分析这个方案（部署到生产）`、`分析这个方案|部署到生产` 现判 light（全角/半角冒号、破折号/减号、圆括号、竖线已纳入分句分隔符）。
+  - ⑦ **残余（修复轮 5 留档）：顿号/枚举被当分句边界**：顿号在中文枚举里不是分句边界，切开会把枚举项里的写动词当成第二拍——`评估一下这个方案，从部署、监控、回滚几个方面` 判 light、`分析这个模块，架构、部署、测试都讲讲` 判 large。属误伤族（readonly → 更多门禁，fail-closed 可接受）；修复需引入枚举识别，待后续决策。
+  - ⑧ **残余（修复轮 5 留档）：未入表同族词**：`看一下这个报告，敲定最终版本` 判只读（`敲定` 未进 `WRITE_SIGNALS`），与 ③ 同族，待词表决策。
 
 ### 角色 × 专家矩阵（工作流角色）
 
@@ -358,6 +386,19 @@ Qoder 额外合并 `UserPromptSubmit` 与 `PreToolUse` 派发守卫 Hook。
 
 安装后重启所选宿主（Agent 清单在会话启动时加载）。
 
+装完先自检守卫（三宿主同一条命令，**首行**是判据）：
+
+```bash
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=claude-code
+node "<Qoder技能目录>/hooks/guard-dispatch.mjs" --doctor --host=qoder
+```
+
+`MOUNTED=true` 才算真挂上；`MOUNTED=false` 是零防护（理由见 `MOUNTED_BASIS`，
+逐宿主行 `MOUNTED[zcode|claude|qoder]` 各读自己的证据）。ZCode 还需在
+设置 → 插件里开 hooks 并对插件根授信（trust grant）、重启会话；Claude Code
+装完执行 `/reload-plugins` 或重启；Qoder 重启或新建任务即可。
+
 ### uninstall
 
 ```bash
@@ -383,16 +424,120 @@ Hook/注册信息：
   注册仍有残留时非零退出，且不打印「卸载完成」。
 - **Qoder**：只删本插件拥有的文件（部署清单；清单丢失时按
   `<!-- zcode-expert-system:qoder-adapter -->` ownership marker 精确回退）。
-  用户同名命令/子代理一律保留，Hook 只删本插件那一条 entry。备份与运行时
-  context 默认保留，`--purge` 才删除。
+  用户同名命令/子代理一律保留，Hook 只删本插件那一条 entry。技能目录按
+  **内容级**判定（基准 = 该技能的安装源复现树）——含你的笔记或原地修改 →
+  **重命名为** `.bak-<ts>` 保留并打印路径；`--purge` 才删。命令/子代理若被
+  你改过（内容与安装源不同），卸载前先归档到
+  `expert-system/backups/qoder-<kind>-<ts>/`。备份与运行时 context 默认保留，
+  `--purge` 才删除。
 - **ZCode**：严格按清单删除（绝不按前缀扫），覆盖前先备份旧技能目录；
-  `skills/zcode-expert-system.bak-*` 只有**不含用户文件**时才自动清理，
-  含用户自建文件的备份保留并打印路径；`--purge` 才连同这些备份与
-  `~/.zcode/expert-system/context/` 一起删除。
+  用户数据按**内容级**判定：技能目录/备份里的每个文件都与当前安装源逐文件
+  比对（size + sha256；源侧 `SKILL.md` 按安装器同一套规范化生成期望字节，
+  live 侧只读原始字节，老板加进 frontmatter 的字段也算改动）。**多余文件**
+  或**内容不同**都算你的数据，`skills/zcode-expert-system.bak-*` 因此只有在
+  确认是纯插件副本时才自动清理；含新增文件或**原地修改**了插件文件（如
+  `references/stage-S1-design.md`）的备份保留并打印路径。在用的
+  `skills/zcode-expert-system` 目录用同一判定：含你的数据时**不删**，改为
+  **重命名为** `.bak-<ts>` 按备份口径保留并打印路径（rename 排在删插件缓存
+  之前，失败即中止卸载）。**命令与子代理**同理：重装覆盖前、卸载删除前都与
+  安装源比字节，改过的先移入 `expert-system/backups/<host>-<kind>-<ts>/相对
+  路径`（如 `zcode-commands-<ts>/wf/plan.md`、`zcode-agents-<ts>/
+  expert-customer-service.md`）并打印，未改不产生备份垃圾；历史 `.bak-*`
+  侧车备份只在确认是纯插件副本时自动清理。`--purge` 是唯一会删掉这些备份、
+  备份区与 `~/.zcode/expert-system/context/` 的入口。
+
+三个宿主的卸载口径完全一致（`install.js` 统一入口，`--purge` 是唯一例外）：
+
+| 项 | 默认卸载 | `--purge` |
+|---|---|---|
+| 插件文件 / 注册 / Hook / 市场目录 | 删除 | 删除 |
+| `expert-system/guard/guard.key` | **保留**（重装不换密钥，存量锚点不失效） | 删除 |
+| `expert-system/guard/mode.default` | **保留**（重装沿用老板的手工选择） | 删除 |
+| `expert-system/guard/guard-audit.jsonl`、`audit-sidecar-*.jsonl` | **保留**（审计证据，可追溯） | 删除 |
+| `expert-system/guard/guard-probe.jsonl`、`guard-audit-failures.json` | 删除（否则卸载后 doctor 会报 `PROBE=ok` 假象） | 删除 |
+| `expert-system/context/` 运行时数据 | 保留 | 删除 |
+| 在用技能目录 `skills/zcode-expert-system` | 纯插件副本 → 删除；含用户数据（多余文件 / 原地修改）→ **重命名为** `.bak-<ts>` 保留并打印路径 | 删除 |
+| 技能备份 `skills/*.bak-*` | 纯插件副本删除；含用户数据（多余文件 / 内容不同）保留并打印路径 | 全部删除 |
+| 命令与子代理（`commands/**`、`agents/*.md`） | 覆盖/删除前与安装源比字节；改过的移入 `expert-system/backups/<host>-<kind>-<ts>/` 保留并打印，未改不产生备份 | 连备份区一起删除 |
+
+```bash
+# 只卸载一个宿主 / 全部 / 只看计划
+node scripts/install.js --uninstall --zcode
+node scripts/install.js --uninstall --all
+node scripts/install.js --uninstall --zcode --purge
+node scripts/install.js --uninstall --all --dry-run     # 零写盘
+```
+
+卸载完成后自检：**首行必须是 `MOUNTED=false`**，理由由 `MOUNTED_BASIS` 给出：
+
+```
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
+```
+
+- `hooks_enabled_missing`：宿主没开 `hooks.enabled`（未挂载属正常）。
+- `hooks_enabled_true_plugin_missing:<path>`：`hooks.enabled` 仍为 true，但插件已卸载。
+  请在「设置 → 插件」关闭 hooks，或重装后重新开启——不要把它当成「还在防护」。
+- `settings_registered_plugin_missing`（Claude / Qoder）：settings 里仍注册着
+  `guard-dispatch.mjs`，但部署副本里的守卫文件已删除（skills / 插件缓存都不在）。
+  settings 只是**声明**，声明 ≠ 会跑；重装后该理由消失。
+- `audit_stale_plugin_missing`（Claude / Qoder）：审计日志按口径保留，但插件文件已删除，
+  属于正常卸载后状态。
 
 非交互终端沿用历史默认：Claude Code + ZCode。
 
+### 常见故障排查（守卫）
+
+| 现象 | 判据 / 处置 |
+|---|---|
+| `--doctor` 首行 `MOUNTED=false` | 守卫**零防护**。ZCode 看 `MOUNTED_BASIS=hooks_enabled_missing`（去设置 → 插件开 hooks 并授信 trust grant 后重启会话）；`hooks_enabled_true_plugin_missing` 见上表；Claude/Qoder 看是否 `no_mount_evidence`（重装并确认 Hook 注册存在）。逐宿主行 `MOUNTED[zcode|claude|qoder]` 各读自己的证据，互不借。 |
+| `anchor_error` / 锚点验签失败 | 密钥缺失或换过：`guard.key` 走 `~/.<host>/expert-system/guard/guard.key`（卸载默认保留，`--purge` 会删）。无密钥时守卫按「无锚点」处理——`general-purpose` 降级被拒，记 `anchor_error`，不会产出半可信证据。重装生成的密钥与存量锚点不匹配时，重新生成锚点即可；`--purge` 后旧锚点必然失效。 |
+| 切 `enforce` 前要观测什么 | 先跑 `shadow` 满 48h，检查审计里 `input_shape` 全为 `ok`（非 `empty`/`unparsable`/`non_object`/`missing_tool_name`）且 `reason_code` 无异常堆积，再把 `mode.default` 改成 `enforce`。模式取「最严」：任一宿主写 `enforce` 都生效，`ZES_GUARD_MODE=off` 不能把它降下来。 |
+| `PROBE=degraded` | 声明了 `SessionStart` 但还没有本版本探针行（装完没开新会话），或宿主不支持（`PROBE_SUPPORTED=false`，Qoder 即如此）。以首个 `PreToolUse` 审计行自报兜底。 |
+
 ## ⚙️ 配置说明
+
+### ZCode 开启派发守卫（手动三步）
+
+ZCode **只**从 `<pluginRoot>/hooks/hooks.json` 加载插件 hooks，而宿主的 hookRunner 构造门
+是 `config.hooks?.enabled`（默认关闭）。插件侧无法代开——写未经验证的用户级 settings 等于
+伪造「已防护」。所以 `zcode-expert-system install` 之后请做三步：
+
+1. 设置 → 插件 → `zcode-expert-system`：开启 hooks（`hooks.enabled=true`）。
+2. 对安装器打印的插件根授予信任（`trust grant`）；未授权的 workspace hook 会被宿主跳过。
+3. 重启 ZCode 会话（hooks 仅在会话启动时加载，热更新不生效）。
+
+然后自检——**首行**必须为 `MOUNTED=true`（混装多宿主时以 `MOUNTED[zcode]` 为准）：
+
+```
+node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
+python zcode_dev_workflow.py doctor        # 等价转发，输出一致
+```
+
+`MOUNTED=false` 表示守卫**当前零防护**（doctor 宁可误报未挂载，也不谎报已防护）。
+`MOUNTED[zcode|claude|qoder]` 各自独立判定（ZCode 只认 `~/.zcode/cli/config.json` 的
+`hooks.enabled`——`~/.zcode/config.json`、`~/.zcode/settings.json` 是别的工具会写的非权威
+文件，**不作**挂载证据，写 `enabled:true` 也不会让 doctor 报 true；挂载成立时
+`MOUNTED_BASIS=hooks_enabled_true:<path>` 点名胜出文件。Claude/Qoder 认 settings 里注册了
+`guard-dispatch.mjs`（且部署副本在位，否则 `MOUNTED_BASIS=settings_registered_plugin_missing`）
+或**自己的**审计已增长），`MOUNTED` 复述目标宿主；无任何宿主信号时
+目标为 `unknown`，因此 `MOUNTED=false`。
+`MODE_SOURCE` 回答「模式是谁批的」：`host_env` / `installer_default` / `builtin_shadow`，
+`MODE_DEFAULT_PATH` 指出胜出的那个默认值文件。
+
+### 模式默认值（process 型钩子无 env 注入通道）
+
+`process` 型钩子 schema 没有 `env` 字段，`ZES_GUARD_MODE` 无法经 `hooks.json` 注入。安装器
+改为写用户级 `<hostHome>/expert-system/guard/mode.default`（缺省 `shadow`，**重装不覆盖**
+老板的手工选择）。注意：该承诺只对**标准安装**成立（Claude Code 走本地 marketplace 注册、
+ZCode/Qoder 走各自安装器）；`ZES_CLAUDE_INSTALL=legacy` 或未检测到 `claude` CLI 时的
+**legacy 降级安装不落 guard.key/mode.default**——只把文件拷到旧缓存目录，重装不换 key
+也就无从谈起（此时守卫的密钥/模式需手工落位）。
+
+有效模式 = `strictest(宿主 env, 所有存在宿主的 mode.default)`，序为
+`off < shadow < enforce`——**只允许收紧**：
+`ZES_GUARD_MODE=off` 不能把安装器写入的 `enforce` 降下来；某一宿主写入的更严默认值，即使
+当前判定到的是另一宿主（或只剩一个空宿主目录）也必须生效——安装器承诺不得被静默
+忽略。插件目录内**不新增** `guard-config.json`：受控方可写的位置不得看起来像信任根。
 
 ### 无需单独配置 LLM/Embedding 服务
 
@@ -440,6 +585,68 @@ Hook/注册信息：
 三种模式由 `ZES_GUARD_MODE` 控制：`shadow`（默认，只记账不拦）/ `enforce`
 （拒绝并 exit 2）/ `off`。`enforce` 下任何判定失败均 fail-closed。每次判定追加到
 `<宿主主目录>/expert-system/guard/guard-audit.jsonl`；**绝不读取 `tool_input.prompt`**。
+审计写失败时先重试 1 次（共 2 次尝试），仍失败则落侧车并按连续失败次数启用断路器；
+**每次调用只写一行审计、只输出一行 stderr**。
+
+**守卫侧残余风险（收口轮 7/8 实测留档，均为已接受的偏置）**：
+
+- **计数读/写落点不一致（本轮已修）**：失败计数 `guard-audit-failures.json` 有两个候选
+  落点（审计目录与 `os.tmpdir()/zes-guard-sidecar/`）。此前读只认「第一个存在的文件」，
+  而写失败会回退到 TMP——审计目录里留着一个只读/被锁的陈旧计数（consecutive=0）时，读
+  永远命中旧值 → 每次都是 0+1，断路器永不触发（enforce 全程 rc=0，永久 fail-open）；旧值
+  ≥3 时则是镜像的永久 deny。现在 `readFailureState` 对**所有落点取 max(consecutive)**，
+  写入（含成功清零）后清理另一落点的陈旧文件（尽力而为）。实测：同构造连跑 4 次，修复前
+  0,0,0,0，修复后 0,0,2,2；旧值=2 时修复前成功一次后仍永久 rc=2，修复后恢复（0,0）。
+- **`tool_name` 首尾空白已归一（大小写仍敏感）**：`" Agent"` / `"Agent "` 等带首尾空白
+  的写法不在三工具集合内，此前 rc=0 且零审计——带空白的派发直接绕过守卫。现在先
+  `trim()` 再与 `Agent`/`Task`/`Workflow` 精确比较，带空白同样进入派发判定与审计（审计行
+  记归一后的工具名）；`"agent"` 等大小写变体仍按非派发放行且不审计（宿主 matcher 只产出
+  三种精确写法，不会形成变体）。
+- **计数读改写非原子**：连续失败计数 `guard-audit-failures.json` 走「读 → +1 → 写」，
+  并发 `PreToolUse` 会互相覆盖，使断路器比理论时点更晚触发；只影响「审计长期不可
+  用」这种情况的拦截时点，不影响单次判定正确性。
+- **侧车成功不解除断路器**：计数器只认**主审计**成功。主审计持续不可写时，即使侧车
+  `audit-sidecar-<date>.jsonl` 每次都有记录，enforce 仍持续 deny `audit_unavailable`。
+- **双落点不可写 → enforce 直接拒绝（本轮已修）**：`ZES_GUARD_LOG_DIR` 指向普通文件
+  且 `TMP/TEMP/TMPDIR` 指向其子路径时，计数无处可写、断路器永不增长。现在 enforce
+  下「审计失败且失败状态无法持久化」**首次调用即 deny**（拒绝理由写明无法持久化），
+  shadow 下仅 stderr 单行告警并放行。实测：修复前连跑 4 次均 rc=0 且 stderr 0 字节；
+  修复后连跑 3 次均 rc=2、每次 stderr 恰 1 行。
+- **tmp 侧车跨宿主共享**：`os.tmpdir()/zes-guard-sidecar/` 与其中的计数文件由同机所有
+  宿主/会话共用，一个宿主的审计失败可能提前触发另一个宿主的断路器（只改拒绝时点，
+  不改放行正确性）。需要隔离时按宿主分别设置 `ZES_GUARD_LOG_DIR`。
+- **宿主不注入 `tool_name` 会全量 deny**：形状判定要求 `tool_name` 为**非空字符串**，
+  缺失 / 数字 / 布尔 / 数组 / 纯空白一律判 `missing_tool_name`，enforce 下**所有工具
+  调用**（不只 `Agent`/`Task`/`Workflow`）都会被拒。切 enforce 前必须先用 shadow 跑满
+  48 小时，观测 `guard-audit.jsonl` 中 `input_shape` 是否全为 `ok`。
+- **锚点签名（v3.2.8，canonical v2）：签名提高门槛，不是信任边界**。`general-purpose`
+  只有以下条件同时成立才放行：账本 `progress.md` 首 60 行含 `<!-- plan_id: <12hex> -->`、
+  `dispatch.json` 锚点 HMAC-SHA256 验签通过（canonical
+  `v2|plan_id|dispatch_id|scale|role|task_hash|issued_at|nonce|project_hash|agent`）、
+  `anchor.plan_id === ledger.plan_id`、`anchor.project_hash === sha256(归一后的项目根)`。
+  `issued_at` 超 24h（或落在未来 >5min）判 `anchor_expired`；`project_hash` 不符判
+  `anchor_project_mismatch`——把别的项目里「合法签名 + 合法账本」整包搬来无效。
+  「锚点与账本同一 `.superpowers/sdd` 根」由同根枚举**结构性恒真**，不再算独立防护：
+  C5（跨计划/跨项目拼接）的闭合是 `project_hash + plan_id + 同根枚举` 三件套。
+  **v3.2.8 起无 `signature`/`sig_version`、或 `sig_version` 不是 v2 的旧锚点不再放行
+  general-purpose**——这是刻意的（宽限期等于保留一个已知可利用窗口）；重跑 `plan`
+  并把输出的 `ledger.marker` 抄进账本即可恢复。密钥位于
+  `~/.<host>/expert-system/guard/guard.key`（可用 `ZES_GUARD_KEY_FILE` 覆盖；用
+  `python zcode_dev_workflow.py keygen` 生成，**绝不覆盖已有密钥**）。**同一 OS 账户的
+  任何进程都能读这把密钥**，所以签名只是把「写三行 JSON」抬高成「定位密钥 + 复现
+  canonical 串 + 算 HMAC」；真正的边界仍是白名单主门（注册专家名）。无密钥时 CLI
+  **不写锚点**并记 `anchor_error`，不产出半可信证据。搜索链止于项目根
+  （`.git` → 否则 `.superpowers` → 否则 cwd）。
+- **残余风险：锚点对其项目根的后代可见**。同根不同 cwd 属同一项目，这是设计内行为
+  （`cd` 到子目录派发不会误判「无锚点」）。若把 `%TEMP%` 这类所有账户可写的共享目录
+  当作项目根（其下残留 `.superpowers`），它的后代就能借用其中的锚点——风险仍在。
+  **须避免在 `%TEMP%` 等共享位置生成锚点**；子目录自身是项目根（含 `.git`）时不会
+  继承祖先锚点。另外**账本首 60 行没有合法 plan_id marker 时 `general-purpose`
+  一律 deny（fail-closed）**，模板里的占位符 `<!-- plan_id: 待 plan 输出填写 -->`
+  未替换同样无效。
+- **残余风险（D4）：机械证据检查只证明「填了信息」，不证明「信息为真」**。Bug 证据门禁
+  会拒绝占位语填满的段落，并要求每个 token 附近至少有命令/数字/反引号片段之一，但它无法
+  判断命令是否真跑过、根因是否正确——语义仍由 S6 审查专家负责。
 
 实际存在的入口：
 
@@ -654,4 +861,4 @@ fail-closed 加固，Qoder 安装/卸载）与 qoder-cn（`.qoder-cn`）部署�
 
 ---
 
-**ZCode Expert System v3.2.7** - 让 AI 专家协作更智能 🚀
+**ZCode Expert System v3.2.8** - 让 AI 专家协作更智能 🚀

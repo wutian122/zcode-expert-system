@@ -73,7 +73,7 @@ def test_readonly_triage_does_not_persist_context(capsys, monkeypatch):
         "readonly triage 不得写 result-*.json（I2）")
 
 
-def test_dispatch_artifact_uses_project_root(tmp_path):
+def test_dispatch_artifact_uses_project_root(tmp_path, guard_key):
     plan = wf.build_dispatch_plan("分析一下这个模块的架构", root=str(tmp_path))
     artifact = plan["domain"].get("dispatch_artifact")
     assert artifact, plan["domain"]
@@ -85,9 +85,17 @@ def test_dispatch_artifact_uses_project_root(tmp_path):
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data["display_name"]
     assert data["display_label"].startswith("专家：")
+    # M3：锚点必须带签名（无密钥时 CLI 不写锚点，故此处 guard_key 必需）
+    assert data["sig_version"] == "v2"
+    assert len(data["signature"]) == 64
+    assert data["key_id"] and data["issued_at"] and data["nonce"]
+    # canonical v2：project_hash + agent 同时进入签名（收口轮 9）
+    assert len(data["project_hash"]) == 64
+    assert data["agent"]
+    assert plan["ledger"]["marker"] == "<!-- plan_id: %s -->" % data["plan_id"]
 
 
-def test_nonreadonly_writes_implementer_and_reviewer_artifacts(tmp_path):
+def test_nonreadonly_writes_implementer_and_reviewer_artifacts(tmp_path, guard_key):
     """W1：非只读派发也落盘 audit 锚点，且按 role 分别记录（列表累计）。"""
     fake = {
         "category": "backend-architecture",
@@ -125,6 +133,10 @@ def test_nonreadonly_writes_implementer_and_reviewer_artifacts(tmp_path):
         d = json.loads((tmp_path / a["path"]).read_text(encoding="utf-8"))
         assert d["plan_id"] == data["plan_id"]
         assert d["dispatch_id"].startswith(data["plan_id"])
+        # M3：每条锚点独立签名（issued_at/nonce 各不相同）
+        assert d["signature"] and d["sig_version"] == "v2"
+    assert len({json.loads((tmp_path / a["path"]).read_text(
+        encoding="utf-8"))["nonce"] for a in arts}) == len(arts)
 
 
 def test_reviewer_artifact_expert_id_is_its_own(tmp_path):
@@ -157,8 +169,14 @@ def test_reviewer_artifact_expert_id_is_its_own(tmp_path):
         "审查者 expert_id 不得沿用实施者（%s）" % rev["expert_id"])
 
 
-def test_degraded_implementer_artifact_marks_degraded(tmp_path):
-    """W1：无专家降级派发也落盘，且 payload.degraded=true（供守卫读盘）。"""
+def test_no_expert_degraded_blocks_dispatch_without_artifact(tmp_path):
+    """W1 + P1-3（修复轮 2）：无专家降级时**不派**实施者，因而不落盘实施锚点。
+
+    契约变更（修复轮 2，P1-3）：修前无专家分支派 general-purpose 实施者
+    + 审查者，同时置 blocking——「blocking=True 却仍有 implementer/reviewer」
+    让主控只读 dispatches 就能照派，阻断形同虚设。新契约：blocking 为真时
+    dispatches 只留 orchestrator 澄清指令，因此不再产生实施锚点。
+    """
     fake = {
         "category": "business-support",
         "manager_id": "manager-business-support",
@@ -178,13 +196,16 @@ def test_degraded_implementer_artifact_marks_degraded(tmp_path):
     finally:
         wf._route_domain = orig
 
+    assert plan["domain"].get("degraded") is True
+    assert plan.get("blocking"), "无专家必须置 blocking（degraded 三件套）"
+    roles = [d.get("role") for d in plan["dispatches"]]
+    assert "implementer" not in roles and "reviewer" not in roles, (
+        "blocking 计划不得含 implementer/reviewer，实际 %r" % (roles,))
+    assert "clarify_domain" in [d.get("action") for d in plan["dispatches"]], (
+        "阻断必须留 orchestrator 澄清指令：%r" % (plan["dispatches"],))
     arts = plan["domain"].get("dispatch_artifacts") or []
-    impl = [a for a in arts if a["role"] == "implementer"]
-    assert impl, arts
-    data = json.loads((tmp_path / impl[0]["path"]).read_text(encoding="utf-8"))
-    assert data["degraded"] is True
-    assert data["subagent_type"] == "general-purpose"
-    assert data["role"] == "implementer"
+    assert not [a for a in arts if a["role"] == "implementer"], (
+        "没有派实施者就不该有实施锚点：%r" % (arts,))
 
 
 def test_find_workspace_prefers_plan_path_marker(tmp_path):
