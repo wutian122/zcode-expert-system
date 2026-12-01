@@ -1,112 +1,11 @@
-# ZCode Expert System v3.3.0 - ZCode 专家体系
+# ZCode Expert System v3.3.1 - ZCode 专家体系
 
 [English](README.md) · **简体中文**
-
-## 📋 项目简介
-
-**ZCode Expert System** 是**同时适配 ZCode、Claude Code 与 Qoder Desktop 的专家体系**，基于 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，实现**两轴正交路由**：规模轴决定流程走多长，域轴决定派哪位专家。
-
-同一个包可部署到三个平台。ZCode 读取 `.zcode-plugin/` 与 `hooks/hooks.json`，Claude Code 读取 `.claude-plugin/` 与 `hooks/claude-hooks.json`，Qoder 使用用户级 Skill / Commands / Agents，并把 Hook 合并进 `settings.json`。三侧完全隔离——安装到任一侧都不会修改另外两侧。
-
-| 平台 | 清单 | 钩子配置 | 子代理位置 | 派发名 |
-|---|---|---|---|---|
-| ZCode | `.zcode-plugin/plugin.json` | `hooks/hooks.json`（`type: process`） | `~/.zcode/agents/` | `后端架构师`（中文裸名） |
-| Claude Code | `.claude-plugin/plugin.json` | `hooks/claude-hooks.json`（`type: command`） | 插件内 `agents/` | `zcode-expert-system:后端架构师`（限定名） |
-| Qoder Desktop | 用户级目录 + 部署清单 | `~/.qoder/settings.json` → `UserPromptSubmit` + `PreToolUse` 守卫 | `~/.qoder/agents/` | `后端架构师`（中文裸名） |
-
-## 🆕 v3.3.0 更新要点
-
-> v3.3.0 是累积发布：包含下方 v3.2.7 / v3.2.8 的全部加固 **加上** 2026-12-01 修复轮
-> （宿主判定、签名 v3、路由判据、Qoder 记录层、CLI 收敛——见「v3.3.0 修复轮」章节）。
-
-- **规模轴 fail-open 修复（A1）**：`classify_scale` 原先英文写动词表为零、且把「未命中写
-  信号」解释成 `readonly`（系统里特权最大的一档）。现补英文动词表 + 整词匹配
-  （`_word_hit`）、补齐缺失中文动词，兜底改为 `light` 而非 `readonly`。纯疑问句
-  （有疑问标记、无写信号）仍留 `readonly`；`reasons` 记录 `fallback=` 依据，每次降级
-  都可解释。
-- **守卫契约与文档一致（C3 / P1-2）**：空、纯空白、不可解析、非对象、缺 `tool_name`
-  五种 stdin 不再被归一成 `{}`（曾静默 rc=0 放行）；enforce 一律 deny
-  （`unparsable_stdin`），只记 `input_shape` + `stdin_len`（绝不记正文）。审计写失败不再
-  被 `catch {}` 吞掉：重试 → 侧车 → 单行 stderr → 计数，enforce 连续 3 次失败触发断路器
-  （`audit_unavailable`），下一次写成功自动恢复。
-- **锚点加固**：HMAC-SHA256 签名锚点（canonical v2/v3：light/readonly 为 v3 并携带
-  `degrade_scope`，其余 v2；含 `project_hash` 与 `agent`）、
-  账本 `plan_id` 双链、24h TTL、以项目根为搜索边界（替代 `depth<8`）、密钥宿主候选顺序
-  `~/.qoder` 在 `~/.qoder-cn` 之前（与安装器一致，C7）。
-- **路由/证据修复**：`weak_single`（单个 2 字关键词命中）现在强制语义复核，不再因置信度
-  恰好等于 0.5 阈值被静默采信（B2）；Bug 证据段拒绝占位语填满并要求最小信息量（D4）。
-- **挂载面**：`node hooks/guard-dispatch.mjs --doctor [--host=zcode|claude-code|qoder]`
-  （等价 `python zcode_dev_workflow.py doctor`）只读输出，**首行 MOUNTED**，随后逐宿主
-  `MOUNTED[zcode|claude|qoder]`（各读自己的证据，Qoder 的安装不再替 ZCode 作证）、
-  `HOST` / `HOST_SOURCE`（`explicit|legacy`）/ `TARGET_HOST`、`PLUGIN_ROOT` / `HOOK_FILE` /
-  `MODE` / `MODE_SOURCE` / `MODE_DEFAULT_PATH` / `AUDIT_DIR` / `KEY` / `PROBE` +
-  `PROBE_SUPPORTED`。安装器写用户级 `mode.default`（缺省 `shadow`，**已存在不覆盖**）并生成
-  `guard.key`；`PROBE=ok` 要求 `guard-probe.jsonl` 有 `guard_version` 匹配的行，只声明
-  `SessionStart` 仍是 `degraded`。宿主判定改为显式：`ZES_GUARD_HOST` 优先，其次宿主 env
-  （`ZCODE_*` / `CLAUDE_*` / `QODER_*`），最后看宿主目录证据——空的 `~/.qoder` 再也不能
-  抢走判定。
-
-v3.2.7 基线（三宿主 `PreToolUse` 守卫、qoder-cn 探测、证据发射）保持不变，v3.2.8 是把同一
-份契约收紧。
-
-## 🩹 v3.3.0 修复轮（2026-12-01，全功能测试驱动）
-
-> 依据：`docs/fulltest-prompt-pack-v3.2.8.md`（A 33 / B 10 / C 22 / D 5 卷）+ 两位独立专家复核。
-
-**守卫与部署**
-
-- **宿主判定（P0）**：`HOST_ENV_SIGNALS` 顺序改为 `zcode > qoder > claude-code`，zcode 补
-  `ZCODE_SESSION_ID` / `ZCODE_RUNTIME_ENV` / `ZCODE_APP_VERSION`。修前 ZCode 会话（注入
-  `CLAUDE_PROJECT_DIR` 但无 `ZCODE_PLUGIN_ROOT`）被系统性误判为 `claude-code`，审计落
-  `~/.claude`、默认 `doctor` 报 `MOUNTED=false`。修后本会话实测 `HOST=zcode`、
-  `MOUNTED=true`、审计落 `~/.zcode`。
-- **降级闸门绑定（P1-2 / BP-18）**：签名升级到 **v3**，`degrade_scope=general-purpose` 进入
-  HMAC canonical 尾部。`general-purpose` 降级只认「v3 + 该字段 + light/readonly + plan_id
-  双链 + project_hash」；**旧 v2 锚点仍可验签（专家派发不受影响）但不再为降级背书**，
-  拒绝码 `degrade_scope_missing`。重跑 `plan` 即生成 v3 锚点。
-- **`doctor --strict`（P3-8）**：新增可选参数，`STRICT=pass/fail` + 失败 `rc=2`；默认输出与
-  退出码完全不变，供 CI/安装验收使用。
-
-**路由与规模**
-
-- **元语境短语分档（P2-2）**：强元语境词（两轴路由 / 专家体系 / 路由准确率 / 路由误判 /
-  词元路由）命中即 cap；弱词（路由机制 / 路由算法 / 路由策略 / 路由分类）**需与插件语境词
-  共现**才 cap。修前无条件 cap 会把「BGP 路由策略调整」「静态路由策略」「分析 OSPF 的路由
-  机制」等真实网络任务从 0.75~1.0 压到 0.45。
-- **`weak_single` 27 域白名单**：`weak_single`（只命中单个 2 字关键词）原先因按字符数计权
-  而等价于「中文双字词天生受罚」，把「静态路由」「等保」「发票」「微调」「固件」等真实
-  任务全部硬阻断。现改为「强词白名单 × 域内语境共现」，**27 域 / 124 个强词**开表，5 域
-  （hr / paid-media / product-management / data-knowledge / agent-governance）明确不开表。
-  豁免**只解除硬阻断**：`confidence` 仍封顶 0.5，`semantic_selection_required` 仍为 True，
-  B2 初衷完整保留。语境匹配走 `_keyword_hits`（ASCII 整词边界），避免 `src`/`k8s`/`sql`
-  误命中 `special`/`demand`/`compose`。
-- **文本可见性（P2-1 / P3-1）**：`triage` 文本输出在候选判平（`score_tied`）或有
-  `routing_warning` 时打印判平候选与告警（修前 conf=1.0 + 并列候选只显示 top1）；
-  文件数/多模块/兜底分支的 `reasons` 补「观测到写信号（…），意图未确认」，使
-  `fallback=write_signal` 可回溯。
-- **低置信只读文案**：`blocked_low_confidence` 的补救指引改为真实可用路径——改判后
-  **按白名单直派**（`build_dispatch_for_expert` 取 `subagent_type`，无锚点），并明示
-  「改判后重跑 plan 不会产锚点」（`plan` 无专家覆盖入参）。
-
-**其他**
-
-- **Qoder 智能体记录层**：卸载由「归档」改为**直接删除**（`DELETE FROM agent_profiles`）。
-  Qoder 的智能体列表读 `%APPDATA%/<app>/main.sqlite` 的 `agent_profiles`，只删
-  `~/.qoder*/agents/*.md` 会留下「定义文件已在外部删除」的幽灵条目。现在卸载流程
-  `[0/4]` 先删记录（失败即中止，不会出现「文件删了记录还在」），安装侧同步恢复/清理。
-- **CLI 公开面收敛**：只保留 `install` / `uninstall` 两个命令（本地
-  `node bin/cli.js` 与 npm `zcode-expert-system` 两种调用形式），平台选择在交互
-  菜单内完成；`--targets` 等脚本化参数仅保留在内部脚本用于脚本间委托，不再对外文档化。
-- `openspec_engine.py` 归档备份清理失败不再误报归档失败（输出 `warnings`，`rc=0`）。
-- 测试包 `docs/fulltest-prompt-pack-v3.2.8.md` 修正 6 处文档漂移（`add-on` 词边界、
-  两行式 `## Scale`、一次 plan 1~2 份锚点、`--host` 白名单、顶层 `agent` 字段、
-  零票断言），并新增 `add-on` 行为锁定测试。
-
 ## 🏗️ 架构设计
 
 ### 系统概述
 
-ZCode Expert System v3.3.0 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
+ZCode Expert System v3.3.1 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
 
 | 轴 | 回答问题 | 实现 |
 |---|---|---|
@@ -183,44 +82,6 @@ ZCode Expert System v3.3.0 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
 
 > **词边界护栏**：`返回500` 不会命中 `返回5000行数据`（尾部数字段后面再接数字，视为更长数字串的一部分）；零宽字符（ZWSP / BOM / 软连字符）在匹配前即被清洗，无法借此绕过 Bug 判定。
 
-### 规模轴信号词（本轮修复）
-
-| 修复点 | 说明 |
-|---|---|
-| **写操作信号** | `WRITE_SIGNALS` 补入「变更 / 改变」：「数据模型变更」「接口变更」判为 `large`，不再误判只读 |
-| **搭建 / 建设（N-NEW-1）** | `WRITE_SIGNALS` 补入「搭建 / 建设」：「搭建一个博客系统」「建设一个数据中台」不再误判只读（此前仅登记于 `FEATURE_CONTEXT` 与 `NEW_BUILD_VERBS` 两张语境/守卫表，主表缺席——与「变更」缺陷同族）；`NEW_BUILD_VERBS` 同步补「建设」并提升为模块级常量供表间一致性校验锚定 |
-| **复合执行形态（N-NEW-2）** | `WRITE_SIGNALS` 补入「处理一下 / 处理下 / 应急响应 / 事件响应 / 处置一下 / 处置下」：「处理一下这个报错」「JWT令牌泄漏应急响应处理」等执行任务不再误判只读。裸「处理 / 处置」刻意不收——「怎么处理这个报错」（询问）会失守；新词均不进 `HARD_WRITE`，评审请求（「帮我看看这个搭建方案合理吗」）仍判只读 |
-| **混合任务主诉** | 按诉求出现的位置定主诉：「修复...bug，顺便增加日志」判 **Bug**；「增加修复后的日志采集功能」判**非 Bug** |
-| **表间一致性校验** | `tests/test_p4_consistency.py` 新增三表一致性测试：`NEW_BUILD_VERBS` / `FEATURE_CONTEXT`（名词豁免外）的实施动词必须在 `WRITE_SIGNALS` 登记（或显式豁免留档）；历次实证缺陷动词（变更/改变/搭建/建设）为种子锚——再缺主表必红 |
-| **领域路由补词** | `frontend-client` 词表补「博客」：「搭建一个博客系统」不再因泛化词噪声决胜误路由 hr（conf=0.0268） |
-| **解释意图（批次 1）** | 「说明/解释/讲解/对比/是什么/区别」优先判只读；纯现象 Bug 不再单独成案，「说明 Bug 与失败的区别」不再误判 Bug |
-| **修复自证（批次 1）** | 只有「修复」动词、没有第二个故障信号时不再判 Bug：「说明修复流程」「修复 README 错别字」不再进根因流程；「修复登录接口的鉴权 bug」仍判 Bug |
-| **元语言引号（批次 1）** | 引号内 ≤12 字且不含实施动词的短标签不参与信号：「说明 “Bug/失败” 的判定」判只读；「修复「登录页」白屏」仍判 Bug |
-| **margin 置信度（批次 2）** | `confidence = 绝对证据 × top1-top2 margin`：单 2 字关键词最高 0.5，真并列最高 0.45；不再“最长关键词唯一命中即 1.0” |
-| **低置信度硬门（批次 2）** | `confidence < 0.5` 或 `margin < 0.15`：不产出 analyst/implementer/reviewer 派发行，只给 `blocked_low_confidence` + `blocking` + `clarify_options` |
-| **高置信度不再假 blocking（批次 2）** | 高置信度只要求 `semantic_recheck` 动作，不再同时置 `blocking`；消除“阻断文案 + 派发行并存”的矛盾 |
-| **IDF 与字段去噪（批次 3）** | 专家 prompt 读取上限 3000→800 字；`专家/测试/评估/审计/操作` 在相应语境下不参与专家排序；`score_detail` 暴露 `name_idf/desc_idf/prompt_idf` 与被过滤词 |
-| **复合词补口（批次 3）** | 补 `搜索相关性 / 相关性评估 / 评测集 / 专家路由 / 安装注册 / 插件安装 / CLI 工具 / 工作流修复` 等复合词；不收裸「搜索/插件/安装」避免劫持 |
-| **类目画像（批次 3-4）** | 代码支持读取 `config/categories.json` 的 `description` 作为类目语义画像；**32 类已全部补齐**，不再只有 `frontend-client` |
-| **关键词长度权重（批次 4）** | 2 字 1.0 / 3 字 1.5 / 4 字 2.0 / 5+ 字按 0.2 递增（上限 3.0）；「客户成功流程」能压过「客户成功」，「等保合规标书」能压过「等保」 |
-| **路由评估集（批次 3-4）** | `tests/test_routing_eval.py`：**64 条正例（32 类 × 2）+ 5 条 hard negative + 9 条专家 top1**；门槛 top1 ≥0.95、hard-negative 正确/阻断 ≥0.8 |
-| **派发证据门禁** | `workflow_check` 解析账本 `## Dispatches` 与计划 `## Review` 身份，新增 7 项检查：无 implementer 派发、孤儿 report、L0 无 reviewer、同名 reviewer、计划/账本身份不一致、删账本伪清理等均 FAIL；`tests/test_dispatch_evidence.py` 37 条专项测试 |
-
-**残余风险留档（实测记录，均为可接受偏置）**：
-
-- **误伤族**（readonly→light，符合「宁可偏重」偏置——误走一趟流程的代价低于漏判跳过门禁）：「采纳大家的建设性意见」「事件响应时间的P95统计怎么做」「这个搭建方案需要多少钱」「搭建环境教程」类名词短语。守护测试已锁定评审反例（「帮我看看这个搭建方案合理吗」「搭建方案是什么」仍 readonly）。
-- **覆盖缺口**：「处理这个安全隐患」「处置这个安全事件」仍判只读——裸「处置 / 处理」误伤面大（名词语境「危废处置资质」「异常处理」），本轮只收「一下/下」复合形态；裸词修复待后续决策。
-- **已消除（修复轮 4）**：`做一个 / 做个 / 新增` 复合形态已登记 `WRITE_SIGNALS`，此前「新建类请求误判只读」的缺口不再存在（实测判 light），过时的「误判只读」表述已删除。
-- **两拍句的分句校验边界（修复轮 4，分隔符补全见修复轮 5）**：只读语境分支不再只认顺承词，现按 `[，。；、,.;\n：:—－（）()|]` 分句，任一与只读语境分开成句的分句含未被名词化的写信号即否决只读。
-  - ① **纯标点两拍已修复**：`部署方案是什么。部署到 prod` 这类「句号无顺承词」的句子现判 light（本轮前为 readonly，属已消除的残余）。
-  - ② **已修（修复轮 5）：同分句的顺序承接**：只读词不再豁免其后的执行——分句内「只读词 → 顺序标记（后/完/之后/再/并）→ 写动词」判为两拍。实测 `分析这个方案并部署到生产`、`评估这个方案，分析后部署到生产`、`看看这个报告，分析并重启服务`、`评审这个方案，评估后上线` 均判 light（修复轮 4 时均为 readonly）。残留：`分析这个方案，后续工作再谈` 仍判只读——第二拍无词表信号。
-  - ③ **名词/定语用法无法穷尽**：预案 / 日志 / 准确率 / 字段名等名词对象没有穷尽的后缀表，与只读语境同处一句的写动词维持豁免，仍可能**误伤只读**（`应急响应预案帮我评估一下`、`看看 update 日志里有什么风险` 均按既定行为判只读）；`设计 / 规划 / 起草 / 制定` 家族同样不单独构成第二拍（`分析这个模块并设计提高准确率` 仍只读）。
-  - ④ **关 / 开不对称**：`这个开关怎么关` 判只读（裸「关」不在词表），`怎么关闭这个开关` 判 light（「关闭」是词表写信号）——刻意保留的不对称，待后续词表决策。
-  - ⑤ **英文写动词**：`review the deploy plan` 判 light（`deploy` 走整词匹配，英文侧没有对应的只读语境词表）。
-  - ⑥ **已修（修复轮 5）：分隔符补全**：`分析这个方案：部署到生产`、`分析这个方案——部署到生产`、`分析这个方案（部署到生产）`、`分析这个方案|部署到生产` 现判 light（全角/半角冒号、破折号/减号、圆括号、竖线已纳入分句分隔符）。
-  - ⑦ **残余（修复轮 5 留档）：顿号/枚举被当分句边界**：顿号在中文枚举里不是分句边界，切开会把枚举项里的写动词当成第二拍——`评估一下这个方案，从部署、监控、回滚几个方面` 判 light、`分析这个模块，架构、部署、测试都讲讲` 判 large。属误伤族（readonly → 更多门禁，fail-closed 可接受）；修复需引入枚举识别，待后续决策。
-  - ⑧ **残余（修复轮 5 留档）：未入表同族词**：`看一下这个报告，敲定最终版本` 判只读（`敲定` 未进 `WRITE_SIGNALS`），与 ③ 同族，待词表决策。
-
 ### 角色 × 专家矩阵（工作流角色）
 
 工作流角色是**职责**，331 位专家是**领域能力**，二者正交组合：
@@ -234,16 +95,6 @@ ZCode Expert System v3.3.0 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
 | **分析者（Analyst）** | ✅ 域专家 | 只读分析；四段式「现象→原因→影响→建议」；领域判断不留主控；仅查看类工具，禁止增删改 |
 
 **流程契约优先于专家人格**——派发 prompt 首段必须硬声明这一点，否则架构类专家会自己重新设计架构。
-
-### 审查者独立性（三重保证）
-
-331 位专家里只有 1 位「代码审查员」，独立性不能靠"类型多"：
-
-1. `type ≠` 实施者（不同专家）
-2. `instance ≠` 独立派发、独立上下文
-3. `input 隔离`——只给 brief / report / 变更集三件，不给对话上下文
-
-必须落盘标记：`independence: L0`（独立子代理，可交付）/ **L1**（主控自审降级，须声明）/ **L2**（无审查，禁止交付）。
 
 ### 七态状态机（唯一状态机）
 
@@ -260,39 +111,6 @@ ZCode Expert System v3.3.0 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
 
 不变量：一任务同一时刻只有一状态；`DONE` 当且仅当 tasks.md 为 `- [x]`；非 DONE 一律 `- [ ]`（含 PARKED）；ledger 首行必须为 `# SDD ledger — plan: <计划路径>`；任何 DONE 都能反查到非空变更集 + 审查结论。
 
-### 证据分级（防丢的关键）
-
-| 级别 | 位置 | 内容 | 生命周期 |
-|---|---|---|---|
-| **P1** | 文件快照哈希 或 git commit | 实际改了什么 | 交付后归档 |
-| **P2** | `openspec/changes/<n>/tasks.md` + 计划文档 `## Rulings` | 完成度、ADR 决策 | 归档永久 |
-| **P3** | 计划文档 `## Bug Investigation` / `## Baseline` / `## Review` / `## Rulings` / `## Integration Verification` | 根因、基线、审查、裁决、交付重测 | 随仓库 |
-| **P4** | `.superpowers/sdd/<plan>/` | ledger / brief / report / 快照 | **终审后删，删前必须导出 P3** |
-
-> **铁律：P4 未导出，禁止删 workspace。** 否则基线、裁决、重测记录整体消失——这是源规范最危险的丢失点。
-
-### 无 Git Worktree 的并行模型（老板决策）
-
-本体系**不使用 Git Worktree**。守恒关系必须讲清：
-
-| 保留的并行 | 取消的并行 |
-|---|---|
-| ✅ 只读调查并行（多个无关失败分域取证） | ❌ **多 Agent 实施并行** |
-| ✅ 审查并行（多位 Reviewer 同批任务，只读无冲突） | — |
-
-**原因**：没有隔离工作区就不能有两个写者。**实施永远串行**——这是守恒，不是保守。
-
-**Git 降为可选增强层**：
-
-| 探测 | 变更集来源 | 收尾 |
-|---|---|---|
-| 有 git | `review-package` 的 `BASE..HEAD` diff | finishing 三选一 |
-| 无 git（默认） | 文件快照 sha256 差集 + 变更文件全文 | 改动清单验收 |
-
-**快照机制**：派发前记录任务 Files 清单每个文件的 sha256；实施后重新计算；差集 = 新增 / 修改 / 删除。**变更集由主控独立计算，不由实施者自述**——这是无 git 环境下仍可信的关键。
-
-不擅自为老板的项目 `git init`。
-
 ### 冲突裁决（10 条，`workflow.json` → `conflict_rulings`）
 
 | # | 裁决 |
@@ -308,24 +126,99 @@ ZCode Expert System v3.3.0 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
 | W9 | Agent 派发无 model 参数，用**专家粒度 + 任务颗粒度**控成本；「升档」= 换更专专家 |
 | W10 | 两轴强制串行：所有任务（含只读与机械任务）先规模后域，域路由不得跳过；豁免仅两级——闲聊/问候、老板明示且记 Ruling |
 
-### 机械核对（不靠自觉）
 
-```bash
-python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/zcode-expert-system/scripts/workflow_check.py" --change <change> --plan <plan.md> --scale medium
-```
+### 九阶段工作流（详细）
 
-核对项：环境探测 / 规格产物 / 计划必备段 / 任务标题格式 / 占位符 / 双账本对齐 / 基线双写 / 账本身份 / 三元对齐 / 独立性标记 / Rulings 持久化 / 集成后重测 / 归档完成度。
+每个阶段有明确的负责角色、门禁、证据级别、产物与「停下等老板」检查点。
+`trim_matrix` 标记 `必`（必做）、`简`（简化）、`条`（条件，当前按必做处理）、
+`-`（跳过）。**规模只能升档，不能降档。**
 
-退出码：`0` 无 FAIL，`1` 有 FAIL（不得进下一阶段）。
+#### S0 — 需求分诊（G0，P4）
+- **负责**：主控（编排者）
+- **产物**：分类结论、域路由结果（大类 + 专家名）、影响范围识别
+- **门禁**：需求清晰、已分类、影响面已识别、域路由已完成并声明
+- **通过条件**：会话中已声明分类；影响范围已识别；无阻塞性歧义；git/openspec 根已探测并按情况建分支；域路由已完成并声明
+- **失败返回**：S0
 
-`--expect-archive` 支持归档后核验：active 的 `openspec/changes/<change>/`
-已移走但 archive 副本存在时，S2 会切到
-`openspec/changes/archive/YYYY-MM-DD-<change>/` 检查产物，不再永久
-`S2.CHANGE_DIR` FAIL。
+#### S1 — 需求澄清与设计（G1，无证据级别，停下等老板）
+- **负责**：主控（编排者）
+- **组件**：zes-brainstorming
+- **产物**：2-3 个方案对比 + 推荐、验收标准、显式排除项（不落盘到 design.md，仅在会话中呈现）
+- **门禁**：老板明确同意（是）；验收标准已写；排除项已显式列出
+- **失败返回**：S1
 
-> **归档前必须校验 `tasks.md` 勾选**：存在未勾选任务时拒绝归档（`completedTasks == totalTasks`，只认 `x`/`X`）。Hook 每轮也会检测未完成任务并告警，不依赖主控自觉。
+#### S2 — OpenSpec 规格规划（G2，P2，停下等老板）
+- **负责**：主控（编排者）
+- **组件**：zes-openspec-propose、zes-openspec-update-change
+- **产物**：`openspec/changes/<change>/proposal.md`、`design.md`、`tasks.md`、`.openspec.yaml`、`openspec/changes/<change>/specs/<capability>/spec.md`
+- **门禁**：OpenSpec 产物齐备且经老板审阅；applyRequires 与 requires 边可达产物均已完成/跳过；七项规格审查通过
+- **失败返回**：S2
 
-> **纯 Markdown 检查表一定会被跳过，所以必须机械可验。**
+#### S3 — 实施计划（G3，P3）
+- **负责**：主控（编排者）
+- **组件**：zes-writing-plans
+- **产物**：`docs/superpowers/plans/<date>-<feature>.md`，含 Goal / Architecture / Tech Stack / Spec / Review Focus / Global Constraints / Dependencies / File Scope
+- **门禁**：任务拆分合理、依赖清晰、无占位符（TBD/TODO/「适当处理错误」）；tasks.md 每条均有 Task 承接；执行模式已声明（sdd | apply-change）
+- **失败返回**：S2
+
+#### S4 — 环境与基线测试（G4，P3+P4，基线红时停下等老板）
+- **负责**：主控（编排者）
+- **组件**：baseline-test
+- **产物**：`.superpowers/sdd/<plan>/.gitignore`、`progress.md`（首行 `# SDD ledger — plan:`）
+- **门禁**：基线测试已记录；基线失败清单已持久化（如有）；基线母本已写入计划 `## Baseline` 段；账本首行是账本身份
+- **失败返回**：S4
+
+#### S5 — 代码实施与多 Agent 协作（每任务 G5，P4→P2）
+- **负责**：实施者（领域专家）
+- **组件**：zes-sdd + zes-tdd + zes-openspec-apply-change
+- **产物**：`task-<N>-brief.md`、`task-<N>-report.md`、`snapshot-before-/after-<N>.json`（无 git 时降级为非必需）
+- **门禁**：brief + report + 变更集齐备；审查双结论就绪（规格符合性 + 代码质量）；账本有 Task N 完成行；tasks.md 条目已勾选；每处偏离均记为 Ruling
+- **失败返回**：S5；最大修复轮次 5
+
+#### S6 — 验证与审查（G6+G7，P3）
+- **负责**：审查者（不同领域专家）
+- **组件**：zes-verification + zes-code-review
+- **产物**：`review-<range>.diff`（仅 git）、`review-<N>.md`
+- **门禁**：按任务属性五层验证通过；验证门禁 5 步在本会话内执行；审查者独立性已标记 L0/L1/L2（L2 禁止交付）；Rulings 清单已生成并写入计划 `## Rulings` 段；Critical/Important 已修复或已裁定
+- **失败返回**：S5
+
+#### S7 — 交付与集成（G8a，P3，停下等老板）
+- **负责**：主控（编排者）
+- **组件**：zes-finishing
+- **产物**：`docs/superpowers/plans/<plan>#Integration Verification` 段
+- **门禁**：集成后重测全绿（不得复用旧结果）；交付方式由老板选择；重测命令与退出码写入 `## Integration Verification`
+- **失败返回**：S5
+
+#### S8 — 规格同步与归档（G8b，P2，停下等老板）
+- **负责**：主控（编排者）
+- **组件**：zes-openspec-sync-specs、zes-openspec-archive-change
+- **产物**：`openspec/specs/<capability>/spec.md`、`openspec/changes/archive/<date>-<change>/`
+- **门禁**：delta 唯一来源 = artifactPaths.specs.existingOutputPaths；主规格已合并且 `openspec validate --specs` 通过；completedTasks == totalTasks（只认 x/X）；归档日期不重叠；openspec/ 无未提交产物
+- **失败返回**：S8
+
+#### 规模裁剪矩阵（`trim_matrix`）
+
+| 规模 | S0 | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 |
+|---|---|---|---|---|---|---|---|---|---|
+| readonly | 必 | - | - | - | - | - | - | - | - |
+| light | 必 | 简 | 条 | 简 | 必 | 必 | 简 | 必 | 条 |
+| medium | 必 | 必 | 必 | 必 | 必 | 必 | 必 | 必 | 必 |
+| large | 必 | 必 | 必 | 必 | 必 | 必 | 必 | 必 | 必 |
+| bug | 必 | 条 | 条 | 条 | 条 | 必 | 必 | 必 | 条 |
+
+> `必` = 完整执行，`简` = 简化，`条` = 条件（当前按 `必` 处理），`-` = 跳过。**规模只能升档，不能降档。**
+
+#### Bug 专项方法（zes-systematic-debugging 内核）
+
+**铁律：没有根因不修，没有失败测试不改代码。**
+
+- **阶段 1 根因调查**（动代码之前）：① 读错误与堆栈（行/路径/错误码）；② 稳定复现（复现不了就多收集，别猜）；③ 查最近改动（git diff/新依赖/配置变更）；④ 多组件系统在每层边界记录进出数据，定位是哪层坏了；⑤ 沿调用链回溯到坏值源头（root-cause-tracing），**在源头修而非症状处修**
+- **阶段 2 模式分析**：在同仓库找相似可用代码，逐条件对比，不放过任何差异，明确依赖与假设
+- **阶段 3 假设与验证**：提出单一假设「我信 X 是根因，因为 Y」→ 最小测试（一次只动一个变量）→ 验证；失败则换**新假设**，不在旧修复上叠加
+- **阶段 4 实施**：先写失败测试（复现）→ 单一修复（不夹带重构）→ 验证（测试过 + 其他测试不坏 + 问题解决）
+- **3 次失败 → 质疑架构**：连续 3 次修复失败就停手——「每修一处又冒出别处问题」是架构信号，与老板讨论是否重构，不是第 4 次尝试
+- **双重确认门**（老板条款）：① 老板选 A/B/C 方案，选定前不动代码；② 选定后确认执行（「好的」「OK」不算，需要「执行/开始/修」等明确动词）
+- **红旗**（出现即回阶段 1）：「先快速修一下」「改改 X 试试」「跳过测试手工验」「我大致知道在哪」——猜测式修复是失败之母
 
 ### 32 个一级大类
 
@@ -557,373 +450,19 @@ node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
 | 切 `enforce` 前要观测什么 | 先跑 `shadow` 满 48h，检查审计里 `input_shape` 全为 `ok`（非 `empty`/`unparsable`/`non_object`/`missing_tool_name`）且 `reason_code` 无异常堆积，再把 `mode.default` 改成 `enforce`。模式取「最严」：任一宿主写 `enforce` 都生效，`ZES_GUARD_MODE=off` 不能把它降下来。 |
 | `PROBE=degraded` | 声明了 `SessionStart` 但还没有本版本探针行（装完没开新会话），或宿主不支持（`PROBE_SUPPORTED=false`，Qoder 即如此）。以首个 `PreToolUse` 审计行自报兜底。 |
 
-## ⚙️ 配置说明
+### 密钥 / 模式的保留范围
 
-### ZCode 开启派发守卫（手动三步）
-
-ZCode **只**从 `<pluginRoot>/hooks/hooks.json` 加载插件 hooks，而宿主的 hookRunner 构造门
-是 `config.hooks?.enabled`（默认关闭）。插件侧无法代开——写未经验证的用户级 settings 等于
-伪造「已防护」。所以 `zcode-expert-system install` 之后请做三步：
-
-1. 设置 → 插件 → `zcode-expert-system`：开启 hooks（`hooks.enabled=true`）。
-2. 对安装器打印的插件根授予信任（`trust grant`）；未授权的 workspace hook 会被宿主跳过。
-3. 重启 ZCode 会话（hooks 仅在会话启动时加载，热更新不生效）。
-
-然后自检——**首行**必须为 `MOUNTED=true`（混装多宿主时以 `MOUNTED[zcode]` 为准）：
-
-```
-node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
-python zcode_dev_workflow.py doctor        # 等价转发，输出一致
-```
-
-`MOUNTED=false` 表示守卫**当前零防护**（doctor 宁可误报未挂载，也不谎报已防护）。
-`MOUNTED[zcode|claude|qoder]` 各自独立判定（ZCode 只认 `~/.zcode/cli/config.json` 的
-`hooks.enabled`——`~/.zcode/config.json`、`~/.zcode/settings.json` 是别的工具会写的非权威
-文件，**不作**挂载证据，写 `enabled:true` 也不会让 doctor 报 true；挂载成立时
-`MOUNTED_BASIS=hooks_enabled_true:<path>` 点名胜出文件。Claude/Qoder 认 settings 里注册了
-`guard-dispatch.mjs`（且部署副本在位，否则 `MOUNTED_BASIS=settings_registered_plugin_missing`）
-或**自己的**审计已增长），`MOUNTED` 复述目标宿主；无任何宿主信号时
-目标为 `unknown`，因此 `MOUNTED=false`。
-`MODE_SOURCE` 回答「模式是谁批的」：`host_env` / `installer_default` / `builtin_shadow`，
-`MODE_DEFAULT_PATH` 指出胜出的那个默认值文件。
-
-### 模式默认值（process 型钩子无 env 注入通道）
-
-`process` 型钩子 schema 没有 `env` 字段，`ZES_GUARD_MODE` 无法经 `hooks.json` 注入。安装器
-改为写用户级 `<hostHome>/expert-system/guard/mode.default`（缺省 `shadow`，**重装不覆盖**
-老板的手工选择）。注意：该承诺只对**标准安装**成立（Claude Code 走本地 marketplace 注册、
+安装器把 `guard.key` 与 `mode.default` 写入 `<hostHome>/expert-system/guard/`
+一次，**重装不覆盖**（换密钥会让存量锚点全部失效，也会抹掉老板的手工模式选择）。
+注意：该承诺只对**标准安装**成立（Claude Code 走本地 marketplace 注册、
 ZCode/Qoder 走各自安装器）；`ZES_CLAUDE_INSTALL=legacy` 或未检测到 `claude` CLI 时的
 **legacy 降级安装不落 guard.key/mode.default**——只把文件拷到旧缓存目录，重装不换 key
 也就无从谈起（此时守卫的密钥/模式需手工落位）。
-
-有效模式 = `strictest(宿主 env, 所有存在宿主的 mode.default)`，序为
-`off < shadow < enforce`——**只允许收紧**：
-`ZES_GUARD_MODE=off` 不能把安装器写入的 `enforce` 降下来；某一宿主写入的更严默认值，即使
-当前判定到的是另一宿主（或只剩一个空宿主目录）也必须生效——安装器承诺不得被静默
-忽略。插件目录内**不新增** `guard-config.json`：受控方可写的位置不得看起来像信任根。
-
-### 无需单独配置 LLM/Embedding 服务
-
-本插件**直接使用会话中正在使用的模型**，无需单独配置：
-
-- **任务分类**：使用当前会话模型
-- **专家精判**：使用当前会话模型
-- **专家粗筛**：优先 Embedding，不可用时退化为词元重叠打分
-
-> 插件随会话模型升级自动提升精度，无需额外配置。
-
-### 服务不可用时的降级策略
-
-- **LLM 不可用** → 关键词最长匹配 + 词元重叠打分
-- **Embedding 不可用** → 词元重叠打分（名称权重 3 倍 + 描述 + 提示词内容）
-
-两类降级都在本机完成，无网络依赖，流程不中断。
-
-**运行时上下文按宿主隔离**：
-
-| 宿主 | 上下文目录 |
-|---|---|
-| ZCode | `~/.zcode/expert-system/context/` |
-| Claude Code | `~/.claude/expert-system/context/` |
-| Qoder | `$QODER_HOME/expert-system/context/` |
-
-可用 `ZCODE_EXPERT_CONTEXT_DIR` 覆盖；测试套件每个用例都指向临时目录，
-不会再写入真实用户上下文。
-
-**专家名称可见性**：派发计划包含 `display_name` / `display_label`；主控必须先在
-会话中显示 `正在调用专家：<专家名>`，并给 `Agent` / `Task` 传
-`description = "专家：<专家名>"`。计划、派发单与只读审计锚点都携带同一专家名。
-
-## 🚀 使用方法
-
-### 调用专家体系
-
-在任意受支持宿主会话（ZCode / Claude Code / Qoder Desktop）中直接下达专业任务——
-`UserPromptSubmit` 钩子会自动注入路由规则，技能按领域关键词触发。
-
-**派发守卫（`PreToolUse`）**：三宿主都注册了 `PreToolUse` 守卫
-（`hooks/guard-dispatch.mjs`），检查 `Agent`/`Task`/`Workflow` 调用，
-拦截 `subagent_type` 不在白名单内的派发（白名单 = `config/experts.json` ∪
-`config/categories.json` 的 manager；`general-purpose` 仅在 readonly/light 规模放行）。
-三种模式由 `ZES_GUARD_MODE` 控制：`shadow`（默认，只记账不拦）/ `enforce`
-（拒绝并 exit 2）/ `off`。`enforce` 下任何判定失败均 fail-closed。每次判定追加到
-`<宿主主目录>/expert-system/guard/guard-audit.jsonl`；**绝不读取 `tool_input.prompt`**。
-审计写失败时先重试 1 次（共 2 次尝试），仍失败则落侧车并按连续失败次数启用断路器；
-**每次调用只写一行审计、只输出一行 stderr**。
-
-**守卫侧残余风险（收口轮 7/8 实测留档，均为已接受的偏置）**：
-
-- **计数读/写落点不一致（本轮已修）**：失败计数 `guard-audit-failures.json` 有两个候选
-  落点（审计目录与 `os.tmpdir()/zes-guard-sidecar/`）。此前读只认「第一个存在的文件」，
-  而写失败会回退到 TMP——审计目录里留着一个只读/被锁的陈旧计数（consecutive=0）时，读
-  永远命中旧值 → 每次都是 0+1，断路器永不触发（enforce 全程 rc=0，永久 fail-open）；旧值
-  ≥3 时则是镜像的永久 deny。现在 `readFailureState` 对**所有落点取 max(consecutive)**，
-  写入（含成功清零）后清理另一落点的陈旧文件（尽力而为）。实测：同构造连跑 4 次，修复前
-  0,0,0,0，修复后 0,0,2,2；旧值=2 时修复前成功一次后仍永久 rc=2，修复后恢复（0,0）。
-- **`tool_name` 首尾空白已归一（大小写仍敏感）**：`" Agent"` / `"Agent "` 等带首尾空白
-  的写法不在三工具集合内，此前 rc=0 且零审计——带空白的派发直接绕过守卫。现在先
-  `trim()` 再与 `Agent`/`Task`/`Workflow` 精确比较，带空白同样进入派发判定与审计（审计行
-  记归一后的工具名）；`"agent"` 等大小写变体仍按非派发放行且不审计（宿主 matcher 只产出
-  三种精确写法，不会形成变体）。
-- **计数读改写非原子**：连续失败计数 `guard-audit-failures.json` 走「读 → +1 → 写」，
-  并发 `PreToolUse` 会互相覆盖，使断路器比理论时点更晚触发；只影响「审计长期不可
-  用」这种情况的拦截时点，不影响单次判定正确性。
-- **侧车成功不解除断路器**：计数器只认**主审计**成功。主审计持续不可写时，即使侧车
-  `audit-sidecar-<date>.jsonl` 每次都有记录，enforce 仍持续 deny `audit_unavailable`。
-- **双落点不可写 → enforce 直接拒绝（本轮已修）**：`ZES_GUARD_LOG_DIR` 指向普通文件
-  且 `TMP/TEMP/TMPDIR` 指向其子路径时，计数无处可写、断路器永不增长。现在 enforce
-  下「审计失败且失败状态无法持久化」**首次调用即 deny**（拒绝理由写明无法持久化），
-  shadow 下仅 stderr 单行告警并放行。实测：修复前连跑 4 次均 rc=0 且 stderr 0 字节；
-  修复后连跑 3 次均 rc=2、每次 stderr 恰 1 行。
-- **tmp 侧车跨宿主共享**：`os.tmpdir()/zes-guard-sidecar/` 与其中的计数文件由同机所有
-  宿主/会话共用，一个宿主的审计失败可能提前触发另一个宿主的断路器（只改拒绝时点，
-  不改放行正确性）。需要隔离时按宿主分别设置 `ZES_GUARD_LOG_DIR`。
-- **宿主不注入 `tool_name` 会全量 deny**：形状判定要求 `tool_name` 为**非空字符串**，
-  缺失 / 数字 / 布尔 / 数组 / 纯空白一律判 `missing_tool_name`，enforce 下**所有工具
-  调用**（不只 `Agent`/`Task`/`Workflow`）都会被拒。切 enforce 前必须先用 shadow 跑满
-  48 小时，观测 `guard-audit.jsonl` 中 `input_shape` 是否全为 `ok`。
-- **锚点签名（v3.2.8，canonical v2/v3）：签名提高门槛，不是信任边界**。`general-purpose`
-  只有以下条件同时成立才放行：账本 `progress.md` 首 60 行含 `<!-- plan_id: <12hex> -->`、
-  `dispatch.json` 锚点 HMAC-SHA256 验签通过（canonical
-  `v2|plan_id|dispatch_id|scale|role|task_hash|issued_at|nonce|project_hash|agent`）、
-  `anchor.plan_id === ledger.plan_id`、`anchor.project_hash === sha256(归一后的项目根)`。
-  `issued_at` 超 24h（或落在未来 >5min）判 `anchor_expired`；`project_hash` 不符判
-  `anchor_project_mismatch`——把别的项目里「合法签名 + 合法账本」整包搬来无效。
-  「锚点与账本同一 `.superpowers/sdd` 根」由同根枚举**结构性恒真**，不再算独立防护：
-  C5（跨计划/跨项目拼接）的闭合是 `project_hash + plan_id + 同根枚举` 三件套。
-  **v3.2.8 起无 `signature`/`sig_version`、或 `sig_version` 不是 v2/v3 的旧锚点不再放行
-  general-purpose**；且 v2 锚点虽可验签，但**不再为 general-purpose 降级背书**——降级
-  只认 v3 + 签名内 `degrade_scope=general-purpose`（P1-2/BP-18 收紧）。这是刻意的
-  （宽限期等于保留一个已知可利用窗口）；重跑 `plan` 并把输出的 `ledger.marker` 抄进账本即可恢复。密钥位于
-  `~/.<host>/expert-system/guard/guard.key`（可用 `ZES_GUARD_KEY_FILE` 覆盖；用
-  `python zcode_dev_workflow.py keygen` 生成，**绝不覆盖已有密钥**）。**同一 OS 账户的
-  任何进程都能读这把密钥**，所以签名只是把「写三行 JSON」抬高成「定位密钥 + 复现
-  canonical 串 + 算 HMAC」；真正的边界仍是白名单主门（注册专家名）。无密钥时 CLI
-  **不写锚点**并记 `anchor_error`，不产出半可信证据。搜索链止于项目根
-  （`.git` → 否则 `.superpowers` → 否则 cwd）。
-- **残余风险：锚点对其项目根的后代可见**。同根不同 cwd 属同一项目，这是设计内行为
-  （`cd` 到子目录派发不会误判「无锚点」）。若把 `%TEMP%` 这类所有账户可写的共享目录
-  当作项目根（其下残留 `.superpowers`），它的后代就能借用其中的锚点——风险仍在。
-  **须避免在 `%TEMP%` 等共享位置生成锚点**；子目录自身是项目根（含 `.git`）时不会
-  继承祖先锚点。另外**账本首 60 行没有合法 plan_id marker 时 `general-purpose`
-  一律 deny（fail-closed）**，模板里的占位符 `<!-- plan_id: 待 plan 输出填写 -->`
-  未替换同样无效。
-- **残余风险（D4）：机械证据检查只证明「填了信息」，不证明「信息为真」**。Bug 证据门禁
-  会拒绝占位语填满的段落，并要求每个 token 附近至少有命令/数字/反引号片段之一，但它无法
-  判断命令是否真跑过、根因是否正确——语义仍由 S6 审查专家负责。
-
-实际存在的入口：
-
-| 入口 | 作用 |
-|---|---|
-| `Skill(zcode-expert-system)` | 以任务描述调用技能 |
-| `/wf:triage <任务>` | 双轴分诊：规模 + 领域路由一次产出（只读/轻量/中任务/大任务/Bug；只读派 analyst，仅查看类工具） |
-| `/wf:plan <任务>` | 生成二维派发计划（角色 × 专家） |
-| `/wf:check` | 对当前变更/计划做机械门禁核对 |
-
-> 注意：**不存在** `/zcode-expert-system` 斜杠命令。插件的 `commands/`
-> 命名空间只有 `/wf:*` 一族（`commands/wf/*.md`）。
-
-系统会自动：
-
-1. 分类任务（如 `backend-architecture`）
-2. 确定领域总经理（`manager-backend-architecture`）
-3. 从该大类专家中选出最匹配的一位
-4. 返回可执行派发单（`status: pending_dispatch`）
-5. 主控用 `Agent(subagent_type="后端架构师")` 派发执行
-6. 上下文在各阶段之间传递
-
-### 支持的全部专家
-
-| 大类 | 说明 |
-|---|---|
-| frontend-client | 前端与客户端 |
-| backend-architecture | 后端与架构 |
-| data-database | 数据与数据库 |
-| devops-operations | DevOps 与运维 |
-| ai-llm | AI 与大模型 |
-| embedded-iot | 嵌入式与物联网 |
-| network-engineering | 网络工程 |
-| engineering-quality | 工程效能与质量 |
-| security-compliance | 安全与合规技术 |
-| data-testing | 数据与测试 |
-| design-creative | 设计与创意 |
-| marketing-growth | 营销与增长 |
-| paid-media | 付费媒体 |
-| sales-customer | 销售与客户 |
-| business-strategy | 商业经营与战略 |
-| healthcare | 医疗健康 |
-| supply-chain | 供应链与物流 |
-| legal-compliance | 法务与合规 |
-| hr | 人力资源 |
-| finance-tax | 财务与税务 |
-| academic-research | 学术与研究 |
-| government-public | 政企与公共服务 |
-| business-support | 商业支持与专业服务 |
-| data-knowledge | 学术与知识服务 |
-| game-dev | 游戏开发 |
-| spatial-computing | 空间计算与 XR |
-| gis | 地理信息系统 |
-| project-management | 项目管理 |
-| product-management | 产品管理 |
-| customer-support | 客户支持 |
-| language-translation | 语言与跨文化 |
-| agent-governance | 身份与智能体治理 |
-
-完整专家名单见各总经理定义中的「管辖范围」表，或 `config/experts.json`。
-
-## 🤖 已注册子代理
-
-安装后三个宿主均可派发 **363 个子代理**：
-
-| 宿主 | 总经理 | 专家 | 位置 | 派发方式 |
-|---|---|---|---|---|
-| ZCode | 32 | 331 | `~/.zcode/agents/` | `Agent(subagent_type="后端架构师")` |
-| Claude Code | 32 | 331 | 插件内 `agents/` | `Agent(subagent_type="zcode-expert-system:后端架构师")` |
-| Qoder Desktop | 32 | 331 | `~/.qoder/agents/` | `Agent(subagent_type="后端架构师")` |
-
-> **专家名写错时的表现**：`build_dispatch_for_expert` 找不到精确匹配会抛 `ValueError`，
-> 并在错误信息里给出 difflib 近似候选名，不会静默选一位"差不多"的专家。
-
-> 注意：总经理用 **slug**（`manager-<分类>`）派发，因为各平台安装链写入部署文件的
-> `name:` 就是 slug；专家用**中文显示名**派发。两者混淆会导致 `Agent` 调用找不到代理。
-> Claude Code 额外使用插件限定名 `zcode-expert-system:<专家名>`。
-
-> `subagent_type` 填**中文显示名**（专家 md 的 `name:` 字段）。
-> 若名字不在会话清单中，回退为读取该专家提示词、代入其人格执行。
-
-⚠️ **改动子代理文件后必须重启对应宿主** —— Agent 清单是会话启动时的快照，
-中途新增或修改不会生效。
-
-## 📁 目录结构
-
-```
-zcode-expert-system/
-├── .zcode-plugin/plugin.json          # 插件清单
-├── .claude-plugin/plugin.json         # Claude Code 插件清单
-├── SKILL.md                            # 技能入口（三平台共用）
-├── README.md / README_CN.md            # 英文 / 中文文档
-├── zcode_expert_system.py              # 域轴（32 大类 → 331 专家）
-├── zcode_dev_workflow.py               # 规模轴（分诊 → 阶段 → 派发计划）
-├── skill_entry.py                      # 技能调用包装层
-├── package.json                        # npm 包配置
-├── src/
-│   └── auth/                           # jwt-auth-system（openspec 在建；不随插件分发 — UNPACKED_COMPONENTS）
-├── scripts/
-│   ├── install.js                      # 统一部署 / 卸载（ZCode + Claude + Qoder 目标）
-│   ├── install-claude-code.js          # Claude Code 部署（预检 + 备份 + 回滚）
-│   ├── cc-uninstall.js                 # Claude Code 卸载
-│   ├── install-qoder.js                # Qoder 用户级部署 / 状态 / 卸载
-│   ├── qoder-agent-records.js          # Qoder 智能体记录归档/恢复（main.sqlite）
-│   ├── workflow_check.py               # 门禁机械核对（+ --self-check）
-│   ├── openspec_engine.py              # OpenSpec change/规格引擎
-│   ├── llm_client.py                   # LLM 调用辅助
-│   └── embedding_client.py             # Embedding 客户端
-├── config/
-│   ├── experts.json                    # 331 位专家元数据
-│   ├── categories.json                 # 32 个一级大类配置
-│   └── workflow.json                   # 唯一声明源：阶段/门禁/状态机/裁剪矩阵
-├── commands/
-│   └── wf/*.md                         # 12 个斜杠命令（/wf:triage、/wf:check …）
-├── references/
-│   ├── stage-S0..S8*.md                # 9 份阶段规格
-│   ├── roles/*.md                      # 5 份角色契约（编排/实施/审查/调查/分析）
-│   └── workflow-tree.md                # 工作流树与故障恢复
-├── templates/
-│   ├── plan-sections.md                # 计划文档模板（12 个必备段）
-│   ├── progress.md                     # SDD 账本模板（七态）
-│   └── *.md                            # 任务报告 / 审查报告 / Bug 报告 / 最小契约
-├── docs/
-│   └── workflow-fusion-design.md       # 融合设计基线（为什么这样设计）
-├── context/
-│   └── context-manager.py              # 上下文管理器（数据落 ~/.zcode/expert-system/context/）
-├── tests/                              # 回归测试（pytest，861 passed / 1 skipped）
-├── hooks/
-│   ├── hooks.json                      # 钩子配置（ZCode：UserPromptSubmit + PreToolUse 守卫）
-│   ├── claude-hooks.json               # 钩子配置（Claude Code：UserPromptSubmit + PreToolUse 守卫）
-│   ├── qoder-hooks.json                # 钩子配置（Qoder：PreToolUse 守卫，exit 2 fail-closed）
-│   ├── prepend-global-rules-reminder.mjs  # 输入前注入触发规则
-│   └── guard-dispatch.mjs              # PreToolUse 派发守卫（shadow/enforce/off）
-└── agents/
-    ├── manager-*.md                    # 32 个领域总经理定义
-    └── expert-*.md                     # 331 位专家人格提示词
-```
-
-## 🛠️ 开发指南
-
-### 本地开发
-
-```bash
-git clone https://github.com/wutian122/zcode-expert-system.git
-cd zcode-expert-system
-
-# 直接运行域路由（只做路由查询，不派发——派发走 /wf:plan 与 Agent 工具）
-python zcode_expert_system.py "设计一个支持高并发的后端 API 接口"
-
-# 验证分类准确率
-python -c "from zcode_expert_system import zcode_expert_system; print(zcode_expert_system('进行渗透测试')['category'])"
-```
-
-### 贡献代码
-
-1. Fork 本仓库
-2. 创建特性分支：`git checkout -b feat/your-feature`
-3. 提交更改：`git commit -m 'feat: add your feature'`
-4. 推送分支：`git push origin feat/your-feature`
-5. 提交 Pull Request
-
-提 PR 前请确保全量回归测试为绿：
-
-```bash
-python -m pytest tests/ -q   # 末行必须是 "passed"，0 failed
-```
-
-期望基线：**861 passed, 1 skipped** —— 817（v3.2.6 运行时基线：Claude 注册 +
-S1/P3 + 路由批次 1-4 + 派发门禁 + 9 条部署完整性守卫 + 7 条安装/卸载安全守卫），
-再加 44 条派发强制力测试：W1（派发锚点覆盖面、analyst/investigator 真实性
-`S5.DISPATCH_SUBAGENT_TYPE`、`--emit-evidence`、M7/M9）、W2（`PreToolUse` 守卫
-`hooks/guard-dispatch.mjs`，含 mode 解析/Workflow 续跑/general-purpose 降级锚点三项
-fail-closed 加固，Qoder 安装/卸载）与 qoder-cn（`.qoder-cn`）部署适配。
-
-> 861 是**完整开发树**的验证基线。GitHub 运行时发布按你的口径只提交运行时文件，
-> 不新增/更新 `tests/` 与 `docs/`；因此只取运行时文件的 clone 不会复现这个数字。
-> 发布前已在完整开发树上本地跑过全量测试。
-
-> 关于 `src/auth/`：JWT 认证模块（`jwt-auth-system` OpenSpec change）尚在建设中，由
-> `tests/test_auth_login.py` 覆盖。其实现选择是刻意为之：
->
-> - **口令哈希**：PBKDF2-HMAC-SHA256、100 000 轮、16 字节随机盐，存 base64(`salt||dk`)
->   （bcrypt 仅作为文档记录的备选，不是依赖）
-> - **refresh token**：用 `secrets.token_urlsafe(32)` 生成（256 位熵），不再用
->   `sha256(user_id:time_ns)` 这类可预测派生；库中**只存 sha256 哈希**，不存令牌明文
-> - **过期时间**：`expires_at` 以 **ISO 8601 字符串**存储，用 `datetime.fromisoformat`
->   解析（此前的 `float(ISO串)` 必然抛错）
-> - **JWT 验签**：先解析 header，白名单校验 **`alg=HS256` 与 `typ=JWT`**，通过后再验签名
 
 ## 📄 许可证
 
 本项目基于 [MIT 许可证](LICENSE) 开源。
 
-## 🔗 引用来源与开源依赖
+专家人格提示词来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 开源项目（MIT）。
 
-本项目在以下开源项目与能力体系的基础上进行了 ZCode / Claude Code / Qoder 平台适配与工程化改造：
-
-| 来源 | 用途 | 项目地址 |
-|---|---|---|
-| **dsh-agency-agents** | 331 位专家完整人格提示词（专家库来源） | https://github.com/MichengAI/dsh-agency-agents |
-| **Superpowers** | 工程能力体系（brainstorming、writing-plans、sdd、tdd、verification、code-review、finishing 等能力） | https://github.com/obra/superpowers |
-| **OpenSpec** | 规格驱动开发体系（change 提案、规格同步、归档工作流） | https://github.com/Fission-AI/OpenSpec |
-
-本项目在此基础上增加了三平台适配与工程化改造：三层路由架构（分类 → 总经理 → 专家）、两轴正交路由（规模轴 + 域轴）、九阶段受控工作流、机械门禁核对、七态状态机、证据分级与冲突裁决。
-
-## 🙏 致谢
-
-专家提示词来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 开源项目，并在此基础上做了 ZCode / Claude Code / Qoder 平台适配与工程化改造（三层路由架构、领域总经理任务分解、动态专家派发）。
-
-## 📞 联系方式
-
-如有问题或建议，请通过 GitHub Issues 提交。
-
----
-
-**ZCode Expert System v3.3.0** - 让 AI 专家协作更智能 🚀
+**ZCode Expert System v3.3.1** - 让 AI 专家协作更智能 🚀

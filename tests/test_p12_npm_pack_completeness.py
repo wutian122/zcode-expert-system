@@ -52,6 +52,7 @@ REQUIRED_PACKED = [
     "scripts/install-qoder.js",
     "scripts/qoder-agent-records.js",
     "scripts/target-menu.js",
+    "scripts/guard-mode.js",
     "scripts/openspec_engine.py",
     "scripts/workflow_check.py",
     "commands/wf/triage.md",
@@ -83,16 +84,31 @@ def _npm_pack_listing():
 def test_files_whitelist_covers_required_components():
     """files 白名单必须覆盖全部部署必需组件（漏一个就断一条部署链）。"""
     files = _pkg_files()
-    # files 支持目录与文件两种条目；目录条目覆盖其下所有内容
+    # files 支持目录/文件/一级 glob 三种条目：
+    #   目录 "vendor/"       → 覆盖其下所有内容
+    #   glob  "scripts/*.js" → 覆盖一级 .js 文件（npm 的 * 不跨目录）
+    #   文件 "icon.png"      → 精确匹配
     # 注：npm 对 package.json/README/LICENSE/主入口（main）无条件包含，
     # 不需要显式列入 files——这些属于 npm always-included 集合。
+    #
+    # 注意：**不能用 fnmatch** 判 glob——它把 `*` 编译成 `.*`，会吃掉 `/`，
+    # 使 `scripts/sdd/x.js` 也匹上 `scripts/*.js`（npm 侧不会打包该文件）。
+    # 用按段对齐的正则，语义与 npm 一致。
+    import re as _re
+    def _glob_match(path, pattern):
+        rx = "^" + _re.escape(pattern).replace(r"\*", "[^/]*") + "$"
+        return _re.match(rx, path) is not None
+
     always_included = {"package.json", "README.md", "README_CN.md", "LICENSE", "bin/cli.js"}
     covered_dirs = [f.rstrip("/") for f in files if f.endswith("/")]
-    covered_files = [f for f in files if not f.endswith("/")]
+    covered_globs = [f for f in files if "*" in f]
+    covered_files = [f for f in files if not f.endswith("/") and "*" not in f]
     missing = []
     for req in REQUIRED_PACKED:
         top = req.split("/")[0]
         if req in covered_files or top in covered_dirs or req in always_included:
+            continue
+        if any(_glob_match(req, g) for g in covered_globs):
             continue
         missing.append(req)
     assert not missing, (

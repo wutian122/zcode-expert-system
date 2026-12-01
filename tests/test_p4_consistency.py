@@ -214,13 +214,22 @@ def test_experts_json_version_is_data_version():
 # ===========================================================================
 
 def test_package_files_paths_exist():
-    """`files` 里声明的每一项必须真实存在。
+    """`files` 里声明的每一项必须真实存在（glob 按匹配结果判，不按字面判）。
 
     修前实测：`docs/` 不存在。`npm pack` 不报错但静默缺少内容——
     即发布包少了「融合设计基线」，而 SKILL.md 仍在引用它。
     """
     pkg = load_json("package.json")
-    missing = [f for f in pkg["files"] if not (PROJECT_ROOT / f.rstrip("/")).exists()]
+    missing = []
+    for f in pkg["files"]:
+        base = f.rstrip("/")
+        if "*" in base:
+            # glob 条目：仓库里至少命中一个文件即视为存在
+            if not list(PROJECT_ROOT.glob(base)):
+                missing.append(f)
+            continue
+        if not (PROJECT_ROOT / base).exists():
+            missing.append(f)
     assert not missing, "package.json files 声明了不存在的路径：%s" % missing
 
 
@@ -267,12 +276,32 @@ def test_readme_mentions_two_axes_and_nine_stages(readme):
 
 
 @pytest.mark.parametrize("readme", ["README.md", "README_CN.md"])
-def test_readme_lists_core_files(readme):
-    """README 的目录结构必须列出 v3.1 的核心文件。"""
+def test_readme_keeps_the_seven_approved_sections(readme):
+    """README 只保留老板拍板的 7 个章节（2026-12-01 裁决）。
+
+    历史契约是「README 必须列目录结构」，v3.3.1 起老板明确要求 npm 说明页
+    只留：架构 / 工作流 / 工作流角色 / 冲突解决 / 九阶段工作流 / 类别 / 安装。
+    「项目目录结构」「开发指南」「配置说明」「修复轮残余风险登记」等章节
+    属开发者视角，已从对外文档移除。
+
+    本测试守的是**新契约**：7 个章节必须都在，且不得回退成旧的全量文档。
+    """
     src = read(readme)
-    for needle in ("zcode_dev_workflow.py", "workflow.json",
-                   "skill_entry.py", "config/"):
-        assert needle in src, "%s 的目录结构缺 %r" % (readme, needle)
+    # EN / CN 两套标题措辞都要认
+    required = {
+        "架构": ("Plugin Architecture", "架构设计"),
+        "工作流": ("Seven-State State Machine", "七态状态机"),
+        "工作流角色": ("Role × Specialist Matrix", "角色 × 专家矩阵"),
+        "冲突解决": ("Conflict Resolutions", "冲突裁决"),
+        "九阶段工作流": ("Nine-Stage Workflow", "九阶段工作流"),
+        "类别": ("32 categories", "32 个一级大类"),
+        "安装": ("Installation", "安装方法"),
+    }
+    missing = [
+        name for name, variants in required.items()
+        if not any(v in src for v in variants)
+    ]
+    assert not missing, "%s 缺少老板指定的章节：%s" % (readme, missing)
 
 
 @pytest.mark.parametrize("readme", ["README.md", "README_CN.md"])
@@ -480,18 +509,58 @@ def test_package_name_is_expert_system():
         "npm 包名仍是 %r——改名决策未落地（占名包已撤，新名需同步全链）" % pkg["name"])
 
 
-def test_files_whitelist_has_no_directory_wildcard_for_scripts_and_docs():
-    """files 白名单不得整目录打包 scripts/ 与 docs/（npm pack 实测混入）。"""
+def test_files_whitelist_has_no_recursive_scripts_or_docs_dir():
+    """files 白名单不得**递归**整目录打包 scripts/ 与 docs/。
+
+    背景（v3.2.x 实测）：`"scripts/"` 会把 `scripts/__pycache__/*.pyc` 与
+    `scripts/.mimosa/` 本地状态混进发布包；`"docs/"` 会把开发期
+    `docs/superpowers/plans` 随包分发。
+
+    v3.3.1 起改用**一级 glob**（`scripts/*.js` / `scripts/*.py`）：
+    npm 的 `*` 不跨目录，实测不再混入任何垃圾，同时新增脚本自动进包，
+    消除「手工逐文件列举→漏文件→install 报 MODULE_NOT_FOUND」的复发路径
+    （v3.3.0 事故：漏 scripts/guard-mode.js，install/uninstall 双废）。
+    """
     pkg = load_json("package.json")
     files = pkg["files"]
     assert "scripts/" not in files, (
-        "files 含 \"scripts/\"——npm pack 实测混入 scripts/__pycache__/*.pyc")
+        'files 含 "scripts/"——npm 递归打包实测混入 scripts/__pycache__/*.pyc '
+        "与 scripts/.mimosa/ 本地状态")
     assert "docs/" not in files, (
-        "files 含 \"docs/\"——开发期修复计划 docs/superpowers/plans 会随包分发")
-    for f in ("scripts/install.js", "scripts/workflow_check.py",
-              "scripts/llm_client.py", "scripts/embedding_client.py",
+        'files 含 "docs/"——开发期修复计划 docs/superpowers/plans 会随包分发')
+
+    # glob 也不得递归（`**` 或形如 `scripts/**/*.js` 都会重新引入垃圾混入）
+    recursive_globs = [f for f in files if "**" in f]
+    assert not recursive_globs, (
+        "files 含递归 glob：%s——会重新引入 __pycache__/.mimosa 等本地状态" % recursive_globs)
+
+    # 部署必需的脚本必须被覆盖（显式列出 或 被一级 glob 命中）
+    # 注意：不能用 fnmatch——它把 `*` 编成 `.*` 会吃掉 `/`，让「子目录模块」
+    # 被过度放行（npm 侧并不会打包）。用按段对齐正则，语义与 npm 一致。
+    import re as _re
+    def _glob_match(path, pattern):
+        rx = "^" + _re.escape(pattern).replace(r"\*", "[^/]*") + "$"
+        return _re.match(rx, path) is not None
+
+    def covered(path):
+        for f in files:
+            if f.endswith("/") and path.startswith(f):
+                return True
+            if "*" in f and _glob_match(path, f):
+                return True
+            if path == f:
+                return True
+        return False
+
+    for f in ("scripts/install.js", "scripts/install-claude-code.js",
+              "scripts/cc-uninstall.js", "scripts/install-qoder.js",
+              "scripts/qoder-agent-records.js", "scripts/target-menu.js",
+              "scripts/guard-mode.js",
+              "scripts/workflow_check.py", "scripts/llm_client.py",
+              "scripts/embedding_client.py", "scripts/openspec_engine.py",
               "docs/workflow-fusion-design.md"):
-        assert f in files, "files 白名单缺 %s（收窄后必须逐文件列举）" % f
+        assert covered(f), (
+            "files 白名单未覆盖 %s（脚本须被 scripts/*.js|*.py 命中或显式列举）" % f)
 
 
 def test_main_points_to_cli():
