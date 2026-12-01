@@ -56,5 +56,9 @@ openspec/changes/*-test-probe/
 /tmp-wf-test*/
 /tmp-x/
 
+# Local audit workspace / guard dispatch samples (not source artifacts)
+/-X/
+/dispatch.json
+
 # NOTE: context/context-manager.py and package-lock.json are required source
 # files and must stay tracked. They are intentionally NOT ignored.

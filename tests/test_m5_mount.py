@@ -51,6 +51,7 @@ pytestmark = pytest.mark.skipif(
 _LEAK_VARS = ("ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR", "QODER_HOME",
               "QODER_PRODUCT_ID", "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR",
               "ZCODE_PLUGIN_ROOT", "ZCODE_HOME", "ZES_GUARD_HOST",
+              "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
               "ZES_GUARD_KEY_FILE")
 
 

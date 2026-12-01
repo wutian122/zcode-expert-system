@@ -30,6 +30,7 @@ const fs = require('fs');
 const path = require('path');
 // 守卫用户级落位（M5 · plan v2 §4.3/§7.4）：与 guard-dispatch.mjs 同口径
 const guardMode = require('./guard-mode');
+const agentRecords = require('./qoder-agent-records');
 const os = require('os');
 const crypto = require('crypto');
 
@@ -42,6 +43,7 @@ const UNINSTALL = process.argv.includes('--uninstall');
 const PURGE = process.argv.includes('--purge');
 const STATUS = process.argv.includes('--status');
 const JSON_OUT = process.argv.includes('--json');
+const SKIP_AGENT_RECORDS = process.argv.includes('--skip-agent-records');
 
 function isInside(child, parent) {
   const c = path.resolve(child);
@@ -112,6 +114,7 @@ const AGENTS_DIR = path.join(QODER_DIR, 'agents');
 const SETTINGS_FILE = path.join(QODER_DIR, 'settings.json');
 const MANIFEST_DIR = path.join(QODER_DIR, 'expert-system');
 const MANIFEST_FILE = path.join(MANIFEST_DIR, 'qoder-deployed.json');
+const RECORD_STATE_FILE = path.join(MANIFEST_DIR, 'qoder-agent-records.json');
 const BACKUP_DIR = path.join(MANIFEST_DIR, 'backups');
 const BUILD_MARKER = '.zcode-qoder-build.json';
 const ADAPTER_MARKER = '<!-- zcode-expert-system:qoder-adapter -->';
@@ -805,6 +808,146 @@ function installAgents() {
   return { agents: deployed, conflicts };
 }
 
+/**
+ * 记录层同步：Qoder 智能体列表读 main.sqlite.agent_profiles，只删正文文件
+ * 会留下界面幽灵。卸载=归档、重装=恢复；DB 缺失时跳过，锁冲突/schema 不符
+ * 时中止（--skip-agent-records 可显式放行）。
+ */
+function agentNameFor(file, nameMap) {
+  if (nameMap && nameMap[file]) return nameMap[file];
+  // 源文件可能在新版已删除（stale 清理）；此时从已部署副本取显示名。
+  const candidates = [
+    path.join(PROJECT_ROOT, 'agents', file),
+    path.join(AGENTS_DIR, file),
+  ];
+  for (const src of candidates) {
+    if (!fs.existsSync(src)) continue;
+    try {
+      return buildQoderAgent(file.replace(/\.md$/, ''),
+        fs.readFileSync(src, 'utf8')).name;
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+function ensureQoderClosedForRecords() {
+  if (DRY_RUN) return;   // 预演只读，不需要进程独占
+  const dbPath = agentRecords.resolveQoderDbPath(QODER_DIR);
+  if (!fs.existsSync(dbPath) || !agentRecords.qoderProcessRunning()) return;
+  if (SKIP_AGENT_RECORDS) {
+    log('  ⚠️  检测到 Qoder 正在运行；--skip-agent-records：跳过记录层，界面可能残留');
+    return;
+  }
+  throw new Error(
+    '检测到 Qoder 正在运行。运行中的 Qoder 可能回写数据库，使归档/恢复失效；'
+    + `请退出 Qoder 后重试（数据库：${dbPath}）。`
+    + '确需在运行中继续请加 --skip-agent-records。');
+}
+
+function readRecordState() {
+  return readJson(RECORD_STATE_FILE, {});
+}
+
+function mergeRecordState(ids, names) {
+  if (!ids || !ids.length) return;
+  const prev = readRecordState();
+  const rowIds = [...new Set([...(Array.isArray(prev.rowIds) ? prev.rowIds : []),
+    ...ids])];
+  const next = {
+    host: 'qoder',
+    archivedAt: new Date().toISOString(),
+    rowIds,
+    names: { ...(prev.names || {}), ...(names || {}) },
+  };
+  if (DRY_RUN) {
+    log(`  [dry-run] 将记录 ${rowIds.length} 个待恢复行 ID → ${RECORD_STATE_FILE}`);
+    return;
+  }
+  fs.mkdirSync(MANIFEST_DIR, { recursive: true });
+  writeJson(RECORD_STATE_FILE, next);
+}
+
+function clearRecordState() {
+  if (!fs.existsSync(RECORD_STATE_FILE)) return;
+  if (DRY_RUN) {
+    log(`  [dry-run] 将清除记录恢复状态 ${RECORD_STATE_FILE}`);
+    return;
+  }
+  fs.rmSync(RECORD_STATE_FILE, { force: true });
+}
+
+function syncAgentRecords({ files, restore, remove, nameMap, label, checkOnly = false,
+  rowIds = null, requireRecords = false }) {
+  const names = new Map();
+  for (const file of files || []) {
+    const name = agentNameFor(file, nameMap);
+    if (name) names.set(file, name);
+  }
+  const recordFiles = [...names.keys()];
+  try {
+    const res = agentRecords.setAgentProfilesArchived({
+      qoderDir: QODER_DIR, agentFiles: recordFiles,
+      agentNames: Object.fromEntries(names), rowIds,
+      restore, remove, dryRun: DRY_RUN || checkOnly, logger: log,
+    });
+    if (res.status === 'no-db') {
+      log(`  未检测到 Qoder 数据库（${agentRecords.resolveQoderDbPath(QODER_DIR)}），`
+        + `跳过智能体记录${label}`);
+    } else if (recordFiles.length < (files || []).length) {
+      log(`  ⚠️  ${(files || []).length - recordFiles.length} 个子代理无法解析显示名，`
+        + `未同步其记录`);
+    }
+    if (requireRecords && res.status === 'ok' && recordFiles.length > 0
+        && res.matched === 0 && !res.alreadyArchived) {
+      const msg = `智能体记录${label}匹配到 0 行（owner/名称可能已变化），`
+        + 'Qoder 界面可能残留；请核对数据库后重试，'
+        + '或加 --skip-agent-records 显式跳过。';
+      if (DRY_RUN) log(`  ⚠️  ${msg}`);
+      else throw new Error(msg);
+    }
+    return { ...res, names };
+  } catch (err) {
+    if (SKIP_AGENT_RECORDS) {
+      log(`  ⚠️  智能体记录${label}失败（--skip-agent-records：继续）：${err.message}`);
+      return { status: 'skipped', error: err.message, names };
+    }
+    throw new Error(
+      `智能体记录${label}失败，已中止（部署清单未更新，请修复后重跑）：`
+      + `${err.message}（确需跳过请加 --skip-agent-records，`
+      + '重启 Qoder 后界面可能仍显示记录）');
+  }
+}
+
+function sourceAgentFiles() {
+  const out = [];
+  const srcDir = path.join(PROJECT_ROOT, 'agents');
+  if (!fs.existsSync(srcDir)) return out;
+  for (const file of fs.readdirSync(srcDir)) {
+    if (!file.endsWith('.md')) continue;
+    if (!file.startsWith('manager-') && !file.startsWith('expert-')) continue;
+    out.push(file);
+  }
+  return out;
+}
+
+function ownedStaleAgents(previous, current) {
+  const keep = new Set(current);
+  const out = [];
+  for (const name of previous) {
+    if (keep.has(name)) continue;
+    const p = path.join(AGENTS_DIR, name);
+    if (!fs.existsSync(p)) continue;
+    try {
+      if (fs.readFileSync(p, 'utf8').includes(ADAPTER_MARKER)) out.push(name);
+    } catch {
+      // unreadable -> removeStaleAgents 也会跳过
+    }
+  }
+  return out;
+}
+
 function removeStaleVendorSkills(previous, current) {
   const keep = new Set(current);
   let removed = 0;
@@ -977,6 +1120,17 @@ function install() {
   const previous = readJson(MANIFEST_FILE, {});
   const sourceHash = loadSourceHash();
 
+  log(`[0/5] 校验 Qoder 智能体记录库`);
+  log('  记录层需要读写数据库；请先退出 Qoder（检测到运行中会中止）。');
+  ensureQoderClosedForRecords();
+  syncAgentRecords({
+    files: sourceAgentFiles(),
+    restore: true,
+    nameMap: previous.agentNames,
+    label: '预检',
+    checkOnly: true,
+  });
+
   log(`[1/5] 技能 → ${SKILL_DIR}`);
   const skillBackup = installSkill(sourceHash);
 
@@ -1002,8 +1156,35 @@ function install() {
   log(`[4/5] 子代理 → ${AGENTS_DIR}`);
   const agentResult = installAgents();
   const agents = agentResult.agents;
-  const removedAgents = removeStaleAgents(
-    Array.isArray(previous.agents) ? previous.agents : [], agents);
+  const previousAgents = Array.isArray(previous.agents) ? previous.agents : [];
+  const staleAgents = ownedStaleAgents(previousAgents, agents);
+  if (staleAgents.length) {
+    syncAgentRecords({
+      files: staleAgents,
+      restore: false,
+      nameMap: previous.agentNames,
+      label: '归档陈旧子代理',
+    });
+  }
+  const removedAgents = removeStaleAgents(previousAgents, agents);
+  const agentNames = {};
+  for (const file of agents) {
+    const name = agentNameFor(file, previous.agentNames);
+    if (name) agentNames[file] = name;
+  }
+  const recordState = readRecordState();
+  const restoreIds = Array.isArray(recordState.rowIds) ? recordState.rowIds : [];
+  if (restoreIds.length) {
+    // 只恢复上次卸载归档的行 ID，避免把用户手动归档的专家重新启用。
+    const res = syncAgentRecords({
+      files: agents, restore: true, nameMap: agentNames,
+      rowIds: restoreIds, label: '恢复',
+    });
+    if (res.status === 'ok') clearRecordState();
+    else log(`  记录恢复状态暂留（${RECORD_STATE_FILE}），数据库可用后重试安装`);
+  } else {
+    log('  无待恢复的智能体记录（仅恢复本插件卸载时归档的行）');
+  }
   const removedCommands = removeStaleCommands(
     Array.isArray(previous.commands) ? previous.commands : [], commands);
   const conflicts = [
@@ -1036,6 +1217,7 @@ function install() {
     hookName: HOOK_NAME,
     commands,
     agents,
+    agentNames,
     vendorSkills,
     conflicts,
     skillBackup,
@@ -1198,6 +1380,30 @@ function uninstall() {
   const hasManifest = Boolean(manifest && manifest.version);
   if (!hasManifest) {
     log('  ⚠️  未找到部署清单，将按本插件写入的 ownership marker 精确回退清理');
+  }
+
+  // 记录层先于任何文件删除：Qoder 界面读 main.sqlite.agent_profiles，
+  // 只删 agents/*.md 会留下「外部已删」幽灵记录。**直接删除**（不是归档），
+  // 这样卸载后列表里不再出现该智能体（含「已归档」标签）。删除失败即中止卸载。
+  log('[0/4] 删除 Qoder 智能体记录');
+  log('  建议先退出 Qoder；数据库被占用时本步会中止，关闭后重试即可。');
+  const recordAgents = hasManifest && Array.isArray(manifest.agents)
+    ? manifest.agents : fallbackOwnedAgents();
+  try {
+    if (recordAgents.length) ensureQoderClosedForRecords();
+    const res = syncAgentRecords({
+      files: recordAgents,
+      restore: false,
+      remove: true,
+      nameMap: hasManifest ? manifest.agentNames : undefined,
+      label: '删除',
+      requireRecords: true,
+    });
+    mergeRecordState(Array.isArray(res.rowIds) ? res.rowIds : [],
+      Object.fromEntries(res.names || {}));
+  } catch (err) {
+    console.error(`❌ 卸载中止：${err.message}`);
+    return 1;
   }
 
   log('[1/4] 移除 Hook');
@@ -1398,7 +1604,7 @@ function uninstall() {
     }
     log('   彻底删除请加 --purge（连密钥、模式、审计与安装备份一并清除）。');
   }
-  log('   重启 Qoder 或新建任务使清单更新。');
+  log('   重启 Qoder 或新建任务使命令与智能体列表更新。');
   log('');
   log('验证卸载：');
   log(`  node "${path.join(PROJECT_ROOT, 'hooks', 'guard-dispatch.mjs')}" --doctor --host=qoder`);
@@ -1463,11 +1669,19 @@ function main() {
     log('用法：');
     log('  node scripts/install-qoder.js                 部署到 Qoder 用户目录');
     log('  node scripts/install-qoder.js --dry-run       预演，不改动磁盘');
+    log('  node scripts/install-qoder.js --skip-agent-records');
+    log('                              跳过记录层（Qoder 运行中应急；界面可能残留）');
     log('  node scripts/install-qoder.js --status        查看安装状态（--json 可选）');
     log('  node scripts/install-qoder.js --uninstall     移除 Hook 注册与本插件文件');
     log('  node scripts/install-qoder.js --uninstall --purge  同时删除安装备份与守卫');
     log('                              密钥/模式/审计（默认保留，重装沿用密钥）');
     log('  node scripts/install-qoder.js --uninstall --dry-run  只看卸载计划，零写盘');
+    log('  node scripts/install-qoder.js --uninstall --skip-agent-records');
+    log('                              数据库锁定/不可读时仍卸载文件（界面记录可能残留）');
+    log('');
+    log('智能体记录：Qoder 界面列表读 main.sqlite.agent_profiles；卸载会归档本插件');
+    log('  部署的记录（archived_at + enabled=0），重装只恢复卸载时归档的行；');
+    log('  改动前生成 VACUUM INTO 一致性快照。安装/卸载前请退出 Qoder。');
     log('');
     log('卸载口径：默认删 Hook/命令/子代理/技能 + 临时探针与失败计数，保留');
     log('  expert-system/guard/{guard.key,mode.default} 与审计日志；--purge 全清。');

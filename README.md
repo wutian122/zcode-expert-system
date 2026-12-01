@@ -29,7 +29,8 @@ The same package deploys to all three hosts. ZCode reads `.zcode-plugin/` and `h
   into `catch {}`: retry → sidecar → one stderr line → counter, with an `enforce` breaker
   after 3 consecutive failures (`audit_unavailable`) and automatic recovery on the next
   successful write.
-- **Anchor hardening**: HMAC-SHA256 signed anchors (canonical v2, adds `project_hash` +
+- **Anchor hardening**: HMAC-SHA256 signed anchors (canonical v2/v3: light/readonly use v3
+  with `degrade_scope`, others v2; adds `project_hash` +
   `agent`), ledger `plan_id` double-link, 24h TTL, project-root-scoped search replacing
   `depth<8`, and per-host key order (`~/.qoder` before `~/.qoder-cn`, matching the installer).
 - **Routing/evidence fixes**: `weak_single` (one 2-char keyword hit) now forces semantic
@@ -49,6 +50,67 @@ The same package deploys to all three hosts. ZCode reads `.zcode-plugin/` and `h
 
 The v3.2.7 baseline (three-host `PreToolUse` guard, qoder-cn detection, evidence emission)
 is unchanged; v3.2.8 tightens the same contract.
+
+## 🩹 v3.2.8 Fix Round (2026-12-01, driven by the full-function test)
+
+> Based on `docs/fulltest-prompt-pack-v3.2.8.md` (33 A / 10 B / 22 C / 5 D cases) plus two
+> independent expert reviews.
+
+**Guard & deployment**
+
+- **Host detection (P0)**: `HOST_ENV_SIGNALS` reordered to `zcode > qoder > claude-code`, and
+  zcode now matches `ZCODE_SESSION_ID` / `ZCODE_RUNTIME_ENV` / `ZCODE_APP_VERSION`. Before the
+  fix, a ZCode session (injecting `CLAUDE_PROJECT_DIR` without `ZCODE_PLUGIN_ROOT`) was
+  systematically misdetected as `claude-code` — audit went to `~/.claude` and the default
+  `doctor` reported `MOUNTED=false`. Now `HOST=zcode`, `MOUNTED=true`, audit under `~/.zcode`.
+- **Degrade-gate binding (P1-2 / BP-18)**: signatures upgraded to **v3**, with
+  `degrade_scope=general-purpose` appended to the HMAC canonical string. `general-purpose`
+  degradation now requires v3 + that field + light/readonly + plan_id double-link +
+  project_hash; **v2 anchors still verify (expert dispatch unaffected) but no longer authorize
+  degradation** — rejected as `degrade_scope_missing`. Re-running `plan` emits v3 anchors.
+- **`doctor --strict` (P3-8)**: new optional flag emitting `STRICT=pass/fail` with `rc=2` on
+  failure; default output and exit code are byte-identical.
+
+**Routing & scale**
+
+- **Router-meta phrase tiers (P2-2)**: strong meta terms (两轴路由 / 专家体系 / 路由准确率 /
+  路由误判 / 词元路由) cap immediately; weak terms (路由机制 / 路由算法 / 路由策略 / 路由分类)
+  cap **only when a plugin-context word co-occurs**. Previously unconditional capping pushed
+  genuine network tasks (`BGP 路由策略调整`, `分析 OSPF 的路由机制`) from 0.75–1.0 down to 0.45.
+- **`weak_single` 27-domain whitelist**: because `weak_single` keys off character count, it
+  effectively punished Chinese two-character terms — `静态路由` / `等保` / `发票` / `微调` /
+  `固件` were all hard-blocked. Now refined to "strong-term whitelist × in-domain context
+  co-occurrence": **27 domains / 124 strong terms** enabled, 5 domains (hr / paid-media /
+  product-management / data-knowledge / agent-governance) explicitly excluded. The exemption
+  **only lifts the hard block**: `confidence` stays capped at 0.5 and
+  `semantic_selection_required` stays True, preserving B2's intent. Context matching goes
+  through `_keyword_hits` (ASCII word boundaries) so `src`/`k8s`/`sql` no longer match inside
+  `special`/`demand`/`compose`.
+- **Output visibility (P2-1 / P3-1)**: `triage` text output now prints tied candidates and
+  `routing_warning` when present (previously `conf=1.0` with tied candidates showed only top-1);
+  file-count / multi-module / fallback branches append "观测到写信号（…），意图未确认" so
+  `fallback=write_signal` is auditable.
+- **Low-confidence readonly wording**: the `blocked_low_confidence` remedy now points at a
+  path that actually works — re-classify then dispatch **directly against the whitelist**
+  (`build_dispatch_for_expert` → `subagent_type`, no anchor) — and states explicitly that
+  re-running `plan` after re-classification does **not** produce an anchor.
+
+**Other**
+
+- **Qoder agent-record layer**: uninstall now **deletes** records (`DELETE FROM
+  agent_profiles`) instead of archiving. Qoder's agent list reads the `agent_profiles` table
+  in `%APPDATA%/<app>/main.sqlite`; deleting only `~/.qoder*/agents/*.md` leaves ghost entries
+  ("definition file was deleted externally"). Uninstall step `[0/4]` removes records first and
+  aborts on failure, so "files deleted but records remain" can no longer happen.
+- **CLI surface narrowed** to exactly `install` / `uninstall` (both `node bin/cli.js` and the
+  npm `zcode-expert-system` form); platform selection happens in the interactive menu.
+  Scripting flags such as `--targets` remain internal (used for script-to-script delegation)
+  and are no longer documented.
+- `openspec_engine.py` no longer reports archive failure when backup cleanup fails (emits
+  `warnings`, `rc=0`).
+- Test pack `docs/fulltest-prompt-pack-v3.2.8.md` corrected 6 documentation drifts (`add-on`
+  word boundary, two-line `## Scale`, 1–2 anchors per plan, `--host` allowlist, top-level
+  `agent` field, zero-vote assertion) plus a new `add-on` behaviour lock test.
 
 ## 🏗️ Plugin Architecture
 
@@ -441,8 +503,7 @@ Qoder
 ```
 
 Use `Space` to select one or more targets, then `Enter`. Non-interactive
-terminals default to ZCode + Claude Code; select Qoder interactively or pass
-`--targets` when scripting:
+terminals default to ZCode + Claude Code; select Qoder in the menu.
 
 > **Qoder international vs. Qoder CN.** The installer auto-detects `~/.qoder`
 > (international) and `~/.qoder-cn` (CN). `QODER_HOME` takes precedence when the
@@ -451,10 +512,8 @@ terminals default to ZCode + Claude Code; select Qoder interactively or pass
 > `QODER_HOME=~/.qoder-cn` (install and uninstall both honor this).
 
 ```bash
-zcode-expert-system install --targets zcode
-zcode-expert-system install --targets claude-code
-zcode-expert-system install --targets qoder
-zcode-expert-system install --targets zcode,claude-code,qoder
+zcode-expert-system install      # interactive target selection
+zcode-expert-system uninstall    # interactive target selection
 ```
 
 `--dry-run` prints the planned actions without touching disk.
@@ -475,8 +534,7 @@ node bin/cli.js uninstall   # same as `npx . uninstall`
 > `uninstall`. The per-platform subcommands (`cc-install`, `cc-uninstall`,
 > `qoder-install`, `qoder-uninstall`, `qoder-status`, `version`, `help`) and the
 > `npm run cc:install` / `qoder:install` script aliases have been removed.
-> Platform selection happens inside the `install` / `uninstall` menu, or via
-> `--targets` / `--zcode --claude-code --qoder`.
+> Platform selection happens inside the `install` / `uninstall` interactive menu.
 
 Host deployment:
 
@@ -609,6 +667,18 @@ All three hosts share the same retention rules (the unified `install.js` entry;
 | Live skill dir `skills/zcode-expert-system` | removed when it is a pure plugin copy; holds your data (extra file / in-place edit) → renamed to `.bak-<ts>` and kept, path printed | removed |
 | Skill backups `skills/*.bak-*` | pure plugin copies removed; backups holding user data (extra file / changed content) kept and printed | all removed |
 | Commands and agents (`commands/**`, `agents/*.md`) | bytes compared with the install source before overwrite/delete; edited files move to `expert-system/backups/<host>-<kind>-<ts>/` and are printed, unchanged files produce no backup | backup area removed too |
+| **Qoder agent records** (`main.sqlite.agent_profiles`) | archived by exact display name on uninstall (`archived_at` + `enabled=0` + `revision+1`), so the UI list drops them; a consistent `VACUUM INTO` snapshot is written to `expert-system/backups/qoder-db-<ts>/` first and archived row IDs go to `qoder-agent-records.json`; **reinstall restores only those rows** (`archived_at=NULL`, `enabled=1`) | records stay archived; the DB snapshot is removed with the backup area, while the row-ID restore state is kept (reinstall still restores) |
+
+> Qoder's agent list reads database records, not `agents/*.md`; deleting only the
+> files leaves "deleted externally" ghosts in the UI. Record archiving runs
+> **before any file deletion**; a locked DB, schema mismatch, affected-row count
+> mismatch, or **zero matching rows** aborts the uninstall (`--skip-agent-records`
+> opts out explicitly). Only rows with `definition_source_kind='user'`, owner
+> `qoder`/`qoder-cn`, and an exactly matching name are touched. Reinstall restores
+> by the **row IDs** archived at uninstall, so experts you archived manually stay
+> archived. Restart Qoder after uninstall to refresh the list. Quit Qoder before
+> install/uninstall: a running Qoder may overwrite the DB, and detection aborts
+> the operation (`--skip-agent-records` bypasses the record layer).
 
 ```bash
 node scripts/install.js --uninstall --zcode        # one host
@@ -790,7 +860,7 @@ one audit row and at most one stderr line.**
   map to `missing_tool_name`, which under `enforce` rejects **every** tool call, not just
   `Agent`/`Task`/`Workflow`. Before switching to `enforce`, run `shadow` for a full 48h and
   confirm every `input_shape` in `guard-audit.jsonl` is `ok`.
-- **Signed anchors (v3.2.8, canonical v2): the signature raises the bar, it is not a
+- **Signed anchors (v3.2.8, canonical v2/v3): the signature raises the bar, it is not a
   trust boundary.** A `general-purpose` dispatch is released only when all of these hold:
   the ledger `progress.md` carries `<!-- plan_id: <12hex> -->` in its first 60 lines, the
   `dispatch.json` anchor verifies with HMAC-SHA256 over
@@ -931,6 +1001,7 @@ zcode-expert-system/
 │   ├── install-claude-code.js          # Claude Code deploy (preflight + backup + rollback)
 │   ├── cc-uninstall.js                 # Claude Code uninstall
 │   ├── install-qoder.js                # Qoder user-level deploy / status / uninstall
+│   ├── qoder-agent-records.js          # Qoder agent record archive/restore (main.sqlite)
 │   ├── workflow_check.py               # Mechanical gate checker (+ --self-check)
 │   ├── openspec_engine.py              # OpenSpec change/spec engine
 │   ├── llm_client.py                   # LLM call helper

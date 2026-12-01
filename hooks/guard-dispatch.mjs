@@ -122,11 +122,19 @@ function qoderHome() {
 const HOST_IDS = ['zcode', 'claude-code', 'qoder'];
 /** 宿主用户级目录；qoder 两版（国际/国内）各自独立。 */
 const HOST_HOME_DIRS = ['.zcode', '.claude', '.qoder', '.qoder-cn'];
-/** 宿主自有 env 信号：有其一即视为「显式声明了宿主」。 */
+/** 宿主自有 env 信号：有其一即视为「显式声明了宿主」。
+ *  P0-1（2026-12-01）：ZCode 会话会同时注入 `CLAUDE_PROJECT_DIR` 等 CLAUDE_* 变量，
+ *  而 `ZCODE_PLUGIN_ROOT/ZCODE_HOME` 未设置——旧表把 claude-code 排在首位且 zcode
+ *  只认 PLUGIN_ROOT/HOME，导致 ZCode 被系统性误判为 claude-code（审计落 ~/.claude、
+ *  默认 doctor 报 MOUNTED=false）。修法两件齐做：
+ *    ① zcode 信号补 ZCode 实注入变量（SESSION_ID/RUNTIME_ENV/APP_VERSION）；
+ *    ② 顺序改为 zcode > qoder > claude-code（Qoder 是 Claude 兼容 fork，也需先于 claude）。
+ *  真实 Claude Code 会话不含 ZCODE_ 系 / QODER_ 系变量，仍正确判 claude-code。 */
 const HOST_ENV_SIGNALS = [
-  ['claude-code', ['CLAUDE_PLUGIN_ROOT', 'CLAUDE_PROJECT_DIR']],
+  ['zcode', ['ZCODE_PLUGIN_ROOT', 'ZCODE_HOME', 'ZCODE_SESSION_ID',
+             'ZCODE_RUNTIME_ENV', 'ZCODE_APP_VERSION']],
   ['qoder', ['QODER_HOME', 'QODER_PRODUCT_ID']],
-  ['zcode', ['ZCODE_PLUGIN_ROOT', 'ZCODE_HOME']],
+  ['claude-code', ['CLAUDE_PLUGIN_ROOT', 'CLAUDE_PROJECT_DIR']],
 ];
 /** 无任何显式信号时的目录推断顺序（zcode 先于 qoder：旧实现 qoder 优先是 bug 本体）。 */
 const HOST_INFER_ORDER = ['zcode', 'claude-code', 'qoder'];
@@ -340,6 +348,11 @@ function normalizeAgent(value) {
 // --- 锚点签名验签（M3 · plan v2 §4.2/§4.3） --------------------------------
 
 const SIG_VERSION = 'v2';
+// P1-2（BP-18）：v3 在 canonical 尾部追加 degrade_scope。只有 v3 且
+// degrade_scope=general-purpose 的锚点才能为 general-purpose 降级背书；
+// v2 锚点仍可验签（专家派发不经 degradeGate），但不再可用于降级。
+const SIG_VERSION_V3 = 'v3';
+const DEGRADE_SCOPE_GP = 'general-purpose';
 const KEY_FILE_NAME = 'guard.key';
 // 按 plan v2 §4.3 的显式顺序（与安装器同源；C7 的 qoder 优先级在 M5 统一）
 const KEY_HOSTS = ['.zcode', '.claude', '.qoder', '.qoder-cn'];
@@ -387,15 +400,19 @@ function anchorTaskHash(task) {
   return createHash('sha256').update(String(task || ''), 'utf8').digest('hex').slice(0, 32);
 }
 
-/** canonical 顺序固定（v2）：
+/** canonical 顺序固定：
  *  v2|plan_id|dispatch_id|scale|role|task_hash|issued_at|nonce|project_hash|agent
- * 新增两项追加在尾部，前缀字段顺序不动——与 Python 侧逐字节互通。
+ *  v3 在尾部追加 degrade_scope（缺失按空串）。前缀字段顺序不动——与 Python
+ *  侧逐字节互通；version 段取锚点自声明的 sig_version（verifyAnchor 已限定 v2/v3）。
  * `agent` 用锚点里的原值（不在此处归一）：规范化由写入方完成，验签只认字节。
  */
 function anchorCanonical(a) {
-  return [SIG_VERSION, a.plan_id, a.dispatch_id, a.scale, a.role,
+  const version = String(a.sig_version || SIG_VERSION);
+  const parts = [version, a.plan_id, a.dispatch_id, a.scale, a.role,
     anchorTaskHash(a.task), a.issued_at, a.nonce, a.project_hash,
-    a.agent].join('|');
+    a.agent];
+  if (version === SIG_VERSION_V3) parts.push(String(a.degrade_scope || ''));
+  return parts.join('|');
 }
 
 /** 项目根归一：resolve → 正斜杠 → win32 小写 → 去尾部分隔符。
@@ -432,9 +449,14 @@ function projectHashOf(cwd) {
  */
 function verifyAnchor(data, projectHash) {
   if (!data || typeof data !== 'object') return { ok: false, reason: 'malformed' };
-  if (String(data.sig_version || '') !== SIG_VERSION
+  const sigVer = String(data.sig_version || '');
+  // v3 起支持 degrade_scope；v2 保持原语义。其余版本（含无签名旧锚点）一律无效。
+  if ((sigVer !== SIG_VERSION && sigVer !== SIG_VERSION_V3)
     || typeof data.signature !== 'string' || !data.signature) {
     return { ok: false, reason: 'unsigned' };
+  }
+  if (sigVer === SIG_VERSION_V3 && typeof data.degrade_scope !== 'string') {
+    return { ok: false, reason: 'malformed' };
   }
   for (const f of ['plan_id', 'dispatch_id', 'scale', 'role', 'task',
     'issued_at', 'nonce']) {
@@ -711,6 +733,16 @@ function degradeGate(cwd) {
     return { ok: false, scale, reasonCode: 'general_purpose_not_degraded',
       anchorPath: anchor.path,
       reason: `scale=${scale}/锚点=${anchor.data.scale} 不在 light/readonly` };
+  }
+  // P1-2（BP-18）：降级授权必须来自 v3 锚点的签名内 degrade_scope。
+  // 旧 v2 锚点（含存量）只能证明「某次 light/readonly 派发」，
+  // 不能证明「本次 general-purpose 被授权」——按无授权拒绝。
+  if (String(anchor.data.sig_version || '') !== SIG_VERSION_V3
+    || String(anchor.data.degrade_scope || '') !== DEGRADE_SCOPE_GP) {
+    return { ok: false, scale, reasonCode: 'degrade_scope_missing',
+      anchorPath: anchor.path,
+      reason: '锚点未携带 general-purpose 降级授权（sig v3 + degrade_scope）——'
+        + '旧 v2 锚点不再可用于 general-purpose 降级，重跑 plan 即恢复' };
   }
   return { ok: true, scale, reasonCode: 'general_purpose_degrade',
     anchorPath: anchor.path,
@@ -1531,6 +1563,19 @@ function printDoctor(argv = []) {
     process.stdout.write(out.join('\n') + '\n');
   } catch {
     // stdout 关闭也不能让 doctor 非零退出（它是**只读诊断**）
+  }
+  // P3-8：`--strict` 让 doctor 可用于自动化验收（默认行为完全不变）。
+  // 判据：已挂载 **且** 有效模式为 enforce **且** 宿主判定非 unknown。
+  // 只打印一行结论并用退出码表达，不改首行 MOUNTED= 契约。
+  if (argv.includes('--strict')) {
+    const pass = !unknown && mount.mounted === true && m.mode === 'enforce';
+    let line = `STRICT=${pass ? 'pass' : 'fail'}`;
+    try {
+      process.stdout.write(line + '\n');
+    } catch {
+      /* 同 stdout 关闭：不因写失败改语义 */
+    }
+    if (!pass) process.exitCode = 2;
   }
 }
 

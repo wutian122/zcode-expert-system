@@ -86,7 +86,10 @@ def test_dispatch_artifact_uses_project_root(tmp_path, guard_key):
     assert data["display_name"]
     assert data["display_label"].startswith("专家：")
     # M3：锚点必须带签名（无密钥时 CLI 不写锚点，故此处 guard_key 必需）
-    assert data["sig_version"] == "v2"
+    # P1-2：该句固定判 readonly → 锚点必须 v3 且携带 degrade_scope（精确断言，
+    # 避免「readonly 退回 v2」在此静默通过）
+    assert data["sig_version"] == "v3"
+    assert data["degrade_scope"] == "general-purpose"
     assert len(data["signature"]) == 64
     assert data["key_id"] and data["issued_at"] and data["nonce"]
     # canonical v2：project_hash + agent 同时进入签名（收口轮 9）

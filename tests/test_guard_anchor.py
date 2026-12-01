@@ -159,7 +159,9 @@ def expect_project_hash(path):
 def test_valid_signed_anchor_allows(tmp_path, guard_key):
     anchor, plan = make_anchor(tmp_path, "light")
     data = anchor_scale(anchor)
-    assert data["sig_version"] == "v2"
+    # P1-2（BP-18）：light/readonly 锚点按 v3 签名并携带 general-purpose 降级授权
+    assert data["sig_version"] == "v3"
+    assert data["degrade_scope"] == "general-purpose"
     assert len(data["signature"]) == 64
     assert data["project_hash"] == expect_project_hash(tmp_path)
     assert data["agent"] == "general-purpose"
@@ -498,8 +500,11 @@ const key = /^[0-9a-fA-F]{64}$/.test(keyRaw)
   ? Buffer.from(keyRaw, 'hex') : Buffer.from(keyRaw, 'utf8');
 const taskHash = crypto.createHash('sha256').update(a.task, 'utf8')
   .digest('hex').slice(0, 32);
-const canonical = ['v2', a.plan_id, a.dispatch_id, a.scale, a.role,
-  taskHash, a.issued_at, a.nonce, a.project_hash, a.agent].join('|');
+const ver = String(a.sig_version || 'v2');
+const parts = [ver, a.plan_id, a.dispatch_id, a.scale, a.role,
+  taskHash, a.issued_at, a.nonce, a.project_hash, a.agent];
+if (ver === 'v3') parts.push(String(a.degrade_scope || ''));
+const canonical = parts.join('|');
 const signature = crypto.createHmac('sha256', key)
   .update(canonical, 'utf8').digest('hex');
 const keyId = crypto.createHash('sha256').update(key).digest('hex').slice(0, 8);
@@ -517,11 +522,13 @@ def test_python_and_node_signatures_match(tmp_path, guard_key):
                        capture_output=True, timeout=60)
     assert p.returncode == 0, p.stderr.decode("utf-8", "replace")
     out = json.loads(p.stdout.decode("utf-8"))
-    assert out["canonical"].split("|")[0] == "v2"
+    assert out["canonical"].split("|")[0] == data["sig_version"]
     # canonical 第 9/10 段即 project_hash / agent（顺序固定不得重排）
     parts = out["canonical"].split("|")
     assert parts[8] == data["project_hash"]
     assert parts[9] == data["agent"]
+    if data["sig_version"] == "v3":
+        assert parts[10] == data["degrade_scope"]
     assert out["signature"] == data["signature"], (
         "Python 与 Node 的 canonical/HMAC 不一致：\n%s" % out["canonical"])
     assert out["keyId"] == data["key_id"]
@@ -547,6 +554,27 @@ def test_node_signed_anchor_is_accepted_by_guard(tmp_path, guard_key):
     rc, decision, msg = run_guard(gp(tmp_path), cwd=tmp_path,
                                  log_dir=tmp_path / "log")
     assert rc == 0 and decision is None, msg
+
+
+def test_v2_anchor_cannot_degrade(tmp_path, guard_key):
+    """P1-2（BP-18）：旧 v2 锚点验签通过，但不得为 general-purpose 降级背书。
+
+    v2 只能证「某次 light/readonly 派发」，不能证「本次 general-purpose 被授权」；
+    必须 deny `degrade_scope_missing`（重跑 plan 生成 v3 锚点即恢复）。
+    """
+    anchor, plan = make_anchor(tmp_path, "light")
+    data = anchor_scale(anchor)
+    data.pop("degrade_scope", None)
+    key = bytes.fromhex(guard_key.read_text(encoding="utf-8").strip())
+    wf.sign_anchor_payload(data, key)          # 无 scope → 按 v2 重签
+    assert data["sig_version"] == "v2"
+    anchor.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    write_ledger(tmp_path, "轻量", plan_id=plan["domain"]["plan_id"])
+    rc, decision, msg = run_guard(gp(tmp_path), cwd=tmp_path,
+                                  log_dir=tmp_path / "log")
+    assert rc == 2 and decision == "deny", msg
+    rec = audit_rows(tmp_path / "log")[-1]
+    assert rec["reason_code"] == "degrade_scope_missing", rec
 
 
 # --- ⑧ canonical v2：project_hash + agent（收口轮 9 · P2-1/P2-2） ----------

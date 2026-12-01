@@ -48,6 +48,7 @@ def isolate_host_config(tmp_path_factory, monkeypatch):
         "QODER_HOME", "QODER_PRODUCT_ID",
         "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR",
         "ZCODE_PLUGIN_ROOT", "ZCODE_HOME",
+        "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
         "ZES_GUARD_HOST", "ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -105,8 +106,9 @@ def write_anchor(root, scale):
 def write_signed_anchor(root, scale, task="重写支付模块的退款流程"):
     """用被测 CLI 生成签名锚点，返回 plan_id（合法放行路径的唯一来源）。
 
-    收口轮 9：合法锚点一律是 canonical v2（含 project_hash 与 agent）。这里
-    显式断言，避免夹具悄悄退回 v1——所有 allow 场景必须走现行签名版本。
+    P1-2（BP-18）：light/readonly 锚点按 v3 签名并携带 degrade_scope=
+    general-purpose（general-purpose 降级的唯一合法来源）；其余规模仍 v2。
+    这里显式断言，避免夹具悄悄退回旧签名版本。
     """
     import zcode_dev_workflow as wf
     plan = {"task": task, "scale": {"scale": scale},
@@ -120,7 +122,10 @@ def write_signed_anchor(root, scale, task="重写支付模块的退款流程"):
     assert plan["domain"].get("dispatch_artifact"), plan["domain"]
     anchor = json.loads(
         (root / plan["domain"]["dispatch_artifact"]).read_text(encoding="utf-8"))
-    assert anchor["sig_version"] == "v2", anchor.get("sig_version")
+    expected = "v3" if scale in ("readonly", "light") else "v2"
+    assert anchor["sig_version"] == expected, anchor.get("sig_version")
+    if expected == "v3":
+        assert anchor["degrade_scope"] == "general-purpose"
     assert len(anchor["project_hash"]) == 64
     assert anchor["agent"] == "general-purpose"
     return plan["domain"]["plan_id"]

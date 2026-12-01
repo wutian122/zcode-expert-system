@@ -81,6 +81,9 @@ const DRY_RUN = process.argv.includes('--dry-run');
 // 不加此标志时保留上述守卫与运行时数据（重装不换密钥、存量锚点不失效）。
 const PURGE = process.argv.includes('--purge');
 
+// Qoder 记录层应急旁路：透传给 install-qoder.js（安装/卸载一致）。
+const SKIP_AGENT_RECORDS = process.argv.includes('--skip-agent-records');
+
 /** 执行一个破坏性动作；dry-run 时只打印不执行。 */
 function act(label, fn) {
   if (DRY_RUN) {
@@ -1191,7 +1194,8 @@ function detectTargets(homeDir) {
         : (qoderDir === stdQoder && fs.existsSync(stdQoder) ? '~/.qoder' : '~/.qoder | ~/.qoder-cn'),
       detected: fs.existsSync(stdQoder) || fs.existsSync(cnQoder),
       // 非交互终端（CI/管道）保持历史行为：只装 ZCode + Claude Code。
-      // Qoder 必须在交互菜单中显式勾选，或用 --targets qoder 指定。
+      // Qoder 必须在交互菜单中显式勾选（内部委托时用 --targets 传参，
+      // 该参数不对外文档化）。
       defaultChecked: false,
     },
   ];
@@ -1306,6 +1310,7 @@ function selectTargets(options, opts = {}) {
 function deployQoder() {
   const args = [path.join(__dirname, 'install-qoder.js')];
   if (DRY_RUN) args.push('--dry-run');
+  if (SKIP_AGENT_RECORDS) args.push('--skip-agent-records');
   log('开始部署 Qoder 侧（用户级 Skill / Commands / Agents / Hook）...');
   const res = spawnSync(process.execPath, args, {
     stdio: 'inherit',
@@ -2222,6 +2227,7 @@ function uninstallQoder() {
   const args = [path.join(__dirname, 'install-qoder.js'), '--uninstall'];
   if (DRY_RUN) args.push('--dry-run');
   if (PURGE) args.push('--purge');
+  if (SKIP_AGENT_RECORDS) args.push('--skip-agent-records');
   const res = spawnSync(process.execPath, args, {
     stdio: 'inherit', cwd: PROJECT_ROOT, env: process.env,
   });
@@ -2264,20 +2270,13 @@ async function main() {
 
   if (arg === '--help' || arg === '-h') {
     log('用法：');
-    log('  node scripts/install.js                    交互式选择 ZCode / Claude Code / Qoder');
-    log('  node scripts/install.js --targets zcode    只装 ZCode');
-    log('  node scripts/install.js --targets claude-code   只装 Claude Code');
-    log('  node scripts/install.js --targets qoder    只装 Qoder');
-    log('  node scripts/install.js --targets zcode,claude-code,qoder  三者都装');
+    log('  node bin/cli.js install            交互式选择 ZCode / Claude Code / Qoder 安装');
+    log('  node bin/cli.js uninstall          交互式选择 ZCode / Claude Code / Qoder 卸载');
     log('');
-    log('  node scripts/install.js --dry-run          预演，不改动磁盘');
-    log('  node scripts/install.js --uninstall        交互式选择 ZCode / Claude Code / Qoder 卸载');
-    log('  node scripts/install.js --uninstall --zcode        只卸载 ZCode');
-    log('  node scripts/install.js --uninstall --claude-code  只卸载 Claude Code');
-    log('  node scripts/install.js --uninstall --qoder        只卸载 Qoder');
-    log('  node scripts/install.js --uninstall --all          三者都卸载');
-    log('  node scripts/install.js --uninstall --zcode --purge  卸载 ZCode 并彻底清除用户运行时数据');
-    log('  node scripts/install.js --uninstall --all --dry-run  只看卸载计划，零写盘');
+    log('  （npm 安装后等价命令：zcode-expert-system install / uninstall）');
+    log('');
+    log('  node bin/cli.js install --dry-run  预演，不改动磁盘');
+    log('  node scripts/install.js --skip-agent-records        Qoder 运行中应急：跳过智能体记录层');
     log('');
     log('卸载口径（三宿主一致，--purge 为唯一例外）：');
     log('  默认：删插件文件/注册/Hook，保留 <hostHome>/expert-system/guard/ 下的');
