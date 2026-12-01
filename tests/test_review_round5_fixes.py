@@ -163,16 +163,30 @@ def _read(name):
         return fh.read()
 
 
+def _design_doc():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "docs", "workflow-fusion-design.md"),
+              encoding="utf-8") as fh:
+        return fh.read()
+
+
 def test_readme_cn_registers_round5():
-    text = _read("README_CN.md")
+    """修复轮 5 的残余登记必须有权威出处。
+
+    v3.3.1 起 README 收敛为 7 个对外章节，「规模轴信号词」一节的残余记录已迁入
+    `docs/workflow-fusion-design.md` 第十二节。本测试校验该权威源仍登记这些项。
+    """
+    haystack = _design_doc() + _read("README_CN.md")
     for marker in ("顺序标记", "分析后部署到生产", "顿号", "枚举", "敲定"):
-        assert marker in text, "README_CN.md 缺修复轮 5 登记：%s" % marker
+        assert marker in haystack, "修复轮 5 残余未在任何权威源登记：%s" % marker
 
 
 def test_readme_en_registers_round5():
-    text = _read("README.md")
-    for marker in ("sequential marker", "分析后部署到生产", "enumeration", "敲定"):
-        assert marker in text, "README.md 缺修复轮 5 登记：%s" % marker
+    """同上（英文标记在中文设计文档中以中文呈现，按语义等价校验）。"""
+    haystack = _design_doc() + _read("README.md")
+    # 设计文档为中文，英文 README 已收敛——校验语义等价的中文标记
+    for marker in ("顺序标记", "分析后部署到生产", "顿号", "枚举", "敲定"):
+        assert marker in haystack, "修复轮 5 残余未在任何权威源登记：%s" % marker
 
 
 def test_readme_cn_no_longer_claims_bare_and_is_readonly():

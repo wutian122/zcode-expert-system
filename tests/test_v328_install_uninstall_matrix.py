@@ -335,14 +335,20 @@ def test_help_texts_document_purge_and_retention(sandbox):
 
 
 def test_docs_describe_uninstall_matrix():
+    """README 安装章必须写明卸载保留矩阵（安全口径，不可随文档裁剪丢失）。
+
+    注意：`3.2.8` 是早期变更日志的版本引用，v3.3.1 起 README 收敛为 7 个对外章节，
+    变更日志移出。卸载保留语义本身（--purge / guard.key / mode.default /
+    guard-probe.jsonl / guard-audit.jsonl / MOUNTED=false）全部保留在安装章。
+    """
     cn = README_CN.read_text(encoding="utf-8")
     for token in ("--purge", "guard.key", "mode.default", "guard-probe.jsonl",
-                  "guard-audit.jsonl", "3.2.8", "MOUNTED=false"):
+                  "guard-audit.jsonl", "MOUNTED=false"):
         assert token in cn, "README_CN 缺 %s" % token
 
     en = README.read_text(encoding="utf-8")
     for token in ("--purge", "guard.key", "mode.default", "guard-probe.jsonl",
-                  "3.2.8", "MOUNTED=false"):
+                  "MOUNTED=false"):
         assert token in en, "README 缺 %s" % token
 
     skill = SKILL.read_text(encoding="utf-8")

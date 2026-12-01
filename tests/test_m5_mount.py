@@ -40,6 +40,13 @@ INSTALL_ZCODE = PROJECT_ROOT / "scripts" / "install.js"
 INSTALL_CLAUDE = PROJECT_ROOT / "scripts" / "install-claude-code.js"
 INSTALL_QODER = PROJECT_ROOT / "scripts" / "install-qoder.js"
 
+
+def _guard_version() -> str:
+    """从守卫源码读 GUARD_VERSION——避免版本 bump 后测试硬编码过期。"""
+    m = re.search(r"GUARD_VERSION = '([^']+)'", GUARD.read_text(encoding="utf-8"))
+    assert m, "守卫源码缺 GUARD_VERSION 常量"
+    return m.group(1)
+
 pytestmark = pytest.mark.skipif(
     shutil.which("node") is None, reason="环境无 node，跳过 M5 挂载测试")
 
@@ -370,7 +377,7 @@ def test_probe_writes_session_start_line(sandbox):
                   "mode_source", "plugin_root"):
         assert field in rec, "探针缺字段 %s" % field
     assert rec["session_id"] == "sess-abc"
-    assert rec["guard_version"] == "3.3.0"
+    assert rec["guard_version"] == _guard_version()
     assert rec["host"] == "zcode"
     # 探针不得污染派发审计（两文件分离）
     assert not (home / ".zcode" / "expert-system" / "guard"
