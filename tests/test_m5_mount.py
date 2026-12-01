@@ -370,7 +370,7 @@ def test_probe_writes_session_start_line(sandbox):
                   "mode_source", "plugin_root"):
         assert field in rec, "探针缺字段 %s" % field
     assert rec["session_id"] == "sess-abc"
-    assert rec["guard_version"] == "3.2.8"
+    assert rec["guard_version"] == "3.3.0"
     assert rec["host"] == "zcode"
     # 探针不得污染派发审计（两文件分离）
     assert not (home / ".zcode" / "expert-system" / "guard"

@@ -1,4 +1,4 @@
-# ZCode Expert System v3.2.8
+# ZCode Expert System v3.3.0
 
 **English** · [简体中文](README_CN.md)
 
@@ -51,7 +51,7 @@ The same package deploys to all three hosts. ZCode reads `.zcode-plugin/` and `h
 The v3.2.7 baseline (three-host `PreToolUse` guard, qoder-cn detection, evidence emission)
 is unchanged; v3.2.8 tightens the same contract.
 
-## 🩹 v3.2.8 Fix Round (2026-12-01, driven by the full-function test)
+## 🩹 v3.3.0 Fix Round (2026-12-01, driven by the full-function test)
 
 > Based on `docs/fulltest-prompt-pack-v3.2.8.md` (33 A / 10 B / 22 C / 5 D cases) plus two
 > independent expert reviews.
@@ -116,7 +116,7 @@ is unchanged; v3.2.8 tightens the same contract.
 
 ### System Overview
 
-ZCode Expert System v3.2.8 is an expert-routing system for ZCode, Claude Code, and Qoder Desktop. It ships the full persona prompts of **331 specialists** from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
+ZCode Expert System v3.3.0 is an expert-routing system for ZCode, Claude Code, and Qoder Desktop. It ships the full persona prompts of **331 specialists** from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
 
 | Axis | Question | Implementation |
 |---|---|---|

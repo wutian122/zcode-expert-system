@@ -1,4 +1,4 @@
-# ZCode Expert System v3.2.8 - ZCode 专家体系
+# ZCode Expert System v3.3.0 - ZCode 专家体系
 
 [English](README.md) · **简体中文**
 
@@ -46,7 +46,7 @@
 v3.2.7 基线（三宿主 `PreToolUse` 守卫、qoder-cn 探测、证据发射）保持不变，v3.2.8 是把同一
 份契约收紧。
 
-## 🩹 v3.2.8 修复轮（2026-12-01，全功能测试驱动）
+## 🩹 v3.3.0 修复轮（2026-12-01，全功能测试驱动）
 
 > 依据：`docs/fulltest-prompt-pack-v3.2.8.md`（A 33 / B 10 / C 22 / D 5 卷）+ 两位独立专家复核。
 
@@ -103,7 +103,7 @@ v3.2.7 基线（三宿主 `PreToolUse` 守卫、qoder-cn 探测、证据发射�
 
 ### 系统概述
 
-ZCode Expert System v3.2.8 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
+ZCode Expert System v3.3.0 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
 
 | 轴 | 回答问题 | 实现 |
 |---|---|---|
@@ -923,4 +923,4 @@ fail-closed 加固，Qoder 安装/卸载）与 qoder-cn（`.qoder-cn`）部署�
 
 ---
 
-**ZCode Expert System v3.2.8** - 让 AI 专家协作更智能 🚀
+**ZCode Expert System v3.3.0** - 让 AI 专家协作更智能 🚀
