@@ -14,7 +14,11 @@ The same package deploys to all three hosts. ZCode reads `.zcode-plugin/` and `h
 | Claude Code | `.claude-plugin/plugin.json` | `hooks/claude-hooks.json` (`type: command`) | `agents/` inside plugin | `zcode-expert-system:后端架构师` (qualified name) |
 | Qoder Desktop | user-level dirs + deployment manifest | `~/.qoder/settings.json` → `UserPromptSubmit` + `PreToolUse` guard | `~/.qoder/agents/` | `后端架构师` (Chinese bare name) |
 
-## 🆕 What's new in v3.2.8
+## 🆕 What's new in v3.3.0
+
+> v3.3.0 is a cumulative release: it bundles the v3.2.7 / v3.2.8 hardening below **plus** the
+> 2026-12-01 fix round (host detection, signature v3, routing judgment, Qoder record layer,
+> CLI narrowing — see [§ v3.3.0 Fix Round](#-v330-fix-round-2026-12-01-driven-by-the-full-function-test)).
 
 - **Scale-axis fail-open fixed (A1)**: `classify_scale` had zero English write verbs and
   treated "no write signal hit" as `readonly` — the widest privilege in the system. English
@@ -1117,4 +1121,4 @@ Questions or suggestions? Open a GitHub Issue.
 
 ---
 
-**ZCode Expert System v3.2.8** — smarter collaboration between AI experts 🚀
+**ZCode Expert System v3.3.0** — smarter collaboration between AI experts 🚀

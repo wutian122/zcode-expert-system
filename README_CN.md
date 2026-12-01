@@ -14,7 +14,10 @@
 | Claude Code | `.claude-plugin/plugin.json` | `hooks/claude-hooks.json`（`type: command`） | 插件内 `agents/` | `zcode-expert-system:后端架构师`（限定名） |
 | Qoder Desktop | 用户级目录 + 部署清单 | `~/.qoder/settings.json` → `UserPromptSubmit` + `PreToolUse` 守卫 | `~/.qoder/agents/` | `后端架构师`（中文裸名） |
 
-## 🆕 v3.2.8 更新要点
+## 🆕 v3.3.0 更新要点
+
+> v3.3.0 是累积发布：包含下方 v3.2.7 / v3.2.8 的全部加固 **加上** 2026-12-01 修复轮
+> （宿主判定、签名 v3、路由判据、Qoder 记录层、CLI 收敛——见「v3.3.0 修复轮」章节）。
 
 - **规模轴 fail-open 修复（A1）**：`classify_scale` 原先英文写动词表为零、且把「未命中写
   信号」解释成 `readonly`（系统里特权最大的一档）。现补英文动词表 + 整词匹配
