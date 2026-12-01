@@ -37,6 +37,13 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 GUARD = PROJECT_ROOT / "hooks" / "guard-dispatch.mjs"
+
+
+def _guard_version() -> str:
+    """从守卫源码读 GUARD_VERSION——避免版本 bump 后测试硬编码过期。"""
+    m = re.search(r"GUARD_VERSION = '([^']+)'", GUARD.read_text(encoding="utf-8"))
+    assert m, "守卫源码缺 GUARD_VERSION 常量"
+    return m.group(1)
 INSTALL_ZCODE = PROJECT_ROOT / "scripts" / "install.js"
 INSTALL_CLAUDE = PROJECT_ROOT / "scripts" / "install-claude-code.js"
 INSTALL_QODER = PROJECT_ROOT / "scripts" / "install-qoder.js"
@@ -49,6 +56,7 @@ _LEAK_VARS = (
     "ZES_GUARD_HOST", "ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR",
     "QODER_HOME", "QODER_PRODUCT_ID", "CLAUDE_PLUGIN_ROOT",
     "CLAUDE_PROJECT_DIR", "ZCODE_PLUGIN_ROOT", "ZCODE_HOME",
+    "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
     "ZES_GUARD_KEY_FILE",
 )
 
@@ -376,7 +384,7 @@ def test_probe_ok_when_matching_version_line_exists(sandbox):
     gd.mkdir(parents=True)
     (gd / "guard-probe.jsonl").write_text(
         json.dumps({"ts": "2026-01-01T00:00:00Z", "host": "zcode",
-                    "guard_version": "3.2.8"}) + "\n", encoding="utf-8")
+                    "guard_version": _guard_version()}) + "\n", encoding="utf-8")
     info, _p = doctor(env, host="zcode")
     assert info["PROBE"] == "ok"
 

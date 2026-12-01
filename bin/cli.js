@@ -14,14 +14,11 @@ const HELP = `
 ZCode 专家体系 - CLI 工具
 
 用法:
-  zcode-expert-system install      选择 ZCode / Claude Code / Qoder 安装
-  zcode-expert-system uninstall    选择 ZCode / Claude Code / Qoder 卸载
+  zcode-expert-system install      交互式选择 ZCode / Claude Code / Qoder 安装
+  zcode-expert-system uninstall    交互式选择 ZCode / Claude Code / Qoder 卸载
 
 选项:
   --dry-run                        预演，不改动磁盘
-  --targets <targets>              install 脚本化目标：zcode,claude-code,qoder
-  --zcode / --claude-code / --qoder / --all
-                                   uninstall 脚本化目标
 `;
 
 function runInstaller(uninstall) {

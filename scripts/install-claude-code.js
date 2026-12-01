@@ -614,9 +614,8 @@ function uninstall() {
 }
 
 function printUsage() {
-  log('用法：');
+  log('用法（推荐经统一 CLI：node bin/cli.js install）:');
   log('  node scripts/install-claude-code.js                    一键安装（交互选择目标）');
-  log('  node scripts/install-claude-code.js --targets claude-code  只装 Claude Code');
   log('  node scripts/install-claude-code.js --dry-run          预演，不改动磁盘');
   log('  node scripts/install-claude-code.js --force            已安装时强制重装');
   log('  node scripts/install-claude-code.js --uninstall        卸载（默认保留守卫密钥/模式/审计）');

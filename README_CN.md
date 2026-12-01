@@ -1,4 +1,4 @@
-# ZCode Expert System v3.2.8 - ZCode 专家体系
+# ZCode Expert System v3.3.0 - ZCode 专家体系
 
 [English](README.md) · **简体中文**
 
@@ -26,7 +26,8 @@
   （`unparsable_stdin`），只记 `input_shape` + `stdin_len`（绝不记正文）。审计写失败不再
   被 `catch {}` 吞掉：重试 → 侧车 → 单行 stderr → 计数，enforce 连续 3 次失败触发断路器
   （`audit_unavailable`），下一次写成功自动恢复。
-- **锚点加固**：HMAC-SHA256 签名锚点（canonical v2，含 `project_hash` 与 `agent`）、
+- **锚点加固**：HMAC-SHA256 签名锚点（canonical v2/v3：light/readonly 为 v3 并携带
+  `degrade_scope`，其余 v2；含 `project_hash` 与 `agent`）、
   账本 `plan_id` 双链、24h TTL、以项目根为搜索边界（替代 `depth<8`）、密钥宿主候选顺序
   `~/.qoder` 在 `~/.qoder-cn` 之前（与安装器一致，C7）。
 - **路由/证据修复**：`weak_single`（单个 2 字关键词命中）现在强制语义复核，不再因置信度
@@ -45,11 +46,64 @@
 v3.2.7 基线（三宿主 `PreToolUse` 守卫、qoder-cn 探测、证据发射）保持不变，v3.2.8 是把同一
 份契约收紧。
 
+## 🩹 v3.3.0 修复轮（2026-12-01，全功能测试驱动）
+
+> 依据：`docs/fulltest-prompt-pack-v3.2.8.md`（A 33 / B 10 / C 22 / D 5 卷）+ 两位独立专家复核。
+
+**守卫与部署**
+
+- **宿主判定（P0）**：`HOST_ENV_SIGNALS` 顺序改为 `zcode > qoder > claude-code`，zcode 补
+  `ZCODE_SESSION_ID` / `ZCODE_RUNTIME_ENV` / `ZCODE_APP_VERSION`。修前 ZCode 会话（注入
+  `CLAUDE_PROJECT_DIR` 但无 `ZCODE_PLUGIN_ROOT`）被系统性误判为 `claude-code`，审计落
+  `~/.claude`、默认 `doctor` 报 `MOUNTED=false`。修后本会话实测 `HOST=zcode`、
+  `MOUNTED=true`、审计落 `~/.zcode`。
+- **降级闸门绑定（P1-2 / BP-18）**：签名升级到 **v3**，`degrade_scope=general-purpose` 进入
+  HMAC canonical 尾部。`general-purpose` 降级只认「v3 + 该字段 + light/readonly + plan_id
+  双链 + project_hash」；**旧 v2 锚点仍可验签（专家派发不受影响）但不再为降级背书**，
+  拒绝码 `degrade_scope_missing`。重跑 `plan` 即生成 v3 锚点。
+- **`doctor --strict`（P3-8）**：新增可选参数，`STRICT=pass/fail` + 失败 `rc=2`；默认输出与
+  退出码完全不变，供 CI/安装验收使用。
+
+**路由与规模**
+
+- **元语境短语分档（P2-2）**：强元语境词（两轴路由 / 专家体系 / 路由准确率 / 路由误判 /
+  词元路由）命中即 cap；弱词（路由机制 / 路由算法 / 路由策略 / 路由分类）**需与插件语境词
+  共现**才 cap。修前无条件 cap 会把「BGP 路由策略调整」「静态路由策略」「分析 OSPF 的路由
+  机制」等真实网络任务从 0.75~1.0 压到 0.45。
+- **`weak_single` 27 域白名单**：`weak_single`（只命中单个 2 字关键词）原先因按字符数计权
+  而等价于「中文双字词天生受罚」，把「静态路由」「等保」「发票」「微调」「固件」等真实
+  任务全部硬阻断。现改为「强词白名单 × 域内语境共现」，**27 域 / 124 个强词**开表，5 域
+  （hr / paid-media / product-management / data-knowledge / agent-governance）明确不开表。
+  豁免**只解除硬阻断**：`confidence` 仍封顶 0.5，`semantic_selection_required` 仍为 True，
+  B2 初衷完整保留。语境匹配走 `_keyword_hits`（ASCII 整词边界），避免 `src`/`k8s`/`sql`
+  误命中 `special`/`demand`/`compose`。
+- **文本可见性（P2-1 / P3-1）**：`triage` 文本输出在候选判平（`score_tied`）或有
+  `routing_warning` 时打印判平候选与告警（修前 conf=1.0 + 并列候选只显示 top1）；
+  文件数/多模块/兜底分支的 `reasons` 补「观测到写信号（…），意图未确认」，使
+  `fallback=write_signal` 可回溯。
+- **低置信只读文案**：`blocked_low_confidence` 的补救指引改为真实可用路径——改判后
+  **按白名单直派**（`build_dispatch_for_expert` 取 `subagent_type`，无锚点），并明示
+  「改判后重跑 plan 不会产锚点」（`plan` 无专家覆盖入参）。
+
+**其他**
+
+- **Qoder 智能体记录层**：卸载由「归档」改为**直接删除**（`DELETE FROM agent_profiles`）。
+  Qoder 的智能体列表读 `%APPDATA%/<app>/main.sqlite` 的 `agent_profiles`，只删
+  `~/.qoder*/agents/*.md` 会留下「定义文件已在外部删除」的幽灵条目。现在卸载流程
+  `[0/4]` 先删记录（失败即中止，不会出现「文件删了记录还在」），安装侧同步恢复/清理。
+- **CLI 公开面收敛**：只保留 `install` / `uninstall` 两个命令（本地
+  `node bin/cli.js` 与 npm `zcode-expert-system` 两种调用形式），平台选择在交互
+  菜单内完成；`--targets` 等脚本化参数仅保留在内部脚本用于脚本间委托，不再对外文档化。
+- `openspec_engine.py` 归档备份清理失败不再误报归档失败（输出 `warnings`，`rc=0`）。
+- 测试包 `docs/fulltest-prompt-pack-v3.2.8.md` 修正 6 处文档漂移（`add-on` 词边界、
+  两行式 `## Scale`、一次 plan 1~2 份锚点、`--host` 白名单、顶层 `agent` 字段、
+  零票断言），并新增 `add-on` 行为锁定测试。
+
 ## 🏗️ 架构设计
 
 ### 系统概述
 
-ZCode Expert System v3.2.8 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
+ZCode Expert System v3.3.0 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
 
 | 轴 | 回答问题 | 实现 |
 |---|---|---|
@@ -316,7 +370,7 @@ Qoder
 ```
 
 用 `Space` 选中一个或多个目标，`Enter` 确认。非交互终端默认 ZCode + Claude Code；
-Qoder 需交互勾选，或脚本化使用 `--targets`：
+Qoder 需在菜单中显式勾选。
 
 > **Qoder 国际版 vs 国内版**：安装器自动识别 `~/.qoder`（国际版）与 `~/.qoder-cn`（国内版）；
 > 宿主注入 `QODER_HOME` 时以其为准。若**两个目录并存**且未设 `QODER_HOME`，
@@ -324,10 +378,8 @@ Qoder 需交互勾选，或脚本化使用 `--targets`：
 > （安装与卸载都遵循此规则）。
 
 ```bash
-zcode-expert-system install --targets zcode
-zcode-expert-system install --targets claude-code
-zcode-expert-system install --targets qoder
-zcode-expert-system install --targets zcode,claude-code,qoder
+zcode-expert-system install      # 交互式选择目标
+zcode-expert-system uninstall    # 交互式选择卸载目标
 ```
 
 `--dry-run` 只打印计划动作，不改动磁盘。
@@ -347,8 +399,7 @@ node bin/cli.js uninstall   # 等价于 npx . uninstall
 > 平台专用子命令（`cc-install`、`cc-uninstall`、`qoder-install`、
 > `qoder-uninstall`、`qoder-status`、`version`、`help`）与
 > `npm run cc:install` / `npm run qoder:install` 别名均已移除；
-> 平台选择改在 `install` / `uninstall` 的菜单里完成，脚本化场景用
-> `--targets` / `--zcode --claude-code --qoder`。
+> 平台选择统一在 `install` / `uninstall` 的交互菜单里完成。
 
 各平台部署内容：
 
@@ -459,6 +510,15 @@ Hook/注册信息：
 | 在用技能目录 `skills/zcode-expert-system` | 纯插件副本 → 删除；含用户数据（多余文件 / 原地修改）→ **重命名为** `.bak-<ts>` 保留并打印路径 | 删除 |
 | 技能备份 `skills/*.bak-*` | 纯插件副本删除；含用户数据（多余文件 / 内容不同）保留并打印路径 | 全部删除 |
 | 命令与子代理（`commands/**`、`agents/*.md`） | 覆盖/删除前与安装源比字节；改过的移入 `expert-system/backups/<host>-<kind>-<ts>/` 保留并打印，未改不产生备份 | 连备份区一起删除 |
+| **Qoder 智能体记录**（`main.sqlite.agent_profiles`） | 卸载时按显示名精确归档（`archived_at` + `enabled=0` + `revision+1`），界面列表随即移除；改动前用 `VACUUM INTO` 生成一致性快照到 `expert-system/backups/qoder-db-<ts>/`，并把归档行 ID 记入 `qoder-agent-records.json`；**重装只恢复这些行**（`archived_at=NULL`、`enabled=1`） | 记录仍归档；DB 快照随备份区删除，行 ID 恢复状态保留（重装仍可恢复） |
+
+> Qoder 的智能体列表读数据库记录而非 `agents/*.md`，只删文件会留下「外部已删」
+> 幽灵条目。记录层归档在**任何文件删除之前**执行；数据库锁定、schema 不符、
+> 影响行数不符或**一条都没匹配到**都会中止卸载（`--skip-agent-records` 可显式跳过）。
+> 仅匹配 `definition_source_kind='user'`、owner 为 `qoder`/`qoder-cn` 且名称精确相等的
+> 记录；重装按卸载时记录的**行 ID** 恢复，用户手动归档的专家不会被重新启用。
+> 归档后需**重启 Qoder** 让列表刷新。安装/卸载前请先退出 Qoder：运行中的 Qoder
+> 可能回写数据库，检测到进程会中止（`--skip-agent-records` 可跳过记录层）。
 
 ```bash
 # 只卸载一个宿主 / 全部 / 只看计划
@@ -619,7 +679,7 @@ ZCode/Qoder 走各自安装器）；`ZES_CLAUDE_INSTALL=legacy` 或未检测到 
   缺失 / 数字 / 布尔 / 数组 / 纯空白一律判 `missing_tool_name`，enforce 下**所有工具
   调用**（不只 `Agent`/`Task`/`Workflow`）都会被拒。切 enforce 前必须先用 shadow 跑满
   48 小时，观测 `guard-audit.jsonl` 中 `input_shape` 是否全为 `ok`。
-- **锚点签名（v3.2.8，canonical v2）：签名提高门槛，不是信任边界**。`general-purpose`
+- **锚点签名（v3.2.8，canonical v2/v3）：签名提高门槛，不是信任边界**。`general-purpose`
   只有以下条件同时成立才放行：账本 `progress.md` 首 60 行含 `<!-- plan_id: <12hex> -->`、
   `dispatch.json` 锚点 HMAC-SHA256 验签通过（canonical
   `v2|plan_id|dispatch_id|scale|role|task_hash|issued_at|nonce|project_hash|agent`）、
@@ -628,9 +688,10 @@ ZCode/Qoder 走各自安装器）；`ZES_CLAUDE_INSTALL=legacy` 或未检测到 
   `anchor_project_mismatch`——把别的项目里「合法签名 + 合法账本」整包搬来无效。
   「锚点与账本同一 `.superpowers/sdd` 根」由同根枚举**结构性恒真**，不再算独立防护：
   C5（跨计划/跨项目拼接）的闭合是 `project_hash + plan_id + 同根枚举` 三件套。
-  **v3.2.8 起无 `signature`/`sig_version`、或 `sig_version` 不是 v2 的旧锚点不再放行
-  general-purpose**——这是刻意的（宽限期等于保留一个已知可利用窗口）；重跑 `plan`
-  并把输出的 `ledger.marker` 抄进账本即可恢复。密钥位于
+  **v3.2.8 起无 `signature`/`sig_version`、或 `sig_version` 不是 v2/v3 的旧锚点不再放行
+  general-purpose**；且 v2 锚点虽可验签，但**不再为 general-purpose 降级背书**——降级
+  只认 v3 + 签名内 `degrade_scope=general-purpose`（P1-2/BP-18 收紧）。这是刻意的
+  （宽限期等于保留一个已知可利用窗口）；重跑 `plan` 并把输出的 `ledger.marker` 抄进账本即可恢复。密钥位于
   `~/.<host>/expert-system/guard/guard.key`（可用 `ZES_GUARD_KEY_FILE` 覆盖；用
   `python zcode_dev_workflow.py keygen` 生成，**绝不覆盖已有密钥**）。**同一 OS 账户的
   任何进程都能读这把密钥**，所以签名只是把「写三行 JSON」抬高成「定位密钥 + 复现
@@ -750,6 +811,7 @@ zcode-expert-system/
 │   ├── install-claude-code.js          # Claude Code 部署（预检 + 备份 + 回滚）
 │   ├── cc-uninstall.js                 # Claude Code 卸载
 │   ├── install-qoder.js                # Qoder 用户级部署 / 状态 / 卸载
+│   ├── qoder-agent-records.js          # Qoder 智能体记录归档/恢复（main.sqlite）
 │   ├── workflow_check.py               # 门禁机械核对（+ --self-check）
 │   ├── openspec_engine.py              # OpenSpec change/规格引擎
 │   ├── llm_client.py                   # LLM 调用辅助
@@ -861,4 +923,4 @@ fail-closed 加固，Qoder 安装/卸载）与 qoder-cn（`.qoder-cn`）部署�
 
 ---
 
-**ZCode Expert System v3.2.8** - 让 AI 专家协作更智能 🚀
+**ZCode Expert System v3.3.0** - 让 AI 专家协作更智能 🚀

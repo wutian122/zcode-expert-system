@@ -57,6 +57,11 @@ WORKFLOW_PATH = os.path.join(BASE_DIR, "config", "workflow.json")
 # 守卫的白名单主门。
 
 GUARD_SIG_VERSION = "v2"
+# P1-2（BP-18 收紧）：v3 追加 `degrade_scope` 到 canonical 尾部。只有携带
+# `degrade_scope=general-purpose` 的 v3 锚点才能为 general-purpose 降级背书；
+# 旧 v2 锚点仍可验签（专家派发不受影响），但 **不再** 可用于 general-purpose。
+GUARD_SIG_VERSION_V3 = "v3"
+GUARD_DEGRADE_SCOPE_GP = "general-purpose"
 GUARD_KEY_ENV = "ZES_GUARD_KEY_FILE"
 GUARD_AGENT_PREFIX = "zcode-expert-system:"
 # 与守卫目录探测同序（M5 再统一 C7；此处只读不写）
@@ -173,21 +178,38 @@ def normalize_agent_name(value):
 
 
 def anchor_canonical(plan_id, dispatch_id, scale, role, task, issued_at, nonce,
-                     project_hash, agent):
-    return "|".join([
-        GUARD_SIG_VERSION, plan_id, dispatch_id, scale, role,
+                     project_hash, agent, degrade_scope=None,
+                     sig_version=None):
+    """canonical 串：v2 前缀字段顺序不动；v3 在**尾部**追加 degrade_scope。
+
+    与 Node `anchorCanonical` 逐字节互通：v2 锚点验签时 version 段为 'v2'，
+    v3 为 'v3' 且末尾多一段 degrade_scope（缺失按空串）。
+    """
+    version = sig_version or GUARD_SIG_VERSION
+    parts = [
+        version, plan_id, dispatch_id, scale, role,
         anchor_task_hash(task), issued_at, nonce, project_hash, agent,
-    ])
+    ]
+    if version == GUARD_SIG_VERSION_V3:
+        parts.append(degrade_scope or "")
+    return "|".join(parts)
 
 
 def sign_anchor_payload(payload, key):
     """就地补 sig_version/key_id/signature（用 payload 现有 issued_at/nonce/
-    project_hash/agent）。"""
+    project_hash/agent）。
+
+    payload 含非空 `degrade_scope` 时按 v3 签名（canonical 尾部追加该字段），
+    否则维持 v2——保证旧锚点格式与既有消费方完全兼容。
+    """
+    scope = payload.get("degrade_scope")
+    version = GUARD_SIG_VERSION_V3 if scope else GUARD_SIG_VERSION
     msg = anchor_canonical(
         payload["plan_id"], payload["dispatch_id"], payload["scale"],
         payload["role"], payload["task"], payload["issued_at"],
-        payload["nonce"], payload["project_hash"], payload["agent"])
-    payload["sig_version"] = GUARD_SIG_VERSION
+        payload["nonce"], payload["project_hash"], payload["agent"],
+        degrade_scope=scope, sig_version=version)
+    payload["sig_version"] = version
     payload["key_id"] = hashlib.sha256(key).hexdigest()[:8]
     payload["signature"] = hmac.new(
         key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -1111,17 +1133,26 @@ def classify_scale(task_description, file_count=None):
 
     # --- 4. 中任务 / 轻量 ---
     if file_count is not None:
+        # P3-1：fallback=write_signal 时展示命中的写信号词，便于事后回溯
+        # 「这条结论是谁批的」；不改变判定结果。疑问分支不加（措辞契约）。
+        write_hint = ("；观测到写信号（%s），意图未确认" % "、".join(write_hits[:5])
+                      if write_hits else "")
         if file_count <= scales["light"]["max_files"]:
-            reasons.append("文件数 %d ≤ %d，且无架构级信号" % (file_count, scales["light"]["max_files"]))
+            reasons.append("文件数 %d ≤ %d，且无架构级信号%s" % (
+                file_count, scales["light"]["max_files"], write_hint))
             return _build("light", scales, wf, reasons, fallback="write_signal")
-        reasons.append("文件数 %d 落在 %d-%d 区间" % (
-            file_count, scales["medium"]["min_files"], scales["medium"]["max_files"]))
+        reasons.append("文件数 %d 落在 %d-%d 区间%s" % (
+            file_count, scales["medium"]["min_files"],
+            scales["medium"]["max_files"], write_hint))
         return _build("medium", scales, wf, reasons, fallback="write_signal")
 
     # 无文件数：按描述中的多模块信号推断
     multi = [s for s in ("模块", "前端", "后端", "数据库", "接口", "服务", "组件") if s in text]
     if len(multi) >= 2:
-        reasons.append("描述涉及多模块（%s），无文件数时保守判为中任务" % "、".join(multi[:4]))
+        reasons.append("描述涉及多模块（%s），无文件数时保守判为中任务%s" % (
+            "、".join(multi[:4]),
+            "；观测到写信号（%s），意图未确认" % "、".join(write_hits[:5])
+            if write_hits else ""))
         return _build("medium", scales, wf, reasons, fallback="write_signal")
 
     # P1-1（修复轮 2）：疑问 + 写信号共现时的措辞必须中性。
@@ -1135,7 +1166,9 @@ def classify_scale(task_description, file_count=None):
             % "、".join(question_hits[:3]))
     else:
         reasons.append(
-            "未提供文件数且未命中多模块信号，按轻量处理（保守起点，可升级不可降级）")
+            "未提供文件数且未命中多模块信号，按轻量处理（保守起点，可升级不可降级）%s"
+            % ("；观测到写信号（%s），意图未确认" % "、".join(write_hits[:5])
+               if write_hits else ""))
     return _build("light", scales, wf, reasons, fallback="write_signal")
 
 
@@ -1513,6 +1546,11 @@ def _write_dispatch_artifact(plan, role="analyst", dispatch=None, root=None):
         # 再按 canonical 顺序算 HMAC（顺序固定，两侧实现都不得重排）。
         payload["issued_at"] = _utc_iso_now()
         payload["nonce"] = secrets.token_hex(16)
+        # P1-2（BP-18）：light/readonly 规模的锚点额外携带 general-purpose
+        # 降级授权（v3 签名内字段）。守卫 degradeGate 只承认带此字段的锚点，
+        # 旧 v2 锚点（含存量）不再能为 general-purpose 背书——重跑 plan 即恢复。
+        if payload["scale"] in ("readonly", "light"):
+            payload["degrade_scope"] = GUARD_DEGRADE_SCOPE_GP
         sign_anchor_payload(payload, key[1])
         sdd_root = os.path.join(project_root, ".superpowers", "sdd")
         ts = datetime.now().strftime("%Y%m%d-%H%M%S%f")
@@ -1656,7 +1694,13 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
         "plan_id": plan_id,
         "marker": "<!-- plan_id: %s -->" % plan_id,
         "where": ".superpowers/sdd/<plan>/progress.md 首 60 行，与 `## Scale` 同批写入",
-        "anchor_sig_version": GUARD_SIG_VERSION,
+        # P1-2：锚点版本随规模走——readonly/light 带 degrade_scope 按 v3 签，
+        # 其余仍 v2。恒写 v2 会让主控/审计读到与实际签名不符的版本。
+        "anchor_sig_version": (
+            GUARD_SIG_VERSION_V3
+            if (scale or {}).get("scale") in ("readonly", "light")
+            else GUARD_SIG_VERSION
+        ),
     }
 
     # 路由异常 → 显式降级三件套（D5/I1）：degraded（_route_domain 已置）
@@ -1730,9 +1774,11 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
                 "action": "blocked_low_confidence",
                 "note": "只读任务分类置信度 %.3f 低于阈值 %s 且语义精判未完成："
                         "分类本身不可靠，不按词元兜底专家（当前建议 %s）派 analyst。"
-                        "请向老板澄清任务领域，或复核 domain.top_candidates[].score_detail "
-                        "后用 zcode_expert_system.build_dispatch_for_expert(专家名, 任务) "
-                        "指定专家后重跑。"
+                        "复核 domain.top_candidates[].score_detail 后按白名单直派："
+                        "zcode_expert_system.build_dispatch_for_expert(专家名, 任务) "
+                        "取返回的 subagent_type 派发（守卫按 whitelist allow）。"
+                        "注意：改判后重跑 plan 不会产锚点（plan 无专家覆盖入参，"
+                        "路由结果不变），本条按「无锚点直派」处理并在会话中说明。"
                         % (domain.get("confidence") or 0,
                            LOW_CONFIDENCE_THRESHOLD,
                            expert_name),
@@ -1740,7 +1786,8 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
             plan.setdefault("blocking", (
                 "只读任务低置信度阻断（P2）：分类置信度 %.3f < %s 且语义精判未完成，"
                 "词元兜底专家「%s」与任务语义可能无关，不得直接派发。"
-                "须向老板澄清领域，或用 build_dispatch_for_expert(专家名, 任务) 指定后重跑。%s"
+                "合规路径：①向老板澄清领域后重跑；②复核 score_detail 后按白名单直派"
+                "（build_dispatch_for_expert 取 subagent_type，无锚点，需在会话中说明）。%s"
                 % (domain.get("confidence") or 0, LOW_CONFIDENCE_THRESHOLD,
                    expert_name, weak_single_suffix)
             ))
@@ -2161,6 +2208,19 @@ def _main(argv):
                     "，语义精判待复核"
                     if domain.get("semantic_selection_required") else "",
                 ))
+                # P2-1：候选判平/路由告警必须在**文本**形态可见。conf=1.0 且
+                # 多个候选并列时，只打印 top1 会让主控把「声明序靠前」当成
+                # 「唯一结论」直接派发。判据复用 domain 已有字段（不新增
+                # conf<0.5 内联判断，避免第四份判据漂移）。
+                cands = domain.get("top_candidates") or []
+                if domain.get("score_tied") and len(cands) > 1:
+                    top = "、".join(
+                        "%s(%.4f)" % (c.get("name"), c.get("score") or 0)
+                        for c in cands[:3])
+                    print("  ⚠️ 候选判平（score_tied）：%s" % top)
+                warn = (domain.get("routing_warning") or "").strip()
+                if warn:
+                    print("  ⚠️ 路由告警：%s" % warn.splitlines()[0][:220])
                 # N-07：conf=0 且无专家时显式提示，对齐 build_dispatch_plan
                 # 的 blocking 两档文案——否则主控只能从「领域专家：无」自行推断。
                 if not domain.get("expert_name") and not (domain.get("confidence") or 0):

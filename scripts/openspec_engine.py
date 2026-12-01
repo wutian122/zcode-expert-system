@@ -565,14 +565,22 @@ def cmd_archive_change(args) -> int:
         print(f"error: archive move failed: {exc}", file=sys.stderr)
         return 1
 
-    # 移动成功：清理备份（成功才清）
-    shutil.rmtree(str(backup_dir))
+    # 移动成功：清理备份（成功才清）。清理失败**不**改归档结论——归档已生效，
+    # 误报失败会让调用方重试并撞 "target already exists"（P3-4 相邻缺口）。
+    warnings = []
+    try:
+        shutil.rmtree(str(backup_dir))
+    except OSError as exc:
+        warnings.append("backup cleanup failed: %s" % exc)
 
-    print(json.dumps({
+    out = {
         "change": args.name,
         "archived": True,
         "target": str(target),
-    }, ensure_ascii=False, indent=2))
+    }
+    if warnings:
+        out["warnings"] = warnings
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 

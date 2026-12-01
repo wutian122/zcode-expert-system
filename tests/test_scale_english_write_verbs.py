@@ -189,3 +189,18 @@ def test_inflected_verbs_keep_word_boundary():
     assert wf._word_hit("adding", "padding left 8px") is False
     assert wf._word_hit("merged", "unmerged branches") is False
     assert wf._word_hit("updated", "updated the config") is True
+
+
+def test_add_on_hits_add_but_scale_stays_light():
+    """锁定 `add-on` 行为（设计内）：连字符是词边界，`add` 命中 add-on。
+
+    2026-12-01 复核结论：`_ASCII_WORD_CHARS` 不含 `-`，故 `add-on` 中的
+    `add` 被当作独立词命中 write_signal；结果仍为 light（保守方向，无安全
+    影响）。测试包原文「add 不命中 add-on」与实现相反，已修正。若后人要改
+    词边界（把 `-` 视为词内字符），本用例会先红，必须同时评估
+    `regression-test`/`prefix`/`fixture` 等既有边界。
+    """
+    assert wf._word_hit("add", "address the add-on config") is True
+    assert wf._word_hit("add", "the address field") is False
+    assert "add" in wf._write_hits("address the add-on config")
+    assert wf.classify_scale("address the add-on config")["scale"] == "light"
