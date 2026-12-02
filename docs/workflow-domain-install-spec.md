@@ -1,5 +1,13 @@
 # zcode-expert-system 按领域分开安装 × 路由/语义精判 × 工作流适配 规格 v1
 
+> **实施状态：v3.3.2 已实施（commit 1d635bd，2026-12-02）**。本文档为 S2 规格规划产物，
+> 已按 v3.3.2 落地：两层多选菜单（宿主 → 32 领域）、`installed-domains.json` 注册表、
+> 未装领域硬阻断（策略乙：`domain_not_installed` + `installed_fallback` 封顶 0.45 +
+> `routing_warning` 中文名 + `build_dispatch_for_expert` 未装专家 `ValueError` + 守卫白名单
+> 收窄 + 审计 `reason_code=domain_not_installed`）、`workflow_domains.applies_to` 仅 6 域
+> 适配（W11/W12）、版本 3.3.2（13 处同步）、硬编码数字动态化。本文档保留原始规格内容作为
+> 设计依据；实施细节以代码与 `workflow.json`/`config/*` 为准。
+>
 > 阶段：S2 规格规划（OpenSpec 规格）。本文件是本变更的**唯一新增规格文件**，S3 计划必须逐条引用本文档的规格编号（如 `§2.4-Z双写`）落任务。
 > 项目：`E:/zcode-expert-system - qcoder`（npm 包 `zcode-expert-system@3.3.1`，见 `package.json:3`）。
 > 硬约束：本阶段**只允许新增本文件**，不得修改任何现有文件；本文档所有结论均以现有代码事实（`文件:行号`）为依据，不臆造系统行为。

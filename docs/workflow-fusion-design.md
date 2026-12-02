@@ -4,6 +4,12 @@
 > v3.2.8 注记：安装/卸载/doctor 口径已与本设计对齐（三宿主统一入口、
 > 默认保留 `guard.key`/`mode.default`/审计、`--purge` 全清），见 `README_CN.md`
 > 「卸载清理矩阵」；本文其余设计内容不变。
+> v3.3.2 注记（2026-12-02，commit 1d635bd）：引入「按领域分开安装 × 路由语义精判 ×
+> 工作流仅 6 领域适配」三项变更——安装器两层多选菜单（宿主 → 32 领域中文多选）、
+> `installed-domains.json` 注册表（缺失=全量兼容）、未安装领域硬阻断（策略乙，
+> `domain_not_installed` + `installed_fallback` 封顶 0.45 + `routing_warning` 中文名 +
+> `build_dispatch_for_expert` 未装专家 `ValueError` + 守卫白名单收窄 + 审计 reason_code）、
+> `workflow_domains.applies_to` 仅 6 域适配九阶段（W11/W12）。详见第十二节。
 > 适用范围：ZCode / Claude Code / Qoder Desktop。安装目录、命令命名与子代理派发名由宿主适配层处理；
 > 本文只描述三平台共用的两轴路由、九阶段门禁与证据体系。
 > 本文是九阶段工作流与门禁体系的**书面依据**（`SKILL.md` 与 `config/workflow.json` 引用它）。
@@ -191,6 +197,49 @@ readonly 派 **analyst**（领域专家只读分析，四段式输出），不�
 执法锚：`workflow_check` 的 S0.DOMAIN 检查项（A 案，按账本 Triage 域路由两行判定）。
 
 ---
+
+## 第 8.5 节 按领域分开安装与工作流仅 6 领域适配（W11/W12 裁定）
+
+v3.3.2 将原「一次性全量安装全部专家 / 全量领域」改造为「按领域分开安装」，
+并让四条链路感知「某领域是否已安装」：
+
+### 1. 安装侧：两层菜单 + 注册表
+第一层选宿主（ZCode / Claude Code / Qoder）；第二层按 `config/categories.json` 的
+32 领域中文多选，`a` 全选/反选，Enter 至少选一个；非 TTY 回退全选 32 域，
+内部 `--domains=slug1,slug2` 参数驱动脚本化安装。每宿主独立维护
+`<hostHome>/expert-system/installed-domains.json`，缺失/损坏视为全量兼容（向后兼容
+老全量用户）。安装时按领域过滤部署 agent（ZCode 插件缓存 + 用户级 `agents/` 双侧过滤、
+Claude 市场目录过滤、Qoder agents + `agent_profiles` sqlite 过滤、`copyDir` 跳过
+技能目录 `agents/` 副本）；`categories.json` 本身仍全量 32 类（不裁剪）。
+
+### 2. 路由侧：策略乙（未装领域硬阻断）
+分类层不动 `KEYWORD_MAP`（仍按 32 类全量计算），汇总层新增
+`domain_not_installed` / `not_installed_category`；已装类内重算（`installed_fallback`），
+无论重算是否成功最终 `confidence = min(confidence, 0.45)`（硬封顶）。
+`routing_warning` 追加真实领域中文名 + 建议安装；`build_dispatch_for_expert` 对未装专家
+抛 `ValueError`（建议名单仅列已装专家）；守卫白名单减去未装领域的 manager +
+expert_ids，审计记录 `reason_code=domain_not_installed`；禁止 `business-support` 兜底。
+
+### 3. 工作流侧：仅 6 域适配（W11/W12）
+`config/workflow.json` 新增 `workflow_domains.applies_to` 作为单一声明源，
+恰 6 域：`frontend-client`、`backend-architecture`、`data-testing`、`engineering-quality`、
+`design-creative`、`game-dev`。其余 26 域为非工作流域，不走九阶段、不产账本
+`plan_id`/不写 `dispatch.json` 锚点、不派 reviewer、不强制 `reviewer_independence`；
+仅保留域路由、语义精判、低置信阻断、守卫白名单、readonly 走 analyst 主门
+（不降级 general-purpose，fail-closed）。注册表缺失（全量兼容）时 `applies_to` 仍只 6 域——
+「已安装」≠「适配」。
+
+**W11**（`config/workflow.json` `conflict_rulings`）：工作流只对 6 适配域生效；非工作流域走
+只读 analyst 主门，不产九阶段锚点/不派 reviewer。
+**W12**：未安装领域硬阻断（策略乙）：`domain_not_installed=true` → confidence 封顶 0.45，
+禁止 `business-support` 兜底；`build_dispatch_for_expert` 对未装专家抛 `ValueError`；
+守卫白名单减去未装领域 agent（`reason_code=domain_not_installed`）。
+
+“已安装领域”未必「适配工作流」——已装但不在 `applies_to` 的领域（26 域中的任意一个）
+只走只读分析，不进入九阶段。
+
+---
+
 
 ## 八、被推翻或收窄的设计（留档以免重犯）
 

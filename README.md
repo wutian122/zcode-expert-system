@@ -268,6 +268,31 @@ Qoder
 Use `Space` to select one or more targets, then `Enter`. Non-interactive
 terminals default to ZCode + Claude Code; select Qoder in the menu.
 
+A second menu then lets you pick **which domains to install** (per-domain
+install, v3.3.2). The full registry ships all 32 categories; the menu
+pre-checks the domains already recorded in the per-host registry
+(`<hostHome>/expert-system/installed-domains.json`), so upgrades are
+incremental — add or remove domains without a silent full overwrite.
+`Space` toggles, `a` selects/clears all, `Enter` confirms (at least one
+domain required). A missing/corrupt registry is treated as "full install"
+for backward compatibility, and non-interactive terminals fall back to all
+32 domains. An internal `--domains=slug1,slug2` parameter (not part of the
+public CLI surface) drives scripted installs.
+
+> **Uninstalled-domain hard block (strategy B).** Routing never falls back
+> to `business-support` for a domain you did not install: the task reports
+> `domain_not_installed=true`, confidence is capped at 0.45, and
+> `build_dispatch_for_expert` raises `ValueError` for an uninstalled
+> specialist. Install the domain or route to an installed specialist.
+
+> **Workflow applies to 6 domains only (W11).** The nine-stage workflow
+> (ledger anchors, reviewer independence) runs only for
+> `workflow_domains.applies_to` — frontend-client / backend-architecture /
+> data-testing / engineering-quality / design-creative / game-dev. The other
+> 26 domains keep domain routing, semantic selection and low-confidence
+> blocking, but do not enter the nine stages (readonly tasks go to the
+> analyst allow-list, never downgraded to general-purpose).
+
 > **Qoder international vs. Qoder CN.** The installer auto-detects `~/.qoder`
 > (international) and `~/.qoder-cn` (CN). `QODER_HOME` takes precedence when the
 > host injects it. If **both** directories exist and `QODER_HOME` is unset, the
@@ -303,8 +328,8 @@ Host deployment:
 
 | Host | What is installed |
 |---|---|
-| ZCode | plugin cache + skill (`~/.zcode/skills/zcode-expert-system`) + commands + hooks + 363 agents + plugin registration + icon marketplace |
-| Claude Code | local marketplace `zcode-local` → `claude plugin install` + 363 agents (plugin root `agents/`) |
+| ZCode | plugin cache + skill (`~/.zcode/skills/zcode-expert-system`) + commands + hooks + domain-filtered agents (per installed domain) + plugin registration + icon marketplace |
+| Claude Code | local marketplace `zcode-local` → `claude plugin install` + domain-filtered agents (plugin root `agents/`) |
 | Qoder Desktop | user-level `~/.qoder/skills`, `~/.qoder/commands/wf`, `~/.qoder/agents`, merged `UserPromptSubmit` + `PreToolUse` hooks in `~/.qoder/settings.json` |
 
 Each host deployment carries the full runtime set — `scripts/workflow_check.py`
@@ -337,8 +362,8 @@ but absent from `settings.json.enabledPlugins`: you get a non-zero exit with the
 hint to enable it via `/plugin` (or `/reload-plugins`) instead of a success banner.
 The preflight also rejects `.claude-plugin/plugin.json` when it declares an
 `agents` field: Claude Code requires that field to be a single `.md` path, and a
-directory declaration makes the whole plugin fail to load; the 363 agents are
-registered by convention-based scanning of `agents/`.
+directory declaration makes the whole plugin fail to load; the domain-filtered
+agents are registered by convention-based scanning of `agents/`.
 
 Restart the selected host after installation (the Agent list is loaded at session start).
 

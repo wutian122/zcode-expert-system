@@ -393,7 +393,7 @@ out = build_dispatch_for_expert("后端架构师", "实现用户登录接口")
 - `subagent_type` 用**专家中文显示名**（专家 md 的 `name:` 字段），不是文件 id
 - 优先派 1 位；需多专家协作时逐个派发，主控汇总
 - 若某专家名不在会话子代理清单 → 回退为「读取该专家提示词后代入人格执行」
-- **32 位总经理同样可派发**，用 **slug** `manager-<分类>`（如 `manager-backend-architecture`），
+- **各领域总经理同样可派发**，用 **slug** `manager-<分类>`（如 `manager-backend-architecture`），
   用于本领域多专家协同的复杂任务。**总经理用 slug、专家用中文显示名**——
   各平台安装链写入总经理部署文件的 `name:` 是 slug，写中文名会找不到代理。
 
@@ -422,9 +422,9 @@ python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/z
 |---|---|
 | `config/workflow.json` | **唯一声明源**：阶段/门禁/状态机/证据级/裁剪矩阵 |
 | `config/categories.json` | 32 大类 + 专家映射 |
-| `config/experts.json` | 331 位专家元数据 |
-| `agents/manager-*.md` | 32 个领域总经理 |
-| `agents/expert-*.md` | 331 位专家提示词 |
+| `config/experts.json` | 专家元数据（运行时按 `config/experts.json` 实际计数） |
+| `agents/manager-*.md` | 领域总经理（按 `config/categories.json` 实际计数） |
+| `agents/expert-*.md` | 专家提示词（运行时按 `config/experts.json` 实际计数） |
 | `zcode_expert_system.py` | 域轴路由 |
 | `zcode_dev_workflow.py` | 规模轴分诊 + 状态机 + 派发计划 |
 | `scripts/workflow_check.py` | 机械核对（无自觉依赖） |

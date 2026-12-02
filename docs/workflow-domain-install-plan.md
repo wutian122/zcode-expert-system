@@ -1,5 +1,14 @@
 # zcode-expert-system 按领域分开安装 实施计划 v1
 
+> **实施状态：v3.3.2 已实施（commit 1d635bd，2026-12-02）**。本 S3 实施计划已落地，
+> 36 个任务全部完成：注册表（`installed-domains.json`）、安装器两层菜单、`--domains`
+> 内部参数、按领域过滤部署、双清单同步、跨宿主升级清理、路由策略乙
+> （`domain_not_installed` + `installed_fallback` 封顶 0.45 + `routing_warning` 中文名 +
+> 未装专家 `ValueError`）、guard 白名单收窄与审计 `reason_code`、`workflow_domains.applies_to`
+> 仅 6 域适配（W11/W12）、硬编码数字动态化、版本 3.3.2（13 处同步）。本文档保留原始计划
+> 内容作为任务依据；实施结果以代码与测试（`tests/test_installed_domains*.py`、
+> `tests/test_domain_not_installed.py`、`tests/test_workflow_applicable.py` 等）为准。
+>
 > 阶段：S3 实施计划。本文件是 S3 阶段的**唯一新增交付物**，以规格 `docs/workflow-domain-install-spec.md`（下称「规格」）的章节编号为任务粒度来源，逐条落 Task。
 > 项目：`E:/zcode-expert-system - qcoder`（npm 包 `zcode-expert-system@3.3.1`，见 `package.json:3`）。
 > 硬约束：本阶段只允许新增本文件，不得修改任何现有文件；所有 file:line 引用均以当前仓库实测为准（S2 规格成文后未改动源码，行号一致）。

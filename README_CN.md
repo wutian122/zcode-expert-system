@@ -270,6 +270,21 @@ Qoder
 用 `Space` 选中一个或多个目标，`Enter` 确认。非交互终端默认 ZCode + Claude Code；
 Qoder 需在菜单中显式勾选。
 
+随后会弹出**第二层「按领域分开安装」菜单**（v3.3.2）：完整注册表随仓库发布 32 个一级大类，
+菜单按各宿主已装注册表（`<hostHome>/expert-system/installed-domains.json`）预勾选已装领域，
+老用户升级即增量安装（可增减，不做静默全量覆盖）。`Space` 切换、`a` 全选/反选、`Enter` 确认
+（至少选一个领域）；注册表缺失/损坏按「全量安装」向后兼容，非交互终端回退全选 32 领域。
+内部 `--domains=slug1,slug2` 参数（不对外文档化）供脚本化安装使用。
+
+> **未装领域硬阻断（策略乙）**：路由绝不对未安装领域用 `business-support` 兜底——
+> 任务返回 `domain_not_installed=true`、confidence 封顶 0.45，`build_dispatch_for_expert`
+> 对未装专家抛 `ValueError`。请先安装该领域，或改派已装领域专家。
+
+> **工作流仅 6 域适配（W11）**：九阶段工作流（账本锚点、审查独立性）只对
+> `workflow_domains.applies_to` 的 6 个领域生效——前端与客户端 / 后端与架构 / 数据与测试 /
+> 工程效能与质量 / 设计与创意 / 游戏开发。其余 26 域保留域路由、语义精判与低置信阻断，
+> 但不进九阶段（只读任务走 analyst 白名单，绝不降级 general-purpose）。
+
 > **Qoder 国际版 vs 国内版**：安装器自动识别 `~/.qoder`（国际版）与 `~/.qoder-cn`（国内版）；
 > 宿主注入 `QODER_HOME` 时以其为准。若**两个目录并存**且未设 `QODER_HOME`，
 > 默认优先国际版 `~/.qoder`；要操作国内版，请设 `QODER_HOME=~/.qoder-cn`
@@ -303,8 +318,8 @@ node bin/cli.js uninstall   # 等价于 npx . uninstall
 
 | 宿主 | 安装内容 |
 |---|---|
-| ZCode | 插件缓存 + 技能（`~/.zcode/skills/zcode-expert-system`）+ 命令 + hooks + 363 个 Agent + 插件注册 + 图标 marketplace |
-| Claude Code | 本地 marketplace `zcode-local` → `claude plugin install` + 363 个 Agent（插件根 `agents/`） |
+| ZCode | 插件缓存 + 技能（`~/.zcode/skills/zcode-expert-system`）+ 命令 + hooks + 按领域安装的 Agent + 插件注册 + 图标 marketplace |
+| Claude Code | 本地 marketplace `zcode-local` → `claude plugin install` + 按领域安装的 Agent（插件根 `agents/`） |
 | Qoder Desktop | 用户级 `~/.qoder/skills`、`~/.qoder/commands/wf`、`~/.qoder/agents`，并合并 `~/.qoder/settings.json` 的 `UserPromptSubmit` 与 `PreToolUse` Hook |
 
 三平台部署都带齐同一套运行时组件：`scripts/workflow_check.py`（机械门禁核对，
@@ -330,7 +345,7 @@ Qoder 额外合并 `UserPromptSubmit` 与 `PreToolUse` 派发守卫 Hook。
 `settings.json.enabledPlugins` 无本条时非零退出，并提示先用 `/plugin` 启用
 （或 `/reload-plugins` 后重试），而不是打印成功横幅。预检还会拒绝
 `.claude-plugin/plugin.json` 的 `agents` 字段：Claude Code 要求该字段必须是
-单个 `.md` 路径，目录声明会让整个插件加载失败；363 个专家靠 `agents/`
+单个 `.md` 路径，目录声明会让整个插件加载失败；按领域安装的专家靠 `agents/`
 目录的约定式扫描注册。
 
 安装后重启所选宿主（Agent 清单在会话启动时加载）。
