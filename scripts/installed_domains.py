@@ -4,7 +4,7 @@
 
 注册表格式（`~/.＜host实际目录＞/expert-system/installed-domains.json`）：
 
-    {"version":"3.3.1","host":"zcode",
+    {"version":"3.4.0","host":"zcode",
      "domains":["frontend-client",...],"updatedAt":"..."}
 
 设计要点：
