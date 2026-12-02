@@ -91,7 +91,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 
 const HOOK_DIR = dirname(fileURLToPath(import.meta.url));
-const GUARD_VERSION = '3.3.2';
+const GUARD_VERSION = '3.4.0';
 const AUDIT_FILE = 'guard-audit.jsonl';
 // 审计可用性（plan v2 §5.2）：连续失败 N=3 才断路器 —— N=2 易被单次瞬时
 // 错误（杀软锁文件/并发 rm）误 deny；N=5 又允许一次批量派发丢掉不可追责记录。

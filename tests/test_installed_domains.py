@@ -240,7 +240,7 @@ def test_write_installed_domains_roundtrip(sandbox):
     # 注册表文件格式校验：version/host/domains/updatedAt 四字段
     path = Path(installed_domains.installed_registry_path("zcode"))
     payload = json.loads(path.read_text(encoding="utf-8"))
-    assert payload["version"] == "3.3.2"
+    assert payload["version"] == "3.4.0"
     assert payload["host"] == "zcode"
     assert payload["domains"] == domains
     assert isinstance(payload["updatedAt"], str) and payload["updatedAt"]
@@ -274,11 +274,11 @@ def test_write_installed_domains_unknown_host_skips(sandbox, capsys):
 
 
 def test_write_installed_domains_default_version(sandbox):
-    """默认 version 参数为 3.3.2。"""
+    """默认 version 参数为 3.4.0。"""
     installed_domains.write_installed_domains(["hr"], host="zcode")
     path = Path(installed_domains.installed_registry_path("zcode"))
     payload = json.loads(path.read_text(encoding="utf-8"))
-    assert payload["version"] == "3.3.2"
+    assert payload["version"] == "3.4.0"
 
 
 # ---------------------------------------------------------------------------
@@ -338,7 +338,7 @@ _NODE_WRITE_SNIPPET = (
     "const hosts = JSON.parse(process.env.NW_HOSTS || '[]');"
     "hosts.forEach(function (h) {"
     "  mod.writeInstalledDomains("
-    "    JSON.parse(process.env['NW_DOMS_' + h]), h, process.env.NW_VERSION || '3.3.2');"
+    "    JSON.parse(process.env['NW_DOMS_' + h]), h, process.env.NW_VERSION || '3.4.0');"
     "});"
     "process.stdout.write('ok');"
 )

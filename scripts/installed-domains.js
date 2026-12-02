@@ -92,10 +92,10 @@ function loadInstalledDomains(host) {
  *
  * @param {string[]} domains 领域 slug 列表（去重保序）。
  * @param {string} host    宿主 id（zcode / claude-code / qoder）。
- * @param {string} [version='3.3.2'] 注册表版本号。
+ * @param {string} [version='3.4.0'] 注册表版本号。
  * @returns {boolean} 写入成功返回 true；host 非法 / 写入失败返回 false（不抛）。
  */
-function writeInstalledDomains(domains, host, version = '3.3.2') {
+function writeInstalledDomains(domains, host, version = '3.4.0') {
   let target;
   try {
     target = installedRegistryPath(host);
