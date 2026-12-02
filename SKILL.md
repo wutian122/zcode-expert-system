@@ -1,10 +1,10 @@
 ---
 name: zcode-expert-system
-description: Use when a task spans design, development, security, marketing, testing, research, finance, legal, healthcare or any other professional domain and needs routing to a specialist, or when the task is a software engineering task that needs a disciplined workflow (requirements → spec → plan → TDD → review → delivery). 331 experts in 32 top-level categories with two-axis routing (scale → workflow stages, domain → expert), nine-stage dev workflow with gates and evidence. Also use when the user says 专家 / 会诊 / 多专家 / 专业分析 / 任务路由 / 任务分解 / 工作流 / 研发流程.
-version: "3.3.1"
+description: Use when a task spans design, development, security, marketing, testing, research, finance, legal, healthcare or any other professional domain and needs routing to a specialist, or when the task is a software engineering task that needs a disciplined workflow (requirements → spec → plan → TDD → review → delivery). Specialists in domain categories (installed per domain) with two-axis routing (scale → workflow stages, domain → expert), nine-stage dev workflow with gates and evidence. Also use when the user says 专家 / 会诊 / 多专家 / 专业分析 / 任务路由 / 任务分解 / 工作流 / 研发流程.
+version: "3.3.2"
 ---
 
-# ZCode Expert System v3.3.1
+# ZCode Expert System v3.3.2
 
 **运行平台**：ZCode / Claude Code / Qoder Desktop。宿主只影响安装目录与派发名格式，
 两轴路由、九阶段门禁证据链与 `/wf:*` 命令协议完全一致。
@@ -14,7 +14,7 @@ version: "3.3.1"
 | 轴 | 回答 | 实现 |
 |---|---|---|
 | **规模轴** | 走不走流程、走多长 | `zcode_dev_workflow.py` → 只读/轻量/中/大/Bug 五类，决定九阶段裁剪 |
-| **域轴** | 派哪一位专家 | `zcode_expert_system.py` → 32 类 → 331 专家 |
+| **域轴** | 派哪一位专家 | `zcode_expert_system.py` → 领域大类 → 专家（按领域安装） |
 
 **先规模后域**：规模决定阶段裁剪，域决定 `subagent_type`。
 
@@ -50,6 +50,10 @@ r["top_candidates"][0]["score_detail"]
 **这是模型的职责，不是 Python 的。** 只有模型能判断「登录取数接口」该给后端架构师
 还是飞书集成专家——靠「描述里出现过哪两个字」永远判不准。
 
+**复核范围 = 已安装领域**：`zcode_expert_system` 返回 `domain_not_installed=true` 时，
+该领域未安装（confidence 已封顶 0.45），**先建议安装该领域**，不得用兜底候选硬派；
+须改用已装领域专家（`build_dispatch_for_expert` 对未装专家抛 `ValueError`）。
+
 ### 低置信度处置（第 4 步后必查）
 
 `zcode_expert_system(task)` 返回 `confidence` / `confidence_detail` / `alternatives` / `routing_warning`：
@@ -62,12 +66,13 @@ r["top_candidates"][0]["score_detail"]
 | < 0.5 | 证据不足/并列/单弱词 | **阻断派发**，plan 含 `blocking` + `clarify_options`；先澄清领域 |
 | `confidence_detail.margin < 0.15` | top1/top2 差距过小 | 按低置信度处理 |
 | = 0.0 | 无信号，落默认 `business-support` | **必须澄清**，禁止拿 `business-support` 专家硬套 |
+| `domain_not_installed=true` | 领域未装 | 阻断，先安装或改派已装专家 |
 
 `selected_expert` 为 `None` 时**不得自行挑第一个候选**——那等于绕过相关性判断。按 `routing_warning` 向老板澄清后再派。
 
 **高置信度只要求复核，不再同时置 blocking**：`blocking` 与派发行并存是旧契约的自相矛盾。低置信度必须 `blocking` 且不产出 analyst/implementer/reviewer 派发行。
 
-**所有任务（含只读与机械任务）都必须完成两轴分诊，不得跳过域路由**（W10）。只读任务派 **analyst**（领域专家）只读分析，不得由主控凭通识自行分析；机械任务一旦需要领域解释或决策，必须升级为派专家。**复核/审查任何产出（含主控自己的产出）属于领域判断，必须派独立专家（实施者≠审查者），不得以「机械核对」名义自审。**
+**所有任务（含只读与机械任务）都必须完成两轴分诊，不得跳过域路由**（W10）。只读任务派 **analyst**（领域专家）只读分析，不得由主控凭通识自行分析；机械任务一旦需要领域解释或决策，必须升级为派专家。**复核/审查任何产出（含主控自己的产出）属于领域判断，必须派独立专家（实施者≠审查者），不得以「机械核对」名义自审。**非工作流域（非 6 适配域）readonly 任务不得降级 general-purpose（fail-closed），只能派白名单专家（analyst）或阻断，不得因不进九阶段而降级 general-purpose。**
 
 判据：`config/workflow.json` 是唯一声明源。阶段、门禁、产物、证据级只在那里声明一次，本文件与 `scripts/workflow_check.py` 都从它读取，不得各自手写。
 
@@ -140,7 +145,7 @@ r["top_candidates"][0]["score_detail"]
 
 ## 四、角色 × 专家 二维派发
 
-工作流四角色是**职责**，331 专家是**领域能力**，正交组合：
+工作流四角色是**职责**，专家是**领域能力**，正交组合：
 
 ```python
 Agent(
@@ -166,7 +171,7 @@ Agent(
 
 ### Reviewer 独立性（三重保证）
 
-331 专家里只有 1 位「代码审查员」，独立性不能靠"类型多"：
+专家里只有 1 位「代码审查员」，独立性不能靠"类型多"：
 
 1. `type ≠` 不与 Implementer 同专家
 2. `instance ≠` 独立派发、独立上下文
@@ -311,7 +316,7 @@ ZCode 还需手动开启 `hooks.enabled` 并对插件根授信（trust grant）�
 
 ## 九、域路由（既有能力，保留）
 
-### 32 个一级大类
+### 领域大类（按领域安装）
 
 | 大类 | 专家数 | 代表专家 |
 |---|---|---|

@@ -86,9 +86,12 @@ import { join, dirname, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
 
 const HOOK_DIR = dirname(fileURLToPath(import.meta.url));
-const GUARD_VERSION = '3.3.1';
+const GUARD_VERSION = '3.3.2';
 const AUDIT_FILE = 'guard-audit.jsonl';
 // 审计可用性（plan v2 §5.2）：连续失败 N=3 才断路器 —— N=2 易被单次瞬时
 // 错误（杀软锁文件/并发 rm）误 deny；N=5 又允许一次批量派发丢掉不可追责记录。
@@ -322,21 +325,95 @@ function readJson(name) {
   return null;
 }
 
+/** categories.json → { slug: 中文名 }（T-3.3/T-3.6 动态取名，禁止硬编码）。 */
+function catNameMap(categories) {
+  const m = new Map();
+  for (const [slug, v] of Object.entries(categories || {})) {
+    if (v && typeof v === 'object' && typeof v.name === 'string') m.set(slug, v.name);
+  }
+  return m;
+}
+
+/** 同源 `scripts/installed-domains.js` 的 CommonJS 模块（若存在）。不可 require 时返回 null。 */
+let _installedDomainsMod = null;
+function installedDomainsModule() {
+  if (_installedDomainsMod !== null && _installedDomainsMod !== undefined) {
+    return _installedDomainsMod;
+  }
+  const candidates = [
+    join(HOOK_DIR, '..', 'scripts', 'installed-domains.js'),
+    join(HOOK_DIR, '..', 'skills', 'zcode-expert-system', 'scripts', 'installed-domains.js'),
+  ];
+  for (const p of candidates) {
+    try {
+      _installedDomainsMod = require(p);
+      return _installedDomainsMod;
+    } catch {
+      // 换下一个候选路径
+    }
+  }
+  _installedDomainsMod = null;
+  return null;
+}
+
+/** 聚合三宿主已装领域（并集）。
+ * 任一宿主注册表缺失（loadInstalledDomains===null）→ 全量兼容 → 返回 null（不减）。
+ * installed-domains.js 不可 require → 返回 null（fail-open，§3.6.3）。
+ * 返回 Set<slug> 表示已装领域。
+ */
+function loadAllInstalledDomains() {
+  const mod = installedDomainsModule();
+  if (!mod || typeof mod.loadAllInstalledDomains !== 'function') {
+    try {
+      process.stderr.write('[guard] sync_warning: installed-domains.js 不可 require，loadWhitelist 回退全集（不减未装领域）\n');
+    } catch { /* ignore */ }
+    return null;
+  }
+  try {
+    return mod.loadAllInstalledDomains();
+  } catch {
+    return null;
+  }
+}
+
 function loadWhitelist() {
   const experts = readJson('experts.json');
   const categories = readJson('categories.json');
   if (!experts || !categories) return { ok: false, names: new Set() };
   const names = new Set();
+  const domainOf = new Map();   // agent 名 → 领域 slug（T-3.6 反查）
   const list = Array.isArray(experts)
     ? experts : (experts.experts || []);
   for (const e of list) {
-    if (e && typeof e.name === 'string' && e.name.trim()) names.add(e.name.trim());
+    if (e && typeof e.name === 'string' && e.name.trim()) {
+      names.add(e.name.trim());
+      if (typeof e.category === 'string' && e.category) {
+        domainOf.set(e.name.trim(), e.category);
+      }
+    }
   }
-  for (const v of Object.values(categories)) {
+  for (const [slug, v] of Object.entries(categories)) {
     const mgr = v && typeof v === 'object' ? v.manager : '';
-    if (typeof mgr === 'string' && mgr.trim()) names.add(mgr.trim());
+    if (typeof mgr === 'string' && mgr.trim()) {
+      names.add(mgr.trim());
+      domainOf.set(mgr.trim(), slug);
+    }
   }
-  return { ok: true, names };
+
+  // T-3.6（§3.6.1）：全集减去「未装领域的 manager + expert_ids」。
+  // loadAllInstalledDomains() 返回 null = 注册表缺失/不可 require → 全量兼容（不减）。
+  const installed = loadAllInstalledDomains();
+  const uninstalled = new Set();   // 未装领域的 agent 名（供 decide 判 reasonCode）
+  if (installed !== null) {
+    for (const [agent, slug] of domainOf) {
+      if (!installed.has(slug)) {
+        uninstalled.add(agent);
+        names.delete(agent);       // 收窄：未装领域 agent 移出白名单
+      }
+    }
+  }
+  return { ok: true, names, uninstalled, domainOf,
+    catName: catNameMap(categories) };
 }
 
 function normalizeAgent(value) {
@@ -860,6 +937,14 @@ function decide(tool, input, whitelist, cwd) {
     const artifact = findArtifact(cwd, agent);
     return { decision: 'allow', basis: artifact ? 'artifact' : 'whitelist',
       reasonCode: artifact ? 'whitelist_artifact' : 'whitelist', artifact };
+  }
+  // T-3.6（§3.6.2 / M5）：agent 属于未装领域 → reasonCode=domain_not_installed
+  //（区别于 unregistered_subagent）。审计 reason_code 自动透传（recordDecision）。
+  if (whitelist.uninstalled && whitelist.uninstalled.has(agent)) {
+    const slug = whitelist.domainOf ? whitelist.domainOf.get(agent) : '';
+    const cn = (whitelist.catName && whitelist.catName.get(slug)) || slug;
+    return { decision: 'deny', basis: 'whitelist', reasonCode: 'domain_not_installed',
+      reason: `领域「${cn}」未安装，拒绝派发 ${agent}。请先安装该领域。` };
   }
   return { decision: 'deny', basis: 'whitelist', reasonCode: 'unregistered_subagent',
     reason: denyReason(raw, whitelist.names) };

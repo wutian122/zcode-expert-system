@@ -44,6 +44,47 @@ const PURGE = process.argv.includes('--purge');
 const STATUS = process.argv.includes('--status');
 const JSON_OUT = process.argv.includes('--json');
 const SKIP_AGENT_RECORDS = process.argv.includes('--skip-agent-records');
+// P4 逃生开关（T-2.6）：默认技能目录不嵌 agents/ 副本（Qoder CN 0.6.1
+// 实测安全）。仅 --keep-skill-agents 显式启用时恢复嵌入。
+const KEEP_SKILL_AGENTS = process.argv.includes('--keep-skill-agents');
+
+/** T-2.6：解析 --domains（本次要装的领域；null=全量兼容）。 */
+function parseDomainsArg() {
+  const argv = process.argv;
+  let raw = null;
+  for (let i = 2; i < argv.length; i += 1) {
+    if (argv[i].startsWith('--domains=')) {
+      raw = argv[i].slice('--domains='.length);
+    } else if (argv[i] === '--domains' && i + 1 < argv.length) {
+      raw = argv[i + 1];
+      i += 1;
+    }
+  }
+  if (raw === null) return null;
+  let cats = {};
+  try {
+    cats = JSON.parse(
+      fs.readFileSync(path.join(PROJECT_ROOT, 'config', 'categories.json'), 'utf8'));
+  } catch { cats = {}; }
+  const valid = new Set(Object.keys(cats));
+  const list = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  const bad = list.filter((s) => !valid.has(s));
+  if (bad.length) {
+    throw new Error(`未知领域：${bad.join(', ')}（有效 slug：${[...valid].join(', ')}）`);
+  }
+  if (list.length === 0) {
+    throw new Error('--domains 不能为空（用逗号分隔领域 slug）');
+  }
+  return list;
+}
+
+/** T-2.6：本次要部署的领域 slug 列表（null=全量）。 */
+const DOMAINS = (() => {
+  try { return parseDomainsArg(); } catch (err) {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+  }
+})();
 
 function isInside(child, parent) {
   const c = path.resolve(child);
@@ -172,6 +213,28 @@ function copyDir(src, dest, opts = {}) {
       fs.copyFileSync(srcPath, destPath);
     }
   }
+}
+
+/** T-2.6：categories.json 缓存（preflight 动态数量校验 + 领域过滤共用）。 */
+const CATS_CACHE = (() => {
+  try {
+    return JSON.parse(
+      fs.readFileSync(path.join(PROJECT_ROOT, 'config', 'categories.json'), 'utf8'));
+  } catch { return {}; }
+})();
+
+/** T-2.6（§2.4.1/§2.4.4）：按 domains 计算要部署的 agent 文件名集合。
+ *  domains=null（注册表缺失/未指定）→ 全量（返回 null 表示不过滤）。 */
+function selectedAgentFiles(domains) {
+  if (domains === null) return null;
+  const files = new Set();
+  for (const slug of domains) {
+    const def = CATS_CACHE[slug];
+    if (!def) continue;
+    files.add(`${def.manager}.md`);
+    for (const eid of def.expert_ids || []) files.add(`${eid}.md`);
+  }
+  return files;
 }
 
 function parseMarkdown(content) {
@@ -550,7 +613,12 @@ function checkCategoriesProfile(root) {
  */
 function verifyDeployment() {
   if (DRY_RUN) return;
-  const problems = RUNTIME_COMPONENTS
+  // T-2.6（P4）：默认技能目录不嵌 agents/ 副本，故不校验 agents 组件；
+  // 仅 --keep-skill-agents 启用嵌入时才校验。
+  const components = KEEP_SKILL_AGENTS
+    ? RUNTIME_COMPONENTS
+    : RUNTIME_COMPONENTS.filter(rel => rel !== 'agents');
+  const problems = components
     .filter(rel => !fs.existsSync(path.join(SKILL_DIR, rel)))
     .map(rel => `缺 ${rel}`);
   problems.push(...checkCategoriesProfile(SKILL_DIR));
@@ -589,11 +657,22 @@ function preflight() {
     .filter(f => f.endsWith('.md'));
   const managers = agents.filter(f => f.startsWith('manager-'));
   const experts = agents.filter(f => f.startsWith('expert-'));
+  // 源树完整性校验：源树始终是全量 32/331（--domains 只影响部署写哪些，
+  // 不裁剪源树）。子集安装时额外校验选中领域文件齐全（T-2.6）。
   if (managers.length !== 32 || experts.length !== 331) {
     throw new Error(
       `[preflight] agents 数量异常：manager=${managers.length}（应为 32），` +
       `expert=${experts.length}（应为 331）`
     );
+  }
+  if (DOMAINS) {
+    const filter = selectedAgentFiles(DOMAINS);
+    const missing = [...filter].filter(f => !agents.includes(f));
+    if (missing.length) {
+      throw new Error(
+        `[preflight] 源树缺少选中领域的 agent：${missing.slice(0, 6).join(', ')}` +
+        (missing.length > 6 ? ` 等 ${missing.length} 个` : ''));
+    }
   }
 
   if (fs.existsSync(SETTINGS_FILE)) {
@@ -656,7 +735,11 @@ function installSkill(sourceHash) {
   try {
     act(`复制技能到 ${SKILL_DIR}`, () => {
       fs.mkdirSync(SKILL_DIR, { recursive: true });
-      copyDir(PROJECT_ROOT, SKILL_DIR);
+      // T-2.6（P4）：默认不嵌 skills/<name>/agents 子树副本；仅
+      // --keep-skill-agents 显式启用时恢复嵌入。
+      copyDir(PROJECT_ROOT, SKILL_DIR, {
+        skip: KEEP_SKILL_AGENTS ? undefined : ['agents'],
+      });
     });
     if (!DRY_RUN) {
       const rewritten = rewriteMarkdownTree(SKILL_DIR, SKILL_DIR);
@@ -777,11 +860,15 @@ function installAgents() {
   const conflicts = [];
   if (!DRY_RUN) fs.mkdirSync(AGENTS_DIR, { recursive: true });
 
+  // T-2.6：只部署 DOMAINS 选中的 agent（null=全量）。
+  const filter = selectedAgentFiles(DOMAINS);
+
   let updated = 0;
   let skipped = 0;
   for (const file of fs.readdirSync(srcDir)) {
     if (!file.endsWith('.md')) continue;
     if (!file.startsWith('manager-') && !file.startsWith('expert-')) continue;
+    if (filter && !filter.has(file)) continue;
     const src = path.join(srcDir, file);
     const dest = path.join(AGENTS_DIR, file);
     const built = buildQoderAgent(file.replace(/\.md$/, ''), fs.readFileSync(src, 'utf8'));
@@ -924,9 +1011,12 @@ function sourceAgentFiles() {
   const out = [];
   const srcDir = path.join(PROJECT_ROOT, 'agents');
   if (!fs.existsSync(srcDir)) return out;
+  // T-2.6：按 DOMAINS 过滤（null=全量）。
+  const filter = selectedAgentFiles(DOMAINS);
   for (const file of fs.readdirSync(srcDir)) {
     if (!file.endsWith('.md')) continue;
     if (!file.startsWith('manager-') && !file.startsWith('expert-')) continue;
+    if (filter && !filter.has(file)) continue;
     out.push(file);
   }
   return out;

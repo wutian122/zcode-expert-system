@@ -272,50 +272,61 @@ def test_legacy_skill_dir_is_backed_up_before_delete(sandbox, tmp_path):
 def test_reinstall_removes_stale_agents(sandbox, tmp_path):
     """源里删掉的 agent，重装后不得残留在 `~/.zcode/agents/`。
 
-    修前实测：删 3 个源文件后重装 → 磁盘 363 个、新清单 360 个，
-    **3 个幽灵永久残留**：它们仍在可派发列表里，而卸载按新清单永远删不掉。
+    T-2.9 先校验后动手：源树缺选中领域 agent → preflight 在任何删除前失败、
+    磁盘零改动，不会留下「旧的已删、新的没装」的半毁状态。这里用非 TTY
+    全量安装（domains 退化为全部 32 领域），删一个源 agent 后重装必须被
+    preflight 拦截，且磁盘不得被改动。
     """
     env, home = sandbox
     src = make_source(tmp_path)
-    # 本用例只验 ZCode 侧集合幂等：删源 agent 后源树 agents=362，
-    # 走 Claude Code 部署链会被其「必须是 363」硬校验正确拦截（预期行为），
-    # 故限定 --targets zcode。
     assert run_installer(src, env, "--targets", "zcode").returncode == 0
 
     agents_dir = zcode(home) / "agents"
     first = {p.name for p in agents_dir.glob("*.md")}
     assert first, "首次安装未产生任何 agent"
 
-    # 删掉一个源 agent，重装
+    # 删掉一个源 agent，再次重装：preflight 应在删任何东西前失败（rc != 0）。
     victim = "expert-engineering-code-reviewer.md"
     (src / "agents" / victim).unlink()
-    assert run_installer(src, env, "--targets", "zcode").returncode == 0
+    proc = run_installer(src, env, "--targets", "zcode")
+    assert proc.returncode != 0, (
+        "源缺选中领域 agent 时重装应被 preflight 拦截，实际 rc=0")
+    combined = (proc.stdout + proc.stderr).lower()
+    assert "preflight" in combined or "预检" in combined or "缺少选中" in combined, combined
 
+    # 关键：磁盘零改动（半毁防护）。
     now = {p.name for p in agents_dir.glob("*.md")}
-    assert victim not in now, (
-        "幽灵代理残留：%s 仍在磁盘上（源里已删）" % victim)
+    assert victim in now, "preflight 失败后不得动磁盘，幽灵/残留都应保持原样"
 
 
 def test_manifest_matches_disk_after_reinstall(sandbox, tmp_path):
     """重装后 `deployed-agents.json` 必须与磁盘实际文件集合一致。
 
-    清单与磁盘不一致是幽灵残留的另一半：清单说「已装 N 个」，
-    磁盘上是 N+3 个——卸载按清单删，多出来的永远留着。
+    清单与磁盘不一致是幽灵残留的另一半。T-2.9 前置校验下，源缺选中
+    领域 agent 时重装被拦截且磁盘零改动，清单与磁盘保持一致。
     """
     env, home = sandbox
     src = make_source(tmp_path)
-    # 同上：只验 ZCode 侧清单-磁盘一致性，限定 --targets zcode
-    assert run_installer(src, env, "--targets", "zcode").returncode == 0
-    (src / "agents" / "expert-engineering-code-reviewer.md").unlink()
     assert run_installer(src, env, "--targets", "zcode").returncode == 0
 
     manifest = zcode(home) / "expert-system" / "deployed-agents.json"
     data = json.loads(manifest.read_text(encoding="utf-8"))
-    listed = set(data["agents"])
-    on_disk = {p.name for p in (zcode(home) / "agents").glob("*.md")}
+    listed_before = {a if isinstance(a, str) else a["file"] for a in data["agents"]}
+    on_disk_before = {p.name for p in (zcode(home) / "agents").glob("*.md")}
+    assert listed_before == on_disk_before, "首次安装清单与磁盘应一致"
 
-    assert not (on_disk - listed), (
-        "磁盘有清单未记录的文件（卸载将漏删）：%s" % sorted(on_disk - listed)[:6])
+    # 删掉一个源 agent，再次重装应被 preflight 拦截，清单与磁盘不变。
+    victim = "expert-engineering-code-reviewer.md"
+    (src / "agents" / victim).unlink()
+    proc = run_installer(src, env, "--targets", "zcode")
+    assert proc.returncode != 0, (
+        "源缺选中领域 agent 时重装应被 preflight 拦截，实际 rc=0")
+
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    listed_after = {a if isinstance(a, str) else a["file"] for a in data["agents"]}
+    on_disk_after = {p.name for p in (zcode(home) / "agents").glob("*.md")}
+    assert listed_after == on_disk_after, "preflight 拦截后清单与磁盘应仍一致"
+    assert listed_after == listed_before and on_disk_after == on_disk_before
 
 
 # ===========================================================================
@@ -1371,7 +1382,8 @@ RUNTIME_FILES = (
     "zcode_expert_system.py",
     "skill_entry.py",
 )
-RUNTIME_DIRS = ("templates", "references", "agents", "commands", "hooks")
+# P4（T-2.6）：技能目录默认不嵌 agents/ 副本，故 agents 不在运行时组件清单。
+RUNTIME_DIRS = ("templates", "references", "commands", "hooks")
 
 
 def assert_runtime_components(root, host):
@@ -1464,3 +1476,104 @@ def test_claude_marketplace_has_runtime_components(sandbox, tmp_path):
     assert (plugin / "bin").is_dir(), "marketplace 副本缺 bin/"
     assert_runtime_components(plugin, "Claude Code marketplace")
     assert "部署校验通过" in out or "验证通过" in out, "未打印校验结论"
+
+
+# ===========================================================================
+# T-6.2 §6.2.1：按领域安装（p5）
+#   只装 frontend-client（1 manager + 8 expert = 9 个 agent）；
+#   双清单 D-2：deployed-agents.json 每项带 domain，installed-domains.json
+#   精确记录本次领域。
+# ===========================================================================
+
+def test_install_subset_domains(sandbox, tmp_path):
+    """§6.2.1：install(['zcode'], ['frontend-client']) 只部署该领域的 9 个 agent。"""
+    env, home = sandbox
+    src = make_source(tmp_path)
+    proc = run_installer(src, env, "--targets", "zcode", "--domains", "frontend-client")
+    assert proc.returncode == 0, (proc.stderr or proc.stdout)[-800:]
+
+    agents_dir = zcode(home) / "agents"
+    on_disk = {p.name for p in agents_dir.glob("*.md")}
+    expect = {"manager-frontend-client.md"} | {
+        f"{eid}.md" for eid in (
+            "expert-engineering-desktop-app-engineer",
+            "expert-engineering-frontend-developer",
+            "expert-engineering-i18n-engineer",
+            "expert-engineering-mobile-app-builder",
+            "expert-engineering-mobile-release-engineer",
+            "expert-engineering-senior-developer",
+            "expert-engineering-webassembly-engineer",
+            "expert-engineering-wechat-mini-program-developer",
+        )
+    }
+    assert on_disk == expect, (
+        f"frontend-client 应恰 9 个 agent，实际 {len(on_disk)} 个："
+        f"{sorted(on_disk)}")
+
+    # deployed-agents.json 每项带 domain，且全部属于 frontend-client
+    manifest = zcode(home) / "expert-system" / "deployed-agents.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    entries = data["agents"]
+    assert len(entries) == 9, f"deployed-agents.json 应 9 项，实际 {len(entries)}"
+    for e in entries:
+        assert e.get("domain") == "frontend-client", e
+    assert {e["file"] for e in entries} == expect
+
+    # installed-domains.json 精确记录本次领域（D-2 契约）
+    reg_path = zcode(home) / "expert-system" / "installed-domains.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert reg["domains"] == ["frontend-client"], reg
+
+
+def test_upgrade_full_to_subset(sandbox, tmp_path):
+    """§6.2.3（M9 跨宿主升级）：老全量装→新仅装 frontend-client，26 域 agent 被清。
+
+    模拟老用户（v3.3.1 无 installed-domains.json 注册表）升级：
+    第一次全量装后人为删除注册表（老版本无此文件），再按领域子集装。
+    注册表缺失→保留集=本次选择{frontend-client}，旧全量中未选领域的
+    26 域 agent 被当作 stale 清理。
+    """
+    env, home = sandbox
+    src = make_source(tmp_path)
+
+    # 第一步：全量装（domains=null 全量兼容，会写注册表全量 32 域）
+    assert run_installer(src, env, "--targets", "zcode").returncode == 0
+    before = {p.name for p in (zcode(home) / "agents").glob("*.md")}
+    assert len(before) >= 300, f"全量装应产生数百 agent，实际 {len(before)}"
+
+    # 模拟老版本 v3.3.1：没有 installed-domains.json 注册表
+    reg_path = zcode(home) / "expert-system" / "installed-domains.json"
+    assert reg_path.exists()
+    reg_path.unlink()
+
+    # 第二步：仅装 frontend-client，注册表缺失→保留集=本次选择
+    proc = run_installer(src, env, "--targets", "zcode", "--domains", "frontend-client")
+    assert proc.returncode == 0, (proc.stderr or proc.stdout)[-800:]
+
+    after = {p.name for p in (zcode(home) / "agents").glob("*.md")}
+    expect = {"manager-frontend-client.md"} | {
+        f"{eid}.md" for eid in (
+            "expert-engineering-desktop-app-engineer",
+            "expert-engineering-frontend-developer",
+            "expert-engineering-i18n-engineer",
+            "expert-engineering-mobile-app-builder",
+            "expert-engineering-mobile-release-engineer",
+            "expert-engineering-senior-developer",
+            "expert-engineering-webassembly-engineer",
+            "expert-engineering-wechat-mini-program-developer",
+        )
+    }
+    assert after == expect, (
+        f"子集升级后应只剩 frontend-client 的 9 个 agent，实际 {len(after)} 个："
+        f"{sorted(after)}")
+
+    # deployed-agents.json 只剩 9 项，均带 domain=frontend-client
+    manifest = zcode(home) / "expert-system" / "deployed-agents.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    entries = data["agents"]
+    assert len(entries) == 9, f"deployed-agents.json 应 9 项，实际 {len(entries)}"
+    assert all(e.get("domain") == "frontend-client" for e in entries)
+
+    # installed-domains.json 重建为 ['frontend-client']
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert reg["domains"] == ["frontend-client"], reg

@@ -1,6 +1,12 @@
 {
   "$comment": "唯一声明源：九阶段的产物、门禁、证据级别只在此声明一次。SKILL.md / commands / workflow_check.py 三处消费，禁止各自手写。修改本文件即修改工作流定义。",
-  "version": "3.3.1",
+  "version": "3.3.2",
+  "workflow_domains": {
+    "$comment": "工作流适用域唯一声明源（P1=A）。6 域适配九阶段；其余 26 域走只读 analyst 主门。'已安装' ≠ '适配'：注册表全量兼容时 applies_to 仍只 6 域。",
+    "applies_to": ["frontend-client", "backend-architecture", "data-testing", "engineering-quality", "design-creative", "game-dev"],
+    "default_when_registry_missing": "all",
+    "cross_domain_rule": "best_category_then_override"
+  },
   "components": {
     "openspec": "规格真相源（应该做什么）",
     "superpowers": "工程纪律（按什么纪律做）",
@@ -829,7 +835,9 @@
     "W7": "git 探测失败走快照证据 + 主控自审（记 L1），交付中显式声明",
     "W8": "PARKED 默认禁归档；接受不修必须迁出到新 change",
     "W9": "无 model 参数，用专家粒度+任务颗粒度控成本；升档=换更专专家",
-    "W10": "两轴强制串行：所有任务（含只读与机械任务）先规模后域，域路由不得跳过；豁免仅两级——闲聊/问候、老板明示且记 Ruling"
+    "W10": "两轴强制串行：所有任务（含只读与机械任务）先规模后域，域路由不得跳过；豁免仅两级——闲聊/问候、老板明示且记 Ruling",
+    "W11": "工作流适用域：九阶段研发工作流仅适用于 workflow_domains.applies_to 声明的 6 个领域（前端与客户端/后端与架构/数据与测试/工程效能与质量/设计与创意/游戏开发）；其他领域不走九阶段、不产账本锚点、不强制审查独立性，仅保留领域路由、语义精判与低置信阻断。混合领域任务按主诉领域裁定，主控语义精判可覆写。",
+    "W12": "未安装领域处置：任务真实领域未安装时（domain_not_installed=true），不得用已安装领域的低置信兜底候选硬派；须建议老板安装对应领域或澄清领域。注册表缺失视为全量安装（向后兼容）。"
   },
   "reviewer_independence": {
     "levels": {

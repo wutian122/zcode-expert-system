@@ -935,3 +935,70 @@ def test_tool_name_case_variant_still_zero_audit(tmp_path):
     p, decision = invoke(payload, mode="enforce", cwd=tmp_path, log_dir=log_dir)
     assert p.returncode == 0 and decision is None, p.stderr
     assert not (log_dir / "guard-audit.jsonl").exists()
+
+
+# ===========================================================================
+# T-6.5 §6.5.1：guard 白名单收窄 deny/allow 用例
+#   注册表只装 frontend-client：
+#     · data-database 专家（未装）→ deny + reason_code=domain_not_installed
+#     · frontend-client 专家（已装）→ allow
+#   白名单收窄已由 T-3.6 落地，本波补测试覆盖。
+# ===========================================================================
+
+def _expert_name(category):
+    """取某领域第一名专家（与 test_domain_not_installed.py 同口径）。"""
+    experts = json.loads((ROOT / "config" / "experts.json").read_text(
+        encoding="utf-8"))
+    if isinstance(experts, dict):
+        experts = experts.get("experts", [])
+    return next(e["name"] for e in experts if e.get("category") == category)
+
+
+_DATA_EXPERT_GUARD = _expert_name("data-database")
+_FRONTEND_EXPERT_GUARD = _expert_name("frontend-client")
+
+
+def _write_registry_all_hosts(home, domains):
+    """为三宿主各写注册表（只装给定领域）。
+
+    guard 的 loadAllInstalledDomains 遍历 zcode/claude-code/qoder，任一
+    宿主注册表缺失 → 返回 null（全量兼容，不减）。必须三宿主都有注册表。
+    """
+    for host, base in (("zcode", home / ".zcode"),
+                       ("claude-code", home / ".claude"),
+                       ("qoder", home / ".qoder")):
+        d = base / "expert-system"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "installed-domains.json").write_text(
+            json.dumps({"version": "3.3.1", "host": host, "domains": list(domains),
+                        "updatedAt": "2026-12-02T10:00:00.000Z"}, ensure_ascii=False),
+            encoding="utf-8")
+
+
+def test_uninstalled_expert_denies_domain_not_installed(isolate_host_config, tmp_path):
+    """未装专家 deny + reason_code=domain_not_installed（M5）。"""
+    home = isolate_host_config
+    _write_registry_all_hosts(home, ["frontend-client"])  # data-database 未装
+    log_dir = tmp_path / "log"
+    rc, decision, out = run_guard(
+        tool("Task", {"subagent_type": _DATA_EXPERT_GUARD}, tmp_path),
+        cwd=tmp_path, log_dir=log_dir)
+    assert rc == 2 and decision == "deny", (rc, out)
+    rec = json.loads((log_dir / "guard-audit.jsonl").read_text(
+        encoding="utf-8").splitlines()[-1])
+    assert rec["reason_code"] == "domain_not_installed", rec
+
+
+def test_installed_expert_allows(isolate_host_config, tmp_path):
+    """已装专家 allow（回归，防收窄过度）。"""
+    home = isolate_host_config
+    _write_registry_all_hosts(home, ["frontend-client"])  # frontend-client 已装
+    log_dir = tmp_path / "log"
+    rc, decision, out = run_guard(
+        tool("Task", {"subagent_type": _FRONTEND_EXPERT_GUARD}, tmp_path),
+        cwd=tmp_path, log_dir=log_dir)
+    assert rc == 0 and decision is None, (rc, out)
+    rec = json.loads((log_dir / "guard-audit.jsonl").read_text(
+        encoding="utf-8").splitlines()[-1])
+    assert rec["decision"] == "allow", rec
+    assert rec["reason_code"] == "whitelist", rec

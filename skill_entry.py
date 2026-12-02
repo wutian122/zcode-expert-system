@@ -112,10 +112,32 @@ def get_skill_info():
     返回:
         dict: 技能信息
     """
+    def _load_json(rel_name):
+        path = os.path.join(SKILL_DIR, rel_name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    pkg = _load_json("package.json") or {}
+    categories = _load_json(os.path.join("config", "categories.json")) or {}
+    experts = _load_json(os.path.join("config", "experts.json")) or {}
+    version = pkg.get("version", "3.3.2")
+    cat_names = list(categories.keys())
+    manager_count = len(cat_names)
+    expert_count = int(experts.get("total_experts", 0))
+
     return {
         "name": "zcode-expert-system",
-        "version": "3.3.1",
-        "description": "ZCode 专家体系 v3 - 基于 dsh-agency-agents 的 331 位专家，三层路由架构：LLM 分类（32 个一级大类）→ 32 个领域总经理任务分解 → 331 位领域专家执行",
+        "version": version,
+        "description": (
+            "ZCode 专家体系 v3 - 基于 dsh-agency-agents 的 "
+            f"{expert_count} 位专家，三层路由架构：LLM 分类（"
+            f"{manager_count} 个一级大类）→ "
+            f"{manager_count} 个领域总经理任务分解 → "
+            f"{expert_count} 位领域专家执行"
+        ),
         "input": {
             "task_description": {
                 "type": "string",
@@ -139,24 +161,15 @@ def get_skill_info():
             "error": "string (optional)",
             "timestamp": "string",
         },
-        "categories": [
-            "frontend-client", "backend-architecture", "data-database", "devops-operations",
-            "ai-llm", "embedded-iot", "network-engineering", "engineering-quality",
-            "security-compliance", "data-testing", "design-creative", "marketing-growth",
-            "paid-media", "sales-customer", "business-strategy", "healthcare",
-            "supply-chain", "legal-compliance", "hr", "finance-tax",
-            "academic-research", "government-public", "business-support", "data-knowledge",
-            "game-dev", "spatial-computing", "gis", "project-management",
-            "product-management", "customer-support", "language-translation", "agent-governance",
-        ],
-        "manager_count": 32,
-        "expert_count": 331,
+        "categories": cat_names,
+        "manager_count": manager_count,
+        "expert_count": expert_count,
         "features": [
             "三层路由架构（分类 → 总经理 → 专家）",
-            "LLM 任务分类（32 个一级大类）",
-            "32 个领域总经理（按大类划分）",
+            f"LLM 任务分类（{manager_count} 个一级大类）",
+            f"{manager_count} 个领域总经理（按大类划分）",
             "Embedding 粗筛 + LLM 精判",
-            "331 位专家完整人格提示词",
+            f"{expert_count} 位专家完整人格提示词",
             "上下文持久化传递",
         ],
     }

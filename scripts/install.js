@@ -11,10 +11,10 @@
  *   2. 技能独立目录：~/.zcode/skills/<name>/（兼容仅扫描该目录的 ZCode 版本）
  *   2b. 命令兜底目录：~/.zcode/commands/wf/（user scope 优先于 plugin root，双保险）
  *   3. 子智能体：~/.zcode/agents/
- *        manager-<slug>.md                32 个领域总经理
- *        expert-<...>.md                  331 位领域专家
+ *        manager-<slug>.md                领域总经理（数量 = categories.json 键数）
+ *        expert-<...>.md                  领域专家（数量 = experts.json 实际计数）
  *        frontmatter 只保留 name/description/color/injectAgentsMd
- *        （专家与总经理均注册为可派发子代理，共 363 个）
+ *        （专家与总经理均注册为可派发子代理，总数运行时按配置实际计数，不硬编码）
  *        注意：ZCode 运行时从 <installPath>/agents/ 加载插件前缀子代理
  *              （collectPluginAgentRoots 硬编码探测），另从 ~/.zcode/agents/
  *              加载用户级裸名子代理；本脚本两侧都写（步骤 1g 与步骤 3）。
@@ -51,6 +51,9 @@ const { spawnSync } = require('child_process');
 // 守卫用户级落位（mode.default / guard.key）——与 hooks/guard-dispatch.mjs
 // 同口径的唯一写入口（plan v2 §4.3、§7.4）。
 const guardMode = require('./guard-mode');
+// 已安装领域注册表（T-1.2）：读 <hostHome>/expert-system/installed-domains.json。
+// 领域菜单（selectDomains）据此预勾选「重复安装」时已装领域。
+const installedDomains = require('./installed-domains');
 
 const PLUGIN_NAME = 'zcode-expert-system';
 const SKILL_NAME = 'zcode-expert-system';
@@ -83,6 +86,11 @@ const PURGE = process.argv.includes('--purge');
 
 // Qoder 记录层应急旁路：透传给 install-qoder.js（安装/卸载一致）。
 const SKIP_AGENT_RECORDS = process.argv.includes('--skip-agent-records');
+
+// P4 逃生开关（T-2.6）：默认技能目录不嵌 agents/ 子树副本（Qoder CN 0.6.1
+// 实测安全）。仅当 Qoder 真机回归异常、确认依赖技能目录内 agents/ 副本时，
+// 显式加 --keep-skill-agents 恢复嵌入。默认跳过。
+const KEEP_SKILL_AGENTS = process.argv.includes('--keep-skill-agents');
 
 /** 执行一个破坏性动作；dry-run 时只打印不执行。 */
 function act(label, fn) {
@@ -141,6 +149,18 @@ function removeFile(target, label) {
 
 // 项目根目录（scripts 的上一级），用 dirname 避免 ".." 字面量
 const PROJECT_ROOT = path.dirname(__dirname);
+
+// 32 领域定义（config/categories.json）：领域菜单与 --domains 校验的唯一数据源。
+// 键序即菜单顺序（Object.keys 保持插入序），6 工作流域不置顶。
+const CATEGORIES = (() => {
+  try {
+    return JSON.parse(
+      fs.readFileSync(path.join(PROJECT_ROOT, 'config', 'categories.json'), 'utf8'));
+  } catch (err) {
+    log(`⚠️  读取 config/categories.json 失败: ${err.message}`);
+    return {};
+  }
+})();
 
 // 静态读取 package.json（不做动态 require）
 const PKG = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
@@ -225,6 +245,121 @@ const EXPERT_CATEGORY = (() => {
   return map;
 })();
 
+/**
+ * 由 agent 文件名推断其所属领域 slug（T-2.7 D-2 domain 字段）。
+ *   manager-<slug>.md → slug；expert-<id>.md → EXPERT_CATEGORY[id]。
+ * 无法判定（未知专家）→ null（调用方据此保守保留，不误删）。
+ */
+function agentFileDomain(file) {
+  if (typeof file !== 'string' || !file.endsWith('.md')) return null;
+  if (file.startsWith('manager-')) {
+    return file.slice('manager-'.length, -'.md'.length);
+  }
+  if (file.startsWith('expert-')) {
+    const eid = file.slice(0, -'.md'.length);
+    return EXPERT_CATEGORY[eid] || null;
+  }
+  return null;
+}
+
+/**
+ * 写已安装领域注册表 <hostHome>/expert-system/installed-domains.json（T-2.7 双清单）。
+ * 原子写（tmp + rename）；格式与 installed-domains.js / installed_domains.py 同源：
+ *   { version, host, domains, updatedAt }
+ * dry-run 下只打印不写。
+ */
+function writeInstalledDomainsRegistry(host, domains, version) {
+  let target;
+  try {
+    target = installedDomains.installedRegistryPath(host);
+  } catch (err) {
+    log(`⚠️  已安装领域注册表跳过（host=${host} 无法解析路径）: ${err.message}`);
+    return;
+  }
+  if (DRY_RUN) {
+    log(`  [dry-run] 将写入已安装领域注册表：${target}（${domains.length} 域）`);
+    return;
+  }
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const payload = JSON.stringify({
+      version,
+      host,
+      domains,
+      updatedAt: new Date().toISOString(),
+    }, null, 2);
+    const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, payload, 'utf8');
+    fs.renameSync(tmp, target);
+    done(`✅ 已安装领域注册表已写入: ${domains.length} 域 -> ${target}`);
+  } catch (err) {
+    // 双清单第二步失败：记 sync_warning，不阻断安装（verifyDeployment 会兜底报 FAIL）。
+    log(`⚠️  已安装领域注册表写入失败（sync_warning，卸载/守卫将按全量兼容）: ${err.message}`);
+  }
+}
+
+/**
+ * 按领域计算本次要部署的 agent 文件集（T-2.4 规格 §2.4.1 过滤基准集合）。
+ *
+ * @param {string[]|null} domains 本次要装的领域 slug 列表。
+ *   - null：注册表缺失 / 未指定 → 全量 32 域（向后兼容）。
+ *   - 数组：只取这些领域的 manager + expert。
+ * @returns {{files: string[], domainOf: Object<string,string>, selectedSet: Set<string>}}
+ *   files     本次要部署的 agent 文件名（.md）。
+ *   domainOf  agent 文件名 → 所属领域 slug（manager 的 domain=slug，
+ *             expert 的 domain 由 EXPERT_CATEGORY 查得）。
+ *   selectedSet 领域 slug 集合。
+ */
+function computeSelectedAgentFiles(domains) {
+  const agentsDir = path.join(PROJECT_ROOT, 'agents');
+  const allFiles = fs.existsSync(agentsDir)
+    ? fs.readdirSync(agentsDir).filter((f) => f.endsWith('.md'))
+    : [];
+  const allSet = new Set(allFiles);
+  const domainOf = {};
+
+  const domainOfManager = (file) => file.slice('manager-'.length, -'.md'.length);
+  // P2-3：兜底统一为 null（与 agentFileDomain 同口径）——未知专家不臆断归属，
+  // 由调用方保守保留，不误删。
+  const domainOfExpert = (file) => {
+    const eid = file.slice(0, -'.md'.length);
+    return EXPERT_CATEGORY[eid] || null;
+  };
+
+  // 全量兼容：注册表缺失 / 未指定领域 → 全部 agent。
+  if (domains === null) {
+    for (const f of allFiles) {
+      if (f.startsWith('manager-')) domainOf[f] = domainOfManager(f);
+      else if (f.startsWith('expert-')) domainOf[f] = domainOfExpert(f);
+    }
+    return {
+      files: allFiles,
+      domainOf,
+      selectedSet: new Set(Object.keys(CATEGORIES)),
+    };
+  }
+
+  const selectedSet = new Set(domains);
+  const files = [];
+  for (const slug of domains) {
+    const def = CATEGORIES[slug];
+    if (!def) continue; // 非法 slug 由 parseDomainsArg 前置拦截，这里防御性跳过
+    const managerFile = `${def.manager}.md`; // def.manager 形如 "manager-<slug>"
+    if (allSet.has(managerFile)) {
+      files.push(managerFile);
+      domainOf[managerFile] = slug;
+    }
+    for (const eid of def.expert_ids || []) {
+      const ef = `${eid}.md`;
+      if (allSet.has(ef)) {
+        files.push(ef);
+        domainOf[ef] = slug;
+      }
+    }
+  }
+  return { files, domainOf, selectedSet };
+}
+
 /** 递归复制目录，跳过无关文件与运行时产物 */
 /**
  * 递归复制目录。
@@ -307,15 +442,18 @@ function buildAgentFile(slugOrId, rawContent, colorMap, category) {
 
 /** 创建插件清单 */
 function buildPluginManifest(version) {
+  // 运行时按 categories.json + experts.json 实际计数，禁止硬编码专家/领域数量。
+  const managerCount = Object.keys(CATEGORIES).length;
+  const expertCount = Object.keys(EXPERT_CATEGORY).length;
   const enDesc =
-    'ZCode Expert System v3.2 - 331 experts in 32 top-level categories with two-axis routing (scale -> nine-stage workflow, domain -> expert). Fuses OpenSpec + Superpowers + multi-agent + TDD.';
+    `ZCode Expert System v3 - ${expertCount} experts in ${managerCount} top-level categories with two-axis routing (scale -> nine-stage workflow, domain -> expert). Fuses OpenSpec + Superpowers + multi-agent + TDD.`;
   return {
     name: PLUGIN_NAME,
     description: enDesc,
     description_i18n: {
       en: enDesc,
       'zh-CN':
-        'ZCode 专家体系 v3.2 - 331 位专家 / 32 个一级大类，两轴正交路由（规模→九阶段工作流，领域→专家）。融合 OpenSpec 规格、Superpowers 纪律、多 Agent 协作与 TDD。',
+        `ZCode 专家体系 v3 - ${expertCount} 位专家 / ${managerCount} 个一级大类，两轴正交路由（规模→九阶段工作流，领域→专家）。融合 OpenSpec 规格、Superpowers 纪律、多 Agent 协作与 TDD。`,
     },
     version,
     author: { name: 'wutian122' },
@@ -585,12 +723,32 @@ function checkCategoriesProfile(root) {
  * 只警告的旧形态让「装上了但 /wf:* 跑不起来」成为静默失败——用户看到的是
  * 「部署完成」。这里 rc=1，让失败可见、可回滚。
  */
-function verifyDeployment(root, label) {
+function verifyDeployment(root, label, domains = null) {
   if (DRY_RUN) return;
-  const problems = RUNTIME_COMPONENTS
+  // T-2.6（P4）：默认技能目录不嵌 agents/ 副本，故不校验 agents 组件；
+  // 仅 --keep-skill-agents 启用嵌入时才校验。
+  const components = KEEP_SKILL_AGENTS
+    ? RUNTIME_COMPONENTS
+    : RUNTIME_COMPONENTS.filter((rel) => rel !== 'agents');
+  const problems = components
     .filter((rel) => !fs.existsSync(path.join(root, rel)))
     .map((rel) => `缺 ${rel}`);
   problems.push(...checkCategoriesProfile(root));
+
+  // T-2.9：按 domains 动态校验部署侧 agents 数 == 选中领域 (1+expert_count) 之和；
+  // 未选领域（domains=null 全量）不校验（避免与 363 硬编码混淆）。
+  if (domains !== null) {
+    const agentsDir = path.join(root, 'agents');
+    if (fs.existsSync(agentsDir)) {
+      const expected = computeSelectedAgentFiles(domains).files.length;
+      const actual = fs.readdirSync(agentsDir)
+        .filter((f) => f.endsWith('.md')).length;
+      if (actual !== expected) {
+        problems.push(`部署侧 agents 数量 ${actual} 与选中领域预期 ${expected} 不符`);
+      }
+    }
+  }
+
   if (problems.length) {
     log(`❌ ${label}部署校验失败：${root}`);
     for (const p of problems) log(`   · ${p}`);
@@ -612,7 +770,7 @@ function verifyDeployment(root, label) {
  * 这些文件缺失时安装器仍打印「部署完成」——用户拿到的是 `/wf:*` 命令
  * 与类目画像都跑不起来的插件。
  */
-function preflight() {
+function preflight(domains = null) {
   const problems = [];
 
   const pkgPath = path.join(PROJECT_ROOT, 'package.json');
@@ -675,6 +833,30 @@ function preflight() {
   if (fs.existsSync(agentsDir)) {
     const mds = fs.readdirSync(agentsDir).filter((f) => f.endsWith('.md'));
     if (mds.length === 0) problems.push(`agents/ 下没有任何 .md 文件：${agentsDir}`);
+    // T-2.9：源树全量 + 选中领域文件齐全（双重校验，先于任何 rmSync）。
+    // 源树始终是全量 32/331（--domains 只影响部署写哪些，不裁剪源树）；
+    // 子集安装时额外校验选中领域的 manager + expert 文件在源树中齐全。
+    // 注意：直接按 CATEGORIES 定义核对（computeSelectedAgentFiles 只收已存在
+    // 文件，无法发现缺失），否则缺文件会静默少装。
+    if (domains !== null) {
+      const sourceSet = new Set(mds);
+      const missing = [];
+      for (const slug of domains) {
+        const def = CATEGORIES[slug];
+        if (!def) continue; // 非法 slug 由 parseDomainsArg 前置拦截
+        const mgr = `${def.manager}.md`;
+        if (!sourceSet.has(mgr)) missing.push(mgr);
+        for (const eid of def.expert_ids || []) {
+          const ef = `${eid}.md`;
+          if (!sourceSet.has(ef)) missing.push(ef);
+        }
+      }
+      if (missing.length) {
+        problems.push(
+          `源树缺少选中领域的 agent（preflight）：${missing.slice(0, 6).join(', ')}`
+          + (missing.length > 6 ? ` 等 ${missing.length} 个` : ''));
+      }
+    }
   }
 
   const expertsPath = path.join(PROJECT_ROOT, 'config', 'experts.json');
@@ -1018,7 +1200,7 @@ function claudeCliAvailable() {
  * 降级路径：未检测到 Claude CLI 或显式 ZES_CLAUDE_INSTALL=legacy 时，仅复制
  * 到旧缓存目录并明确告警——文件在磁盘上，但不会被 /plugin 加载。
  */
-function deployClaudeCode(homeDir, version) {
+function deployClaudeCode(homeDir, version, domains, selectedFiles) {
   const claudePluginRoot = path.join(
     homeDir, '.claude', 'plugins', 'cache', 'claude-plugins-official', PLUGIN_NAME, version
   );
@@ -1050,6 +1232,10 @@ function deployClaudeCode(homeDir, version) {
       path.join(__dirname, 'install-claude-code.js'),
       '--targets', 'claude-code', '--force',
     ];
+    // T-2.5（§2.4.3）：透传 --domains，使 marketplace 侧 agents 同步按领域过滤。
+    if (domains !== null && domains !== undefined) {
+      args.push('--domains', domains.join(','));
+    }
     const res = spawnSync(process.execPath, args, {
       stdio: 'inherit',
       cwd: PROJECT_ROOT,
@@ -1080,8 +1266,18 @@ function deployClaudeCode(homeDir, version) {
   fs.copyFileSync(manifestSrc, manifestDest);
 
   // 2. 子代理（Claude Code 要求放在插件内）
-  copyDir(path.join(PROJECT_ROOT, 'agents'),
-          path.join(claudePluginRoot, 'agents'));
+  // T-2.5（§2.4.3）：逐文件复制 selectedAgentFiles（未选领域不写入）。
+  {
+    const agentsSrc = path.join(PROJECT_ROOT, 'agents');
+    const claudeAgentsDest = path.join(claudePluginRoot, 'agents');
+    fs.mkdirSync(claudeAgentsDest, { recursive: true });
+    for (const file of fs.readdirSync(agentsSrc)) {
+      if (!file.endsWith('.md')) continue;
+      if (selectedFiles && !selectedFiles.has(file)) continue;
+      fs.copyFileSync(path.join(agentsSrc, file),
+                      path.join(claudeAgentsDest, file));
+    }
+  }
 
   // 3. 命令
   const commandsSrc = path.join(PROJECT_ROOT, 'commands');
@@ -1151,13 +1347,19 @@ function deployClaudeCode(homeDir, version) {
 
   log(`✅ Claude Code 插件已部署: ${claudePluginRoot}`);
 
-  // 部署后校验：agent 数量必须是 363（32 manager + 331 expert）
+  // 部署后校验：agent 数量必须 === 本次 selectedAgentFiles.size
+  // （T-2.5 §2.4.3：363 硬编码改为按领域过滤后的目标数）。
   const agentDir = path.join(claudePluginRoot, 'agents');
   const agentFiles = fs.existsSync(agentDir)
     ? fs.readdirSync(agentDir).filter((f) => f.endsWith('.md')).length
     : 0;
-  if (agentFiles !== 363) {
-    log(`❌ Claude Code 部署失败：agents/ 只有 ${agentFiles} 个文件，应为 363`);
+  // 全量（domains=null）时目标数 = categories.json 键数 + experts.json 实际专家数，
+  // 运行时动态计数，禁止硬编码 363。
+  const expectAgents = selectedFiles
+    ? selectedFiles.size
+    : Object.keys(CATEGORIES).length + Object.keys(EXPERT_CATEGORY).length;
+  if (agentFiles !== expectAgents) {
+    log(`❌ Claude Code 部署失败：agents/ 只有 ${agentFiles} 个文件，应为 ${expectAgents}`);
     process.exit(1);
   }
   log(`✅ Claude Code 部署校验通过：${agentFiles} 个 agent`);
@@ -1304,13 +1506,180 @@ function selectTargets(options, opts = {}) {
 }
 
 /**
+ * 计算领域菜单的初始勾选状态（渲染与逻辑分离，便于纯函数测试）。
+ *
+ * 规则（T-2.2 / P2=A）：
+ * - 选项显式带 defaultChecked 时尊重之；
+ * - 否则按已装领域集合（注册表）判定：注册表含该 slug → 勾选；
+ * - 注册表缺失（installedDomains 为 null）→ 首次安装，全不勾。
+ *
+ * @param {Array<{id:string}>} options        领域选项（id 为 slug）。
+ * @param {string[]|null} installedDomains    已装领域 slug 列表；null=无注册表。
+ * @returns {boolean[]}  与 options 等长的勾选状态数组。
+ */
+function computeDomainInitialChecked(options, installedDomains) {
+  const installedSet = new Set(installedDomains || []);
+  return options.map((o) => {
+    if (o.defaultChecked !== undefined) return o.defaultChecked;
+    return installedSet.has(o.id);
+  });
+}
+
+/**
+ * 第二层领域菜单（raw-mode 多选，T-2.2 / T1）。
+ *
+ * 操作：↑/↓（k/j）移动、Space 勾选、`a` 全选/反选、Enter 确认、Ctrl+C 取消。
+ * 已选 0 项时 Enter → 提示「至少选择一个领域」并 exit(1)。
+ * 非 TTY（CI/管道/重定向）→ 打印提示并返回全部 32 领域（T-2.3）。
+ *
+ * @param {Array<{id:string,label:string,hint?:string,defaultChecked?:boolean}>} options
+ *        领域选项，来自 config/categories.json（label=name 中文名，
+ *        hint=manager slug + expert_count）。
+ * @param {object} [opts]
+ * @param {string} [opts.host]   宿主 id，用于读注册表定默认勾选。
+ * @returns {Promise<string[]>}  选中的领域 slug 列表。
+ */
+function selectDomains(options, opts = {}) {
+  // 默认勾选：显式 defaultChecked 优先；否则读注册表（缺失=首次=全不选）。
+  let installed = null;
+  if (opts.host) {
+    try {
+      installed = installedDomains.loadInstalledDomains(opts.host);
+    } catch {
+      installed = null;
+    }
+  }
+  const checked = computeDomainInitialChecked(options, installed);
+
+  // 非 TTY 回退：全选 32 领域（T-2.3）。
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    log('（非交互终端，默认全选 32 领域）');
+    return Promise.resolve(options.map((o) => o.id));
+  }
+
+  return new Promise((resolve) => {
+    let cursor = 0;
+
+    const render = (first) => {
+      if (!first) {
+        // 擦掉上一次渲染：光标上移 N 行，逐行清屏
+        process.stdout.write(`\x1b[${options.length + 3}A`);
+        for (let i = 0; i < options.length + 3; i += 1) {
+          process.stdout.write('\x1b[2K\x1b[1B');
+        }
+        process.stdout.write(`\x1b[${options.length + 3}A`);
+      }
+      const selectedCount = checked.filter(Boolean).length;
+      process.stdout.write(
+        `? 选择要安装哪些领域（共 ${options.length} 个，已选 ${selectedCount}）\n`
+      );
+      options.forEach((o, i) => {
+        const box = checked[i] ? '\x1b[36m◉\x1b[0m' : '\x1b[90m◯\x1b[0m';
+        const arrow = i === cursor ? '\x1b[36m❯\x1b[0m' : ' ';
+        const hint = o.hint ? `  \x1b[90m${o.hint}\x1b[0m` : '';
+        process.stdout.write(`${arrow} ${box} ${o.label}${hint}\n`);
+      });
+      process.stdout.write(
+        '\x1b[90m↑↓ 移动 · Space 切换 · a 全选/反选 · Enter 确认 · Ctrl+C 取消\x1b[0m\n'
+      );
+    };
+
+    render(true);
+
+    const cleanup = () => {
+      process.stdin.setRawMode(false);
+      process.stdin.pause();
+      process.stdin.removeListener('data', onData);
+      process.stdout.removeListener('resize', onResize);
+    };
+
+    const onResize = () => render(false);
+
+    const onData = (chunk) => {
+      const key = chunk.toString();
+
+      if (key === '\u0003') { // Ctrl+C
+        cleanup();
+        process.stdout.write('\n');
+        log('已取消。');
+        process.exit(0);
+      } else if (key === '\r' || key === '\n') { // Enter
+        cleanup();
+        const chosen = options.filter((_, i) => checked[i]).map((o) => o.id);
+        if (chosen.length === 0) {
+          // 卸载场景（opts.allowEmpty）：0 项 = 取消，返回空数组由调用方处理；
+          // 安装场景：至少选一个，否则 exit(1)。
+          if (opts.allowEmpty) {
+            render(false);
+            return resolve([]);
+          }
+          log('❌ 至少需要选择一个领域。');
+          process.exit(1);
+        }
+        render(false);
+        return resolve(chosen);
+      } else if (key === ' ') { // Space
+        checked[cursor] = !checked[cursor];
+        render(false);
+      } else if (key === 'a' || key === 'A') { // 全选/反选
+        const allSelected = checked.every(Boolean);
+        for (let i = 0; i < checked.length; i += 1) checked[i] = !allSelected;
+        render(false);
+      } else if (key === '\u001b[A' || key === 'k') { // ↑
+        cursor = (cursor - 1 + options.length) % options.length;
+        render(false);
+      } else if (key === '\u001b[B' || key === 'j') { // ↓
+        cursor = (cursor + 1) % options.length;
+        render(false);
+      }
+    };
+
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', onData);
+    process.stdout.on('resize', onResize);
+  });
+}
+
+/**
+ * 卸载第二层领域菜单（T-2.8）：仅列出该宿主注册表中的已安装领域，
+ * 默认全部勾选，勾选后删除所选。Ctrl+C/0 项（allowEmpty）= 取消，返回 []。
+ * 注册表缺失 → 视为全量 32 域（历史默认）。
+ *
+ * @returns {Promise<string[]>} 要卸载的领域 slug 列表；[] 表示取消。
+ */
+async function selectUninstallDomains() {
+  const host = installedDomains.detectHost();
+  let installed = null;
+  try { installed = installedDomains.loadInstalledDomains(host); } catch { installed = null; }
+  const domainSlugs = installed === null ? Object.keys(CATEGORIES) : installed;
+  const options = domainSlugs
+    .filter((slug) => CATEGORIES[slug])
+    .map((slug) => ({
+      id: slug,
+      label: CATEGORIES[slug].name,
+      hint: `${CATEGORIES[slug].manager} · ${CATEGORIES[slug].expert_count} 专家`,
+      defaultChecked: true,
+    }));
+  const chosen = await selectDomains(options, { host, allowEmpty: true });
+  return chosen;
+}
+
+/**
  * 部署 Qoder 用户级组件（独立脚本，避免与 ZCode/Claude 分支互相影响）。
  * 必须继承 process.env，让 QODER_HOME 在 Qoder Desktop 会话中生效。
  */
-function deployQoder() {
+function deployQoder(domains) {
   const args = [path.join(__dirname, 'install-qoder.js')];
   if (DRY_RUN) args.push('--dry-run');
   if (SKIP_AGENT_RECORDS) args.push('--skip-agent-records');
+  // T-2.6：透传 --domains，使 Qoder 侧 agents/sqlite 按领域过滤。
+  if (domains !== null && domains !== undefined) {
+    args.push('--domains', domains.join(','));
+  }
+  // P4 逃生开关：默认技能目录不嵌 agents/ 副本；--keep-skill-agents 时透传。
+  if (KEEP_SKILL_AGENTS) args.push('--keep-skill-agents');
   log('开始部署 Qoder 侧（用户级 Skill / Commands / Agents / Hook）...');
   const res = spawnSync(process.execPath, args, {
     stdio: 'inherit',
@@ -1362,16 +1731,32 @@ function printZcodeMountGuide(pluginRoot) {
  *
  * @param {string[]} targets 要部署的目标，取值 'zcode' / 'claude-code' / 'qoder'。
  *                           为空数组时表示「只跑预检与提示，不部署」。
+ * @param {string[]|null} domains 要部署的领域 slug 列表（T-2.3）。
+ *                           非 null 时直接使用（--domains 显式指定）；
+ *                           null 时由调用方走领域菜单 / 非 TTY 全选回退。
+ *                           本波（T-2.1/T-2.2/T-2.3）仅接收并透传，
+ *                           按领域过滤 agent 由 T-2.4/T-2.5/T-2.6 落地。
  */
-function install(targets = ['zcode', 'claude-code']) {
+function install(targets = ['zcode', 'claude-code'], domains = null) {
   const wantZcode = targets.includes('zcode');
   const wantClaude = targets.includes('claude-code');
   const wantQoder = targets.includes('qoder');
   const homeDir = os.homedir();
   const zcodeDir = path.join(homeDir, '.zcode');
 
+  // T-2.4 按领域过滤基准（§2.4.1）。domains=null（注册表缺失/未指定）→ 全量兼容。
+  const selection = computeSelectedAgentFiles(domains);
+  const selectedSet = selection.selectedSet;
+  const selectedFiles = new Set(selection.files);
+  const domainOf = selection.domainOf;
+
+  if (domains !== null) {
+    log(`本次安装领域（${domains.length}）：${domains.join(', ')}`);
+    log(`本次部署子代理：${selectedFiles.size} 个`);
+  }
+
   // ---------- 0. 预检（必须在任何删除之前） ----------
-  const pkg = preflight();
+  const pkg = preflight(domains);
   const version = pkg.version || '3.0.0';
 
   log(`开始部署 ${PLUGIN_NAME} v${version} ...`);
@@ -1383,7 +1768,7 @@ function install(targets = ['zcode', 'claude-code']) {
   // 走本地 marketplace + 官方 CLI 注册，/plugin 才能看到插件；
   // 仅复制到旧缓存目录是无效部署（v3.2.2 事故根因）。
   if (wantClaude) {
-    deployClaudeCode(homeDir, version);
+    deployClaudeCode(homeDir, version, domains, selectedFiles);
   } else {
     log('⏭️  跳过 Claude Code 部署（未选择）');
   }
@@ -1391,7 +1776,7 @@ function install(targets = ['zcode', 'claude-code']) {
   // ---------- 0b. Qoder 部署（独立用户级目录，不影响 ZCode/Claude） ----------
   let qoderFailed = false;
   if (wantQoder) {
-    qoderFailed = !deployQoder();
+    qoderFailed = !deployQoder(domains);
   } else {
     log('⏭️  跳过 Qoder 部署（未选择）');
   }
@@ -1440,7 +1825,11 @@ function install(targets = ['zcode', 'claude-code']) {
 
   // 1b. 技能本体 -> <pluginRoot>/skills/<skill>/
   const skillDest = path.join(pluginRoot, 'skills', SKILL_NAME);
-  if (!DRY_RUN) copyDir(PROJECT_ROOT, skillDest);
+  if (!DRY_RUN) copyDir(PROJECT_ROOT, skillDest, {
+    // P4（T-2.6）：默认不嵌 skills/<name>/agents 子树副本。仅
+    // --keep-skill-agents 显式启用时恢复嵌入。
+    skip: KEEP_SKILL_AGENTS ? undefined : ['agents'],
+  });
 
   // 1g. 子代理 -> <pluginRoot>/agents/
   //
@@ -1456,12 +1845,15 @@ function install(targets = ['zcode', 'claude-code']) {
     if (fs.existsSync(agentsSrc)) {
       if (!DRY_RUN) {
         fs.mkdirSync(pluginAgentsDest, { recursive: true });
-        const mdFiles = fs.readdirSync(agentsSrc).filter((f) => f.endsWith('.md'));
+        // T-2.4（M11）：只复制本次选中领域的 agent（selectedFiles）。
+        const mdFiles = fs.readdirSync(agentsSrc)
+          .filter((f) => f.endsWith('.md'))
+          .filter((f) => selectedFiles.has(f));
         for (const file of mdFiles) {
           fs.copyFileSync(path.join(agentsSrc, file),
                           path.join(pluginAgentsDest, file));
         }
-        // 回读校验：目标目录实际 .md 数必须与源一致
+        // 回读校验：目标目录实际 .md 数必须与过滤后源数一致
         const written = fs.readdirSync(pluginAgentsDest)
           .filter((f) => f.endsWith('.md')).length;
         if (written !== mdFiles.length) {
@@ -1471,7 +1863,9 @@ function install(targets = ['zcode', 'claude-code']) {
         }
         log(`✅ 已部署 ${written} 个子代理到插件缓存目录`);
       } else {
-        const n = fs.readdirSync(agentsSrc).filter((f) => f.endsWith('.md')).length;
+        const n = fs.readdirSync(agentsSrc)
+          .filter((f) => f.endsWith('.md'))
+          .filter((f) => selectedFiles.has(f)).length;
         log(`  [dry-run] 将复制 ${n} 个子代理到 ${pluginAgentsDest}`);
       }
     }
@@ -1579,7 +1973,7 @@ function install(targets = ['zcode', 'claude-code']) {
 
   // 1h. 部署后校验（v3.2.5）：缺运行时组件即 exit(1)，不得只告警。
   //     放在注册与用户级同步之前——残件不注册、不扩散到 ~/.zcode 其他目录。
-  verifyDeployment(skillDest, 'ZCode 技能');
+  verifyDeployment(skillDest, 'ZCode 技能', domains);
 
   // ---------- 2. 技能独立目录（兼容仅扫描 ~/.zcode/skills 的版本） ----------
   //
@@ -1594,7 +1988,7 @@ function install(targets = ['zcode', 'claude-code']) {
     + (skillBackup && skillBackup.path
       ? `（旧版已备份至 ${path.basename(skillBackup.path)}）` : ''));
   // 用户级技能目录同样校验：/wf:* 命令按此路径引用运行时脚本。
-  verifyDeployment(legacySkillDir, 'ZCode 用户技能');
+  verifyDeployment(legacySkillDir, 'ZCode 用户技能', domains);
 
   // ---------- 2b. 命令兜底目录 -> ~/.zcode/commands/ ----------
   //     ZCode 的命令发现顺序里 user scope 优先于 plugin root；
@@ -1661,7 +2055,12 @@ function install(targets = ['zcode', 'claude-code']) {
   try {
     if (fs.existsSync(manifestFile)) {
       const prev = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
-      if (Array.isArray(prev.agents)) previousAgents = prev.agents;
+      // 兼容旧格式（字符串数组）与新格式（{file, domain} 对象数组）。
+      if (Array.isArray(prev.agents)) {
+        previousAgents = prev.agents
+          .map((a) => (typeof a === 'string' ? a : (a && a.file) || null))
+          .filter(Boolean);
+      }
     }
   } catch (err) {
     log(`⚠️  旧安装清单读取失败（跳过陈旧清理）: ${err.message}`);
@@ -1672,6 +2071,8 @@ function install(targets = ['zcode', 'claude-code']) {
   const deployedAgentNames = [];
   for (const file of fs.readdirSync(agentsSrc)) {
     if (!file.endsWith('.md')) continue;
+    // T-2.4（M11）：未选领域的 agent 不写入用户级目录（仅不写入，不删除）。
+    if (!selectedFiles.has(file)) continue;
 
     if (file.startsWith('manager-')) {
       // 总经理：manager-<slug>.md -> agents/manager-<slug>.md
@@ -1700,33 +2101,82 @@ function install(targets = ['zcode', 'claude-code']) {
     }
   }
 
-  // 清理陈旧代理：旧清单有、本次源没有 → 删除。
+  // 清理陈旧代理（T-2.7 T5 / T-2.10 M9）：保留集 = 注册表已装领域 ∪ 本次选择领域。
+  // 删除条件（任一成立即陈旧）：
+  //   ① 源树里已没有该文件（旧行为：源删 → 清幽灵）；
+  //   ② 该 agent 的 domain 不在保留集（注册表未装且本次未选 → 跨宿主升级/子集清理）。
+  // 本次没选但注册表已装的领域 agent 不删（增量安装，P2=A）。注册表缺失（老机器
+  // 全量升级）→ 保留集 = 本次选择，未选领域 agent 被清理（M9 feature）。
+  // 无法判定 domain 的 agent（未知专家）保守保留，不误删。
+  //
   // **先删陈旧、后写新清单**：顺序反了会在中途失败时留下「清单已更新
   // 但陈旧文件还在」的更坏状态（清单说没装，磁盘上有 → 卸载永远漏删）。
-  const currentSet = new Set(deployedAgentNames);
-  const stale = previousAgents.filter((n) => !currentSet.has(n));
+  let registryDomains = [];
+  try {
+    registryDomains = installedDomains.loadInstalledDomains(
+      installedDomains.detectHost()) || [];
+  } catch { registryDomains = []; } // host=unknown 等 → 视为无注册表
+  const preserveDomains = new Set([...registryDomains, ...selectedSet]);
+  const sourceSet = new Set(
+    fs.readdirSync(agentsSrc).filter((f) => f.endsWith('.md')));
+  const stale = previousAgents.filter((name) => {
+    if (!sourceSet.has(name)) return true; // 源里已删 → 陈旧（旧行为）
+    const dom = agentFileDomain(name);
+    if (dom === null) return false; // 未知归属 → 保守保留
+    return !preserveDomains.has(dom); // 注册表未装且本次未选 → 陈旧
+  });
   for (const name of stale) {
     removePath(path.join(agentsDest, name), `删除陈旧子代理 ${name}`);
   }
   if (stale.length) {
-    done(`✅ 已清理 ${stale.length} 个陈旧子代理（源里已删）`);
+    done(`✅ 已清理 ${stale.length} 个陈旧子代理（注册表未装且本次未选）`);
   }
 
-  // 写安装清单：卸载时据此精确删除，避免按前缀误删其他插件的产物
+  // 部署侧 agents 数动态校验（T-2.9）：
+  //   - domains=null（全量）：不校验（363 由 verifyDeployment/测试兜底）。
+  //   - 子集：agentsDest 应恰好等于「注册表已装 ∪ 本次选择」领域的 agent 集合，
+  //     即保留集（增量安装时已装未选领域的 agent 会保留，不视为幽灵）。
+  if (!DRY_RUN && domains !== null && fs.existsSync(agentsDest)) {
+    const expectedAgentCount = computeSelectedAgentFiles([...preserveDomains])
+      .files.length;
+    const actualAgentCount = fs.readdirSync(agentsDest)
+      .filter((f) => f.endsWith('.md')).length;
+    if (actualAgentCount !== expectedAgentCount) {
+      log(`❌ 部署校验失败：${agentsDest} 有 ${actualAgentCount} 个 agent，应为 ${expectedAgentCount}`);
+      process.exit(1);
+    }
+    done(`✅ 用户级 agents 数量校验通过：${actualAgentCount} 个`);
+  }
+
+  // 写安装清单（T-2.7 D-2）：每条 agent 升级为 {file, domain}，卸载据此按 domain 过滤。
+  // 清单 = 本插件已部署的子代理 = (旧清单 ∪ 本次部署) − 陈旧；不含其他插件投放的
+  // 同前缀文件（避免卸载误删），也不含未写入的未选领域（除非注册表已装而保留）。
+  const thisPluginAgents = new Set([...previousAgents, ...deployedAgentNames]);
+  for (const name of stale) thisPluginAgents.delete(name);
+  const deployedAgentEntries = [...thisPluginAgents].map((file) => ({
+    file,
+    domain: agentFileDomain(file) || 'business-support',
+  }));
+  const deployedDomainSet = [...new Set(
+    deployedAgentEntries.map((e) => e.domain))];
   if (!DRY_RUN) {
     try {
       fs.mkdirSync(manifestDir, { recursive: true });
       fs.writeFileSync(
         manifestFile,
-        JSON.stringify({ version, agents: deployedAgentNames }, null, 2),
+        JSON.stringify({ version, agents: deployedAgentEntries }, null, 2),
         'utf8'
       );
-      log(`✅ 安装清单已写入: ${deployedAgentNames.length} 个子代理`);
+      log(`✅ 安装清单已写入: ${deployedAgentEntries.length} 个子代理`);
     } catch (err) {
       log(`⚠️  安装清单写入失败（卸载将跳过，不按前缀扫）: ${err.message}`);
     }
+    // 双清单同步（D-2）：先 agents 后 domains；domains 写失败记 sync_warning（上方已兜底）。
+    writeInstalledDomainsRegistry(
+      installedDomains.detectHost(), deployedDomainSet, version);
   } else {
-    log(`  [dry-run] 将写入安装清单：${deployedAgentNames.length} 个子代理`);
+    log(`  [dry-run] 将写入安装清单：${deployedAgentEntries.length} 个子代理`
+      + `（${deployedDomainSet.length} 域）`);
   }
 
   done(`✅ 已部署 ${managerCount} 个总经理子智能体 -> ${agentsDest}`);
@@ -1830,7 +2280,7 @@ function install(targets = ['zcode', 'claude-code']) {
   printZcodeMountGuide(pluginRoot);
 }
 
-function uninstall() {
+function uninstall(domains = null) {
   const homeDir = os.homedir();
   const zcodeDir = path.join(homeDir, '.zcode');
 
@@ -2026,9 +2476,25 @@ function uninstall() {
 
   if (deployed && Array.isArray(deployed.agents)) {
     let agentsArchived = 0;
-    for (const name of deployed.agents) {
+    const keptEntries = [];        // 部分卸载时保留的 agent（重建清单用）
+    const removedDomains = new Set();
+    const targetDomainSet = domains === null ? null : new Set(domains);
+    for (const raw of deployed.agents) {
+      const name = typeof raw === 'string' ? raw : (raw && raw.file) || null;
+      if (!name) continue;
+      const dom = (raw && typeof raw === 'object' && raw.domain)
+        ? raw.domain : agentFileDomain(name);
+      // T-2.8：部分卸载只删所选领域；未选领域（含未知归属）保留。
+      if (targetDomainSet !== null && (dom === null || !targetDomainSet.has(dom))) {
+        keptEntries.push({ file: name, domain: dom || 'business-support' });
+        continue;
+      }
       const target = path.join(agentsDest, name);
-      if (!fs.existsSync(target)) continue;
+      if (!fs.existsSync(target)) {
+        // 文件已不在磁盘：仍从清单移除（部分卸载不保留幽灵条目）。
+        if (dom) removedDomains.add(dom);
+        continue;
+      }
       // 修复轮 16 · P2-3：与源渲染内容比字节——老板改过的子代理归档保留，
       // 未改的照删。源里已没有该 agent（无法比对）→ 按清单删。
       const expected = expectedAgentContent(name);
@@ -2036,14 +2502,39 @@ function uninstall() {
         target, Buffer.from(expected, 'utf8'),
         { zcodeDir, kind: 'agents', rel: name })) {
         agentsArchived += 1;
+        if (targetDomainSet !== null) keptEntries.push({ file: name, domain: dom || 'business-support' });
         continue;
       }
       removeFile(target, `删除子代理 ${target}`);
       if (name.startsWith('manager-')) removedMgr += 1;
       else if (name.startsWith('expert-')) removedExp += 1;
+      if (dom) removedDomains.add(dom);
     }
-    act(`删除安装清单 ${manifestFile}`, () => fs.rmSync(manifestFile, { force: true }));
-    log('ℹ️  已按安装清单精确删除（未触碰其他插件的子代理）');
+    if (targetDomainSet === null) {
+      // 全量卸载：删除两份清单。
+      act(`删除安装清单 ${manifestFile}`, () => fs.rmSync(manifestFile, { force: true }));
+      const regFile = installedDomains.installedRegistryPath('zcode');
+      act(`删除已安装领域注册表 ${regFile}`, () => fs.rmSync(regFile, { force: true }));
+      log('ℹ️  已按安装清单精确删除（未触碰其他插件的子代理）');
+    } else {
+      // 部分卸载：双清单重建为保留项（T-2.8）。
+      const keptDomains = [...new Set(keptEntries.map((e) => e.domain))];
+      if (!DRY_RUN) {
+        try {
+          fs.mkdirSync(path.dirname(manifestFile), { recursive: true });
+          fs.writeFileSync(manifestFile,
+            JSON.stringify({ version: deployed.version, agents: keptEntries }, null, 2),
+            'utf8');
+          done(`✅ 安装清单已重建：保留 ${keptEntries.length} 个子代理`);
+        } catch (err) {
+          log(`⚠️  安装清单重建失败: ${err.message}`);
+        }
+        writeInstalledDomainsRegistry('zcode', keptDomains, deployed.version);
+      } else {
+        log(`  [dry-run] 将重建安装清单：保留 ${keptEntries.length} 个子代理（${keptDomains.length} 域）`);
+      }
+      log(`ℹ️  已按领域精确删除 ${removedDomains.size} 个领域的子代理（未触碰未选领域）`);
+    }
     if (agentsArchived) {
       log(`ℹ️  ${agentsArchived} 个子代理含用户改动，已归档到 `
         + `${archiveRoot(zcodeDir, 'agents')}（--purge 才删除）`);
@@ -2195,6 +2686,41 @@ function parseTargetsArg() {
 }
 
 /**
+ * 解析 --domains 参数（内部参数，不进公开 HELP，与 --targets 同待遇）。
+ *
+ * 支持 `--domains=slug1,slug2` 与 `--domains slug1,slug2` 两种写法。
+ * 每个 slug 必须 ∈ config/categories.json 键集，否则报错 exit(1) 并列出有效 slug。
+ * 未指定返回 null（由领域菜单 / 非 TTY 全选回退决定）。
+ *
+ * @returns {string[]|null}
+ */
+function parseDomainsArg() {
+  const argv = process.argv;
+  let raw = null;
+  for (let i = 2; i < argv.length; i += 1) {
+    if (argv[i].startsWith('--domains=')) {
+      raw = argv[i].slice('--domains='.length);
+    } else if (argv[i] === '--domains' && i + 1 < argv.length) {
+      raw = argv[i + 1];
+      i += 1;
+    }
+  }
+  if (raw === null) return null;
+  const valid = new Set(Object.keys(CATEGORIES));
+  const list = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  const bad = list.filter((s) => !valid.has(s));
+  if (bad.length) {
+    log(`❌ 未知领域：${bad.join(', ')}（有效 slug：${[...valid].join(', ')}）`);
+    process.exit(1);
+  }
+  if (list.length === 0) {
+    log('❌ --domains 不能为空（用逗号分隔领域 slug）');
+    process.exit(1);
+  }
+  return list;
+}
+
+/**
  * 解析卸载目标标志 --zcode / --claude-code / --qoder / --all。
  * 未指定任何标志时返回 null，由交互菜单选择；非 TTY 回退历史默认。
  */
@@ -2251,6 +2777,21 @@ async function main() {
       log('');
     }
 
+    // T-2.8 第二层领域菜单（仅 zcode 宿主）：--domains 显式优先；否则交互 TTY
+    // 弹「已安装领域」多选；非 TTY 无 --domains → null（卸载该宿主全部已安装领域）。
+    let zcodeDomains = parseDomainsArg();
+    if (targets.includes('zcode') && zcodeDomains === null
+        && process.stdin.isTTY && process.stdout.isTTY) {
+      zcodeDomains = await selectUninstallDomains();
+      log('');
+      if (zcodeDomains.length === 0) {
+        log('已取消 ZCode 领域卸载。');
+        zcodeDomains = null;
+        // 取消：从 targets 移除 zcode，避免误走全量卸载。
+        targets = targets.filter((t) => t !== 'zcode');
+      }
+    }
+
     // 统一卸载入口：按 --zcode / --claude-code / --qoder 标志或菜单选择分发
     for (const target of targets) {
       if (target === 'claude-code') {
@@ -2261,7 +2802,7 @@ async function main() {
       } else if (target === 'qoder') {
         uninstallQoder();
       } else if (target === 'zcode') {
-        uninstall();
+        uninstall(zcodeDomains);
       }
       if (target !== targets[targets.length - 1]) log('');
     }
@@ -2298,10 +2839,42 @@ async function main() {
   const explicit = parseTargetsArg();
   const targets = explicit || await selectTargets(detectTargets(os.homedir()));
 
-  install(targets);
+  // 领域选择（T-2.3）：显式 --domains 优先；否则走第二层领域菜单
+  // （非 TTY 回退全选 32 领域）。本波 install 仅接收并透传 domains，
+  // 按领域过滤 agent 由 T-2.4/T-2.5/T-2.6 落地。
+  let domains = parseDomainsArg();
+  if (domains === null) {
+    const host = installedDomains.detectHost();
+    const options = Object.entries(CATEGORIES).map(([slug, def]) => ({
+      id: slug,
+      label: def.name,
+      hint: `${def.manager} · ${def.expert_count} 专家`,
+    }));
+    domains = await selectDomains(options, { host });
+  }
+
+  install(targets, domains);
 }
 
-main().catch((err) => {
-  console.error('❌ 执行失败:', err.message);
-  process.exit(1);
-});
+module.exports = {
+  main,
+  install,
+  selectDomains,
+  computeDomainInitialChecked,
+  parseDomainsArg,
+  detectTargets,
+  selectTargets,
+  computeSelectedAgentFiles,
+  CATEGORIES,
+  log,
+};
+
+// 测试钩子（T-6.2）：设置 ZCODE_INSTALL_TEST_MODE 时 require 本模块不自动执行
+// main，以便单独测试 selectDomains / parseDomainsArg 等纯函数；生产（直接运行或
+// bin/cli.js require）不设该变量，main 照常执行。
+if (!process.env.ZCODE_INSTALL_TEST_MODE) {
+  main().catch((err) => {
+    console.error('❌ 执行失败:', err.message);
+    process.exit(1);
+  });
+}

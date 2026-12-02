@@ -134,6 +134,7 @@ def cmd_status(args) -> int:
     }
     # 从 .openspec.yaml 读取 requires 元数据（如果存在）
     meta_path = cdir / ".openspec.yaml"
+    meta = {}
     if meta_path.is_file():
         try:
             meta_text = meta_path.read_text(encoding="utf-8")
@@ -169,6 +170,12 @@ def cmd_status(args) -> int:
         for spec_file in sorted(specs_dir.glob("*/spec.md")):
             existing_output_paths.append(str(spec_file.resolve()))
     result["artifactPaths"].setdefault("specs", {})["existingOutputPaths"] = existing_output_paths
+    # T-4.5（M7）：非工作流域 change 的 S2/S8 产物不强制（status 报 skipped）。
+    # S0 域路由仍必做（status 不含 S0 产物，天然满足）。
+    if str(meta.get("workflowApplicable", "")).strip().lower() == "false":
+        result["workflowApplicable"] = False
+        for name in PRODUCTS:
+            result["products"][name] = "skipped: 非工作流域"
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
@@ -269,8 +276,24 @@ def cmd_validate_change(args) -> int:
                 break
     if not spec_found:
         missing.append("specs/spec.md")
+    # T-4.5（M7）：非工作流域 change 不强制 S2/S8 产物（九阶段不适用）。
+    meta_path = cdir / ".openspec.yaml"
+    workflow_applicable = True
+    if meta_path.is_file():
+        try:
+            for line in meta_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.lower().startswith("workflowapplicable:"):
+                    workflow_applicable = \
+                        line.split(":", 1)[1].strip().lower() != "false"
+                    break
+        except OSError:
+            pass
+    if not workflow_applicable:
+        missing = []
     valid = len(missing) == 0
-    print(json.dumps({"change": args.change, "valid": valid, "missing": missing},
+    print(json.dumps({"change": args.change, "valid": valid, "missing": missing,
+                      "workflowApplicable": workflow_applicable},
                      ensure_ascii=False, indent=2))
     return 0
 

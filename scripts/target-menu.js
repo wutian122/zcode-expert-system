@@ -18,6 +18,14 @@ function log(msg) { console.log(msg); }
  * 只返回「是否检测到该平台目录」，不做任何写入。
  */
 function detectTargets(homeDir) {
+  const stdQoder = path.join(homeDir, '.qoder');
+  const cnQoder = path.join(homeDir, '.qoder-cn');
+  const qoderDetected = fs.existsSync(stdQoder) || fs.existsSync(cnQoder);
+  // 与 scripts/install.js:1171-1202 的 detectTargets 信号保持一致：
+  // Qoder 以 QODER_HOME 或 ~/.qoder / ~/.qoder-cn 目录存在作为检测依据。
+  const qoderHint = qoderDetected
+    ? (fs.existsSync(cnQoder) ? '~/.qoder-cn' : '~/.qoder')
+    : '~/.qoder | ~/.qoder-cn';
   return [
     {
       id: 'zcode',
@@ -30,6 +38,14 @@ function detectTargets(homeDir) {
       label: 'Claude Code',
       hint: '~/.claude',
       detected: fs.existsSync(path.join(homeDir, '.claude')),
+    },
+    {
+      id: 'qoder',
+      label: 'Qoder',
+      hint: qoderHint,
+      detected: qoderDetected,
+      // Qoder 须在交互菜单中显式勾选，默认不选。
+      defaultChecked: false,
     },
   ];
 }
@@ -47,7 +63,7 @@ function selectTargets(options) {
   }
 
   return new Promise((resolve) => {
-    const checked = options.map((o) => o.detected); // 检测到的默认勾选
+    const checked = options.map((o) => o.defaultChecked !== false && o.detected); // 检测到的默认勾选
     let cursor = 0;
 
     const render = (first) => {

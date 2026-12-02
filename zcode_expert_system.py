@@ -33,6 +33,25 @@ if CONTEXT_DIR not in sys.path:
 from llm_client import classify_task_with_llm, select_expert_with_llm, load_experts
 
 
+def _installed_domains() -> set:
+    """已装领域集合来源（供 T-3.x 路由阻断与分类重算使用）。
+
+    复用第一波 `scripts/installed_domains.load_installed_domains`；
+    注册表缺失 / 损坏 → 全量 32 类（全量兼容，§1.2.3），即
+    `domain_not_installed=False`，不阻断。
+
+    此函数可被测试 monkeypatch，避免触真实注册表。
+    """
+    try:
+        from installed_domains import load_installed_domains as _lid
+    except ImportError:
+        return set(CATEGORIES)
+    try:
+        return set(_lid())
+    except Exception:
+        return set(CATEGORIES)
+
+
 def _force_utf8_stdout():
     """让 stdout/stderr 用 UTF-8 输出，避免非 UTF-8 控制台抛 UnicodeEncodeError。
 
@@ -939,6 +958,31 @@ def _category_descriptions():
     }
 
 
+@lru_cache(maxsize=1)
+def _category_cn_names():
+    """读取 config/categories.json 的 name 字段（slug → 中文名）。
+
+    T-3.3 路由告警文案用；动态取名，禁止硬编码（§1.1.3）。
+    读取失败返回空 dict，调用方回退 slug。
+    """
+    path = os.path.join(CONFIG_DIR, "categories.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {
+        key: (value or {}).get("name", "")
+        for key, value in data.items()
+        if isinstance(value, dict)
+    }
+
+
+def _category_cn_name(category):
+    """取某领域 slug 的中文名；缺失返回空串。"""
+    return _category_cn_names().get(category, "")
+
+
 def _category_affinity_score(task_tokens, keywords, stop_weight=None, description=""):
     """单分类的亲和度打分（0~1）。泛化词按 stop_weight 降权计分。
 
@@ -1246,6 +1290,22 @@ def build_dispatch_for_expert(expert_name, task_description, context_summary="",
         raise ValueError(
             "未找到专家：%r%s。可用 zcode_expert_system.load_experts() 查看全部 %d 位专家名。"
             % (expert_name, hint, len(names)))
+
+    # T-3.4（§3.4.1）：专家存在但所属领域未安装 → 抛 ValueError，不静默降级。
+    installed = _installed_domains()
+    target_category = target.get("category")
+    if target_category not in installed:
+        import difflib
+        installed_names = [
+            e.get("name") for e in all_experts
+            if e.get("name") and e.get("category") in installed]
+        close = difflib.get_close_matches(expert_name or "", installed_names,
+                                          n=3, cutoff=0.5)
+        hint = ("；最接近的是：%s" % "、".join(close)) if close else ""
+        raise ValueError(
+            "专家「%s」所属领域「%s」未安装（domain_not_installed）：不得派发。"
+            "请先安装该领域（node scripts/install.js），或改用已装领域专家。%s"
+            % (expert_name, target_category, hint))
     return dispatch_expert(target, task_description, context_summary,
                            role_prefix=role_prefix)
 
@@ -1455,18 +1515,51 @@ def zcode_expert_system(task_description, task_id=None, persist=True):
         classify_task_with_evidence(task_description)
     )
 
+    # T-3.1（§3.1.2）：分类 winner 是否属于已安装领域。
+    # 分类层（KEYWORD_MAP / 打分）不动——仍按 32 类全量计算；
+    # 仅在此处汇总层标记「领域存在但未装」。
+    installed = _installed_domains()
+    domain_not_installed = category not in installed
+    not_installed_category = category if domain_not_installed else None
+    _fallback_from = category
+
+    # T-3.2（§3.2.1）：未装领域 → 在已装类内重算 winner。
+    # 对 alternatives 过滤已装类（alternatives 已按 KEYWORD_MAP 声明优先级
+    # 排序，同分按声明序；取第一个已装即「已装备选中得分最高者」）。
+    _no_installed_fallback = False
+    if domain_not_installed:
+        installed_alts = [a for a in alternatives if a in installed]
+        if installed_alts:
+            category = installed_alts[0]
+            if confidence_detail is None:
+                confidence_detail = {}
+            confidence_detail["installed_fallback"] = True
+            confidence_detail["fallback_from"] = _fallback_from
+        else:
+            # §3.2.3：无已装备选 → 不挑专家，selected_expert=None、no_expert=True。
+            _no_installed_fallback = True
+        # T-3.2.2（T7）：无论是否重算成功，未装领域 confidence 硬封顶 0.45，
+        # 确保 is_low_confidence（阈值 0.5）必触发。
+        confidence = min(confidence, 0.45)
+
     # 获取对应的领域总经理
     manager_id = get_manager(category)
 
     # 获取该分类下的所有专家
     candidates = get_experts_by_category(category)
 
-# 分类完全无信号时，不再往下挑专家。
+    # 分类完全无信号时，不再往下挑专家。
     # 理由：conf=0 说明任务描述与 32 个分类毫无匹配，此时在 DEFAULT_CATEGORY
     # 里挑专家只能靠泛化词的微小词元重叠（实测「写个季度汇报」会选中
     # 旅行规划师，score=0.067），属于纯粹的数字巧合，不是相关性判断。
     # 此时返回 selected_expert=None，由调用方按 routing_warning 去澄清。
     if confidence <= 0.0:
+        top_candidates = []
+        selected_expert = None
+        selection_basis = "none"
+    elif _no_installed_fallback:
+        # §3.2.3：未装领域且无已装备选——不挑专家，保留 confidence 封顶 0.45
+        #（不被 no_expert 清零），由 routing_warning 去澄清建议安装。
         top_candidates = []
         selected_expert = None
         selection_basis = "none"
@@ -1487,10 +1580,14 @@ def zcode_expert_system(task_description, task_id=None, persist=True):
     # 仅当 confidence>0 且 selected_expert is None 时置 no_expert=True，并把 confidence
     # 降为 0.0（与 conf=0 的「无信号」语义对齐），同时 semantic_selection_required
     # 仍为 True（LLM 不可用时精判仍待主控）。这样消费方按 conf 判断不会误判满分。
+    # T-3.2.3：domain_not_installed 且无已装备选时，confidence 保持封顶 0.45
+    #（不清零）——未装领域的低置信语义由 domain_not_installed 字段承载，
+    # 清零会丢失「已封顶 0.45」的证据强度信息。
     no_expert = False
     if confidence > 0.0 and selected_expert is None:
         no_expert = True
-        confidence = 0.0
+        if not domain_not_installed:
+            confidence = 0.0
 
     # 语义精判是否仍待主控完成：LLM 不可用时 Python 的挑选只是词元计数，
     # 不是语义判断。必须显式暴露，否则主控会直接采信错误结果。
@@ -1590,6 +1687,21 @@ def zcode_expert_system(task_description, task_id=None, persist=True):
             % (max([e.get("score") or 0 for e in top_candidates] or [0]),
                len(tied_names), "、".join(n for n in tied_names if n))
         )
+    # T-3.3（§3.3.1）：未安装领域 warning 文案。
+    # 中文名从 categories.json 动态取（§1.1.3），禁止硬编码。
+    if domain_not_installed:
+        _cn_name = _category_cn_name(not_installed_category)
+        warnings.append(
+            "领域「%s」未安装（domain_not_installed）：已按已装领域重算/阻断。"
+            "建议运行 node scripts/install.js 补装该领域，"
+            "或用 build_dispatch_for_expert 指定已装专家。"
+            % (_cn_name if _cn_name else not_installed_category)
+        )
+        # §3.3.1：无已装备选时追加低置信兜底提示。
+        if not (confidence_detail or {}).get("installed_fallback"):
+            warnings.append(
+                "低置信兜底：confidence 已封顶 0.45，不得直接派发。"
+            )
     if warnings:
         routing_warning = " ".join(warnings)
 
@@ -1601,6 +1713,10 @@ def zcode_expert_system(task_description, task_id=None, persist=True):
         "routing_warning": routing_warning,
         # H2 修复标记：分类置信度>0 但无匹配专家时置 True，消费方据此不得按 conf 直接派发
         "no_expert": no_expert,
+        # T-3.1（§3.1.2）：分类 winner 的领域未安装标记。
+        # 与 no_expert 语义不同：前者「领域存在但未装」，后者「领域装了但挑不出专家」。
+        "domain_not_installed": domain_not_installed,
+        "not_installed_category": not_installed_category,
         # 判平标记（P4）：最高分是否由多个候选并列——True 时 selected_expert
         # 的取胜依据是「候选顺序」而非分值，主控必须改判或明示采信理由。
         # 的取胜依据是「候选顺序」而非分值，主控必须改判或明示采信理由。

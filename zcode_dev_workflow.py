@@ -1631,6 +1631,56 @@ def _p3_evidence_for(scale_key):
     return out
 
 
+# ---------------------------------------------------------------------------
+# T-4.1/T-4.2/T-4.4：工作流适用域（单一声明源 config/workflow.json）
+# ---------------------------------------------------------------------------
+
+def _workflow_applies_to():
+    """从 workflow.json 唯一声明源读取 workflow_domains.applies_to。
+
+    返回 slug 集合；缺失/损坏时返回空集（防御性，配置任务 T-4.1 庋正）。
+    """
+    try:
+        wf = load_workflow()
+        return set((wf.get("workflow_domains") or {}).get("applies_to") or [])
+    except (OSError, ValueError):
+        return set()
+
+
+def _load_installed_domains(host=None):
+    """已装领域集合（复用第一波 scripts/installed_domains）。
+
+    注册表缺失 / 不可读 / JSON 损坏 → 全量 32 类全集（§1.2.3 向后兼容），
+    即「已装 ≠ 适配」时 6 域均视为已装，工作流只对 applies_to 的 6 域生效。
+    本函数可被测试 monkeypatch，避免触真实注册表。
+    """
+    try:
+        from installed_domains import load_installed_domains as _lid
+    except ImportError:
+        return set()
+    try:
+        return set(_lid(host=host))
+    except Exception:
+        return set()
+
+
+def workflow_applicable_for(category, installed=None):
+    """判定某领域是否适配工作流（T-4.2/T-4.4）。
+
+    规则：category ∈ applies_to  且 （注册表缺失 或 该域已装）。
+    - installed=None：按实际注册表读取（缺失=全量，向后兼容）。
+    - installed=集合：主控语义精判覆写入口，以该集合重算（§4.4.2）。
+    """
+    if not category:
+        return False
+    applies = _workflow_applies_to()
+    if category not in applies:
+        return False  # "已装" ≠ "适配"：非 6 域永远不适配工作流
+    if installed is None:
+        installed = _load_installed_domains()
+    return not installed or category in installed
+
+
 def build_dispatch_plan(task_description, scale=None, files=None, root=None):
     """生成派发计划：每条含 role / subagent_type / 契约优先级声明。
 
@@ -1658,6 +1708,8 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
         "task": task_description,
         "scale": scale,
         "stages": stages_for_scale(scale["scale"]),
+        # T-4.3：trim 随规模从唯一声明源带出；非工作域分支会置空。
+        "trim": dict(load_workflow()["trim_matrix"].get(scale["scale"], {})),
         "dispatches": [],
         # 证据模式：有 git 用 BASE..HEAD diff；无 git 用文件快照 sha256 差集。
         # 显式暴露，否则消费方无法判断「这次交付的证据链是什么形态」。
@@ -1683,6 +1735,24 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
     )
     plan["domain"] = domain
 
+    # --- T-4.2/T-4.3：工作流适用域判定与非工作域裁剪 -----------------------
+    # winner category ∈ applies_to 且（注册表缺失 或 该域已装）→ True。
+    # 跨域按 winner 判（§4.4.1）；主控语义精判覆写由调用方直接覆写
+    # plan["workflow_applicable"]（§4.4.2，与 build_dispatch_for_expert 改判同构）。
+    _category = (plan.get("domain") or {}).get("category")
+    plan["workflow_applicable"] = workflow_applicable_for(_category)
+
+    if not plan["workflow_applicable"]:
+        # 九阶段不适用：stages/trim 置空，P3 证据不必落盘（T-4.3.1）。
+        plan["stages"] = []
+        plan["trim"] = {}
+        pe = plan.setdefault("p3_evidence", {})
+        pe["required"] = False
+        plan["note"] = (
+            "非工作流域（%s）：走只读 analyst 主门，不进九阶段。"
+            "不得因不进九阶段而降级 general-purpose。" % _category
+        )
+
     # --- M3：账本 plan_id 标记（与 ## Scale 同批写入） -------------------
     # 守卫放行 general-purpose 需以下条件同时成立，其中两条落在账本上：
     # ① progress.md 前 60 行含 `<!-- plan_id: <12hex> -->`；② 该 plan_id 与
@@ -1690,18 +1760,26 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
     # 搜索链保证，不再单独作为防护）。plan 输出这里把标记原样给出，主控写账本
     # 时照抄，不再让「plan_id 从哪来」靠猜（缺失即 deny，方向是更严）。
     plan_id = _plan_id_for(plan)
-    plan["ledger"] = {
-        "plan_id": plan_id,
-        "marker": "<!-- plan_id: %s -->" % plan_id,
-        "where": ".superpowers/sdd/<plan>/progress.md 首 60 行，与 `## Scale` 同批写入",
-        # P1-2：锚点版本随规模走——readonly/light 带 degrade_scope 按 v3 签，
-        # 其余仍 v2。恒写 v2 会让主控/审计读到与实际签名不符的版本。
-        "anchor_sig_version": (
-            GUARD_SIG_VERSION_V3
-            if (scale or {}).get("scale") in ("readonly", "light")
-            else GUARD_SIG_VERSION
-        ),
-    }
+    if plan.get("workflow_applicable"):
+        plan["ledger"] = {
+            "plan_id": plan_id,
+            "marker": "<!-- plan_id: %s -->" % plan_id,
+            "where": ".superpowers/sdd/<plan>/progress.md 首 60 行，与 `## Scale` 同批写入",
+            # P1-2：锚点版本随规模走——readonly/light 带 degrade_scope 按 v3 签，
+            # 其余仍 v2。恒写 v2 会让主控/审计读到与实际签名不符的版本。
+            "anchor_sig_version": (
+                GUARD_SIG_VERSION_V3
+                if (scale or {}).get("scale") in ("readonly", "light")
+                else GUARD_SIG_VERSION
+            ),
+        }
+    else:
+        # T-4.3.2（T10）：非工作域不产 plan_id、不写 dispatch.json 锚点——
+        # 非工作域派发不构成审计锚点（与 readonly 低置信阻断同口径）。
+        plan["ledger"] = {
+            "plan_id": None,
+            "note": "非工作流域（%s）：无账本锚点" % _category,
+        }
 
     # 路由异常 → 显式降级三件套（D5/I1）：degraded（_route_domain 已置）
     # + blocking，不再静默把「路由失败」伪装成正常计划。
@@ -1727,6 +1805,9 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
                     "注意 token/jwt/oauth 按声明序落 security-compliance："
                     "若任务实为「实现/刷新/接入」等功能开发，应改判 "
                     "backend-architecture。"
+                    "混合领域任务由主控按主诉领域裁定；改判后以改判专家的 "
+                    "category 重算 workflow_applicable（plan 字段可被主控覆写，"
+                    "与 build_dispatch_for_expert 改判机制同构，§4.4.2）。"
                     % domain.get("selection_basis"),
         })
         # 高置信度只要求复核，不再制造 blocking；低置信度由下面的分支
@@ -1814,8 +1895,10 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
                         "不得留待主控",
             }
             plan["dispatches"].append(analyst_dispatch)
-            _write_dispatch_artifact(plan, role="analyst",
-                                     dispatch=analyst_dispatch, root=root)
+            # T-4.3.2：非工作域不落盘 dispatch.json 锚点（analyst 派发保留）。
+            if plan.get("workflow_applicable"):
+                _write_dispatch_artifact(plan, role="analyst",
+                                         dispatch=analyst_dispatch, root=root)
         elif not domain.get("degraded"):
             # 域路由正常但无专家（conf=0 或无匹配）→ blocking 两档文案（I6/#2）。
             # 不做机械闲聊判定：两档并存陈述，归类交主控按语境判断。
@@ -1915,8 +1998,10 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
         }
         plan["dispatches"].append(impl_dispatch)
         impl_dispatched = True
-        _write_dispatch_artifact(plan, role="implementer",
-                                 dispatch=impl_dispatch, root=root)
+        # T-4.3.2：非工作域 implementer 可派（仅领域执行），但不落盘锚点。
+        if plan.get("workflow_applicable"):
+            _write_dispatch_artifact(plan, role="implementer",
+                                     dispatch=impl_dispatch, root=root)
     else:
         # 无专家（第二降级发射点）：degraded + blocking，且**不派**任何实施者。
         # 修前这里派 general-purpose 实施者 + 审查者，与刚置上的 blocking
@@ -1947,7 +2032,8 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
 
     # Reviewer：独立性由实际配对 + git 状态推导（含理由，便于账本记录）
     # P1-3：只有真的派了实施者才需要审查者——blocking 计划不得带 reviewer。
-    if impl_dispatched:
+    # T-4.3.3：非工作域不派 reviewer、不强制 reviewer_independence。
+    if impl_dispatched and plan.get("workflow_applicable"):
         reviewer_type, independence, independence_reason = _pick_reviewer(
             implementer_type,
             has_git=has_git,
@@ -2192,6 +2278,10 @@ def _main(argv):
         domain, _impl = _route_domain(
             task, persist=(res["scale"] != "readonly"))
         res["domain"] = domain
+        # T-4.2：工作流适配（winner category ∈ applies_to 且已装/注册表缺失）。
+        # 主控语义精判覆写后可直接改 res["workflow_applicable"]（§4.4.2）。
+        res["workflow_applicable"] = workflow_applicable_for(
+            (domain or {}).get("category"))
         if json_out:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -2199,6 +2289,7 @@ def _main(argv):
             if domain.get("degraded"):
                 print("  领域路由：降级（%s）" % domain.get("error"))
                 print("  领域专家：无——澄清领域或 build_dispatch_for_expert 指定后重跑")
+                print("  工作流适配：否（领域路由降级，无法判定）")
             else:
                 print("  领域路由：%s（conf=%s）" % (
                     domain.get("category"), domain.get("confidence")))
@@ -2207,6 +2298,12 @@ def _main(argv):
                     domain.get("selection_basis"),
                     "，语义精判待复核"
                     if domain.get("semantic_selection_required") else "",
+                ))
+                # T-4.2.2：工作流适配行（领域专家行后）。
+                print("  工作流适配：%s（%s %s 6 适配域）" % (
+                    "是" if res.get("workflow_applicable") else "否",
+                    domain.get("category"),
+                    "∈" if res.get("workflow_applicable") else "∉",
                 ))
                 # P2-1：候选判平/路由告警必须在**文本**形态可见。conf=1.0 且
                 # 多个候选并列时，只打印 top1 会让主控把「声明序靠前」当成

@@ -27,9 +27,13 @@
 ## 【语义精判】
 本插件不配外部 LLM/Embedding（依赖会话模型，刻意设计）。`zcode_expert_system` 返回 `semantic_selection_required=true` 时，其 `selected_expert` 只是词元计数结果，主控必须自己看 `top_candidates[].score_detail` 按业务语义复核；要改判用 `build_dispatch_for_expert(专家名, task)`。
 
+**复核范围 = 已安装领域**：`zcode_expert_system` 返回 `domain_not_installed=true` 时，该领域未安装（confidence 已封顶 0.45），**先建议安装该领域**，不得用兜底候选硬派；须改用已装领域专家（`build_dispatch_for_expert` 对未装专家抛 `ValueError`）。
+
 32 领域（与 `config/categories.json` 同源）：前端与客户端/后端与架构/数据与数据库/DevOps 与运维/AI 与大模型/嵌入式与物联网/网络工程/工程效能与质量/安全与合规技术/数据与测试/设计与创意/营销与增长/付费媒体/销售与客户/商业经营与战略/医疗健康/供应链与物流/法务与合规/人力资源/财务与税务/学术与研究/政企与公共服务/商业支持与专业服务/学术与知识服务/游戏开发/空间计算与 XR/地理信息系统/项目管理/产品管理/客户支持/语言与跨文化/身份与智能体治理。
 
 ## 【研发工作流】
 中/大任务走九阶段（分诊→设计→规格→计划→基线→实施→审查→交付→归档），每阶段过门禁并落证据；轻量任务可裁剪但 TDD 与验证不可跳。详细规格见 `references/stage-S*.md`。
+
+**工作流适用域**：九阶段仅对 `workflow_domains.applies_to` 的 6 个领域生效；非工作流域 readonly 任务不得降级 general-purpose（fail-closed），只能派白名单专家（analyst）或阻断，不得因不进九阶段而降级 general-purpose。
 
 **豁免仅两级**：纯闲聊/问候可直答；老板明示豁免专家体系时必须记 Ruling（W10）。

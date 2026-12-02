@@ -36,6 +36,9 @@ const UNINSTALL = process.argv.includes('--uninstall');
 /** --purge（v3.2.8）：卸载时连守卫用户级数据（guard.key / mode.default / 审计）一起删除。 */
 const PURGE = process.argv.includes('--purge');
 
+/** T-2.5：本次要部署的领域 slug 列表；null（未指定）=全量兼容。 */
+let DOMAINS = null;
+
 /** 解析 --targets 参数（M4 修复）：--targets=claude-code 或 --targets claude-code。
  *  非交互/CI 场景下显式指定目标，跳过 selectTargets 的全选回退。 */
 function parseTargetsArg() {
@@ -62,6 +65,58 @@ function parseTargetsArg() {
     process.exit(1);
   }
   return list;
+}
+
+/** T-2.5：解析 --domains（--domains=slug1,slug2 或 --domains slug1,slug2）。
+ *  每个 slug 必须 ∈ config/categories.json 键集，否则报错退出。未指定返回 null（全量）。 */
+function parseDomainsArg() {
+  const argv = process.argv;
+  let raw = null;
+  for (let i = 2; i < argv.length; i += 1) {
+    if (argv[i].startsWith('--domains=')) {
+      raw = argv[i].slice('--domains='.length);
+    } else if (argv[i] === '--domains' && i + 1 < argv.length) {
+      raw = argv[i + 1];
+      i += 1;
+    }
+  }
+  if (raw === null) return null;
+  let cats = {};
+  try {
+    cats = JSON.parse(
+      fs.readFileSync(path.join(PROJECT_ROOT, 'config', 'categories.json'), 'utf8'));
+  } catch { cats = {}; }
+  const valid = new Set(Object.keys(cats));
+  const list = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  const bad = list.filter((s) => !valid.has(s));
+  if (bad.length) {
+    log(`❌ 未知领域：${bad.join(', ')}（有效 slug：${[...valid].join(', ')}）`);
+    process.exit(1);
+  }
+  if (list.length === 0) {
+    log('❌ --domains 不能为空（用逗号分隔领域 slug）');
+    process.exit(1);
+  }
+  return list;
+}
+
+/** T-2.5：按 domains 计算要部署的 agent 文件名集合。
+ *  domains=null（注册表缺失/未指定）→ 全量（null 表示不过滤）。 */
+function selectedAgentFiles(domains) {
+  if (domains === null) return null;
+  let cats = {};
+  try {
+    cats = JSON.parse(
+      fs.readFileSync(path.join(PROJECT_ROOT, 'config', 'categories.json'), 'utf8'));
+  } catch { cats = {}; }
+  const files = new Set();
+  for (const slug of domains) {
+    const def = cats[slug];
+    if (!def) continue;
+    files.add(`${def.manager}.md`);
+    for (const eid of def.expert_ids || []) files.add(`${eid}.md`);
+  }
+  return files;
 }
 
 const { detectTargets, selectTargets, log } = require('./target-menu');
@@ -332,6 +387,9 @@ function buildMarketplaceDir(homeDir) {
     );
 
     // 2. 复制插件组件到市场目录（R5：缺失组件报错，不再静默跳过）
+    // T-2.5（§2.4.3）：agents 组件按 DOMAINS 过滤，只复制选中领域的
+    // manager/expert；未选领域不写入市场目录。
+    const agentFilter = selectedAgentFiles(DOMAINS);
     for (const comp of PLUGIN_COMPONENTS) {
       const src = path.join(PROJECT_ROOT, comp);
       if (!fs.existsSync(src)) {
@@ -345,6 +403,15 @@ function buildMarketplaceDir(homeDir) {
           // ZCode / Qoder 专用配置：Claude Code 扫描非本宿主格式会报 warning
           if (file === 'hooks.json' || file === 'qoder-hooks.json') continue;
           fs.copyFileSync(path.join(src, file), path.join(hooksDest, file));
+        }
+      } else if (comp === 'agents' && agentFilter) {
+        // 逐文件复制选中领域 agent（不整树 copyDir，避免带入未选领域）。
+        const dest = path.join(pluginDir, comp);
+        fs.mkdirSync(dest, { recursive: true });
+        for (const file of fs.readdirSync(src)) {
+          if (!file.endsWith('.md')) continue;
+          if (!agentFilter.has(file)) continue;
+          fs.copyFileSync(path.join(src, file), path.join(dest, file));
         }
       } else {
         copyDir(src, path.join(pluginDir, comp));
@@ -642,6 +709,9 @@ async function main() {
     uninstall();
     return;
   }
+
+  // T-2.5：解析 --domains（本次要装的领域；null=全量兼容）。
+  DOMAINS = parseDomainsArg();
 
   // M4 修复：显式 --targets 优先（脚本化/CI 场景，不弹菜单、不全选）
   const explicit = parseTargetsArg();

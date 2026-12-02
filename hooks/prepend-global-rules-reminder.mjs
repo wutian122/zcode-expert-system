@@ -59,11 +59,11 @@ function loadDomainNames() {
 const DOMAIN_LINE = (() => {
   const names = loadDomainNames();
   if (names.length) {
-    return `32 领域（与 config/categories.json 同源）：${names.join('/')}。`;
+    return `${names.length} 领域（与 config/categories.json 同源）：${names.join('/')}。`;
   }
   // 读配置失败时的退路：不枚举名字，只指向权威出处——
   // 宁可少写，也不要写一份会漂移的副本。
-  return '32 领域清单见 config/categories.json 的 name 字段（本次读取失败，不枚举以免与权威表漂移）。';
+  return '领域清单见 config/categories.json 的 name 字段（本次读取失败，不枚举以免与权威表漂移）。';
 })();
 
 const REMINDER = [
@@ -77,8 +77,10 @@ const REMINDER = [
   '⑤ 禁止跳过域路由自行处理领域判断；确无法派专家须说明原因（路由失败走降级三件套：degraded=true + blocking）。',
   '⑥ 每次派发专家前，主控必须在会话中显示一行「正在调用专家：<专家中文名>」；Agent/Task 的 description 使用「专家：<专家中文名>」，不得只显示 Agent/general-purpose。',
   '【语义精判】本插件不配外部 LLM/Embedding（依赖会话模型，刻意设计）。zcode_expert_system 返回 semantic_selection_required=true 时，其 selected_expert 只是词元计数结果，你（主控）必须自己看 top_candidates[].score_detail 按业务语义复核；要改判用 build_dispatch_for_expert(专家名, task)。',
+  '【领域未安装硬阻断】zcode_expert_system 返回 domain_not_installed=true 时，该领域未安装：confidence 已封顶 0.45，禁止直接派发；须先安装该领域或改用已装领域专家（build_dispatch_for_expert 对未装专家抛 ValueError）。',
   DOMAIN_LINE,
   '【研发工作流】中/大任务走九阶段（分诊→设计→规格→计划→基线→实施→审查→交付→归档），每阶段过门禁并落证据；轻量任务可裁剪但 TDD 与验证不可跳。详细规格见 references/stage-S*.md。',
+  '【工作流适用域】九阶段仅对 workflow_domains.applies_to 的 6 个领域生效；非工作流域 readonly 任务不得降级 general-purpose（fail-closed），只能派白名单专家或阻断；混合领域任务由主控按主诉领域裁定，主控语义精判可覆写。',
   '豁免仅两级：纯闲聊/问候可直答；老板明示豁免专家体系时必须记 Ruling（W10）。',
 ].join('\n');
 

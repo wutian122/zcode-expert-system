@@ -1,16 +1,16 @@
-# ZCode Expert System v3.3.1
+# ZCode Expert System v3.3.2
 
 **English** · [简体中文](README_CN.md)
 ## 🏗️ Plugin Architecture
 
 ### System Overview
 
-ZCode Expert System v3.3.1 is an expert-routing system for ZCode, Claude Code, and Qoder Desktop. It ships the full persona prompts of **331 specialists** from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
+ZCode Expert System v3.3.2 is an expert-routing system for ZCode, Claude Code, and Qoder Desktop. It ships the full persona prompts of specialists (installed per domain) from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
 
 | Axis | Question | Implementation |
 |---|---|---|
 | **Scale axis** | How long to run (which stages, how many gates) | `zcode_dev_workflow.py` → readonly/light/medium/large/bug, `trim_matrix` + `minimum_gates` |
-| **Domain axis** | Which expert handles it | `zcode_expert_system.py` → 32 categories → 331 specialists, `subagent_type` |
+| **Domain axis** | Which expert handles it | `zcode_expert_system.py` → domain categories → specialists (installed per domain), `subagent_type` |
 
 **Two axes are independent**: scale decides stage trimming, domain decides `subagent_type`. All tasks (including readonly and mechanical tasks) must complete both-axis triage — domain routing cannot be skipped (W10).
 
@@ -23,7 +23,7 @@ User task
   │    → how many gates must pass (minimum_gates)              │
   │                                                            │
   └─── Domain axis (zcode_expert_system.py) ──────────────────┐
-       32 categories → 331 specialists                        │
+       domain categories → specialists (per-domain install)  │
        → subagent_type (expert display name)                  │
                                                               ▼
                                        Two-axis dispatch plan
@@ -39,19 +39,19 @@ User task
   ▼
 ┌─────────────────────────────────┐
 │  Layer 1: Task Classification   │
-│  32 top-level categories        │
+│  categories (install per domain) │
 └──────────┬──────────────────────┘
            │
            ▼
 ┌─────────────────────────────────┐
-│  Layer 2: Domain Manager (32)   │
+│  Layer 2: Domain Manager        │
 │  Task decomposition & dispatch  │
 │  addressed by slug `manager-<cat>`│
 └──────────┬──────────────────────┘
            │
            ▼
 ┌─────────────────────────────────┐
-│  Layer 3: Specialist (331)      │
+│  Layer 3: Specialist            │
 │  Registered as host sub-agents  │
 │  addressed by Chinese display   │
 │  name, e.g. "后端架构师"            │
@@ -60,7 +60,7 @@ User task
 
 **Dispatch flow**:
 
-1. **Classify** the task into one of 32 categories (`zcode_expert_system.classify_task_detailed`)
+1. **Classify** the task into one of the configured domain categories (`zcode_expert_system.classify_task_detailed`)
 2. **Route** to the matching domain manager (`manager-<category>`)
 3. **Coarse-screen** candidate specialists in that category (Top-5 by embedding or token-overlap)
 4. **Semantic selection** — the controller (host model) must review `top_candidates[].score_detail` and make the final judgment; Python's choice is only token-counting heuristic, not semantic judgment
@@ -85,7 +85,7 @@ User task
 
 ### Role × Specialist Matrix (Workflow Roles)
 
-Workflow roles are **responsibilities**; 331 specialists are **domain capabilities**. They combine orthogonally:
+Workflow roles are **responsibilities**; specialists are **domain capabilities**. They combine orthogonally:
 
 | Role | Dispatched by | Core constraints |
 |---|---|---|
@@ -219,6 +219,8 @@ Each stage has a clear owner role, gate, evidence level, artifacts, and stop-for
 - **Red Flags** (appear → back to Phase 1): "quick fix first", "try changing X see if works", "skip test manual verify", "I roughly know where" — guesswork fixing is the mother of failure
 
 ### 32 categories
+
+The full registry ships all categories; `--domains` installs a subset. The second-layer domain menu, the internal `--domains` parameter, the `installed-domains.json` registry, the hard block on uninstalled domains, and the 6-domain workflow adaptation are all covered here. Per-category expert counts below are for reference only — the authoritative source is `config/categories.json` + `config/experts.json`.
 
 | Category | Experts | Category | Experts |
 |---|---|---|---|
@@ -485,4 +487,4 @@ Released under the [MIT License](LICENSE).
 
 Expert persona prompts come from the [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) project (MIT).
 
-**ZCode Expert System v3.3.1** — smarter collaboration between AI experts 🚀
+**ZCode Expert System v3.3.2** — smarter collaboration between AI experts 🚀

@@ -15,6 +15,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -442,7 +443,8 @@ RUNTIME_FILES = (
     "zcode_expert_system.py",
     "skill_entry.py",
 )
-RUNTIME_DIRS = ("templates", "references", "agents", "commands", "hooks")
+# P4（T-2.6）：技能目录默认不嵌 agents/ 副本，故 agents 不在运行时组件清单。
+RUNTIME_DIRS = ("templates", "references", "commands", "hooks")
 
 
 def test_skill_carries_runtime_components(sandbox):
@@ -542,3 +544,101 @@ def test_uninstall_removes_pretooluse_guard(sandbox):
     settings = json.loads((qoder / "settings.json").read_text(encoding="utf-8"))
     assert not _guard_hooks(settings), "卸载残留 PreToolUse 守卫"
     assert "Stop" in settings["hooks"], "卸载误删用户 Stop hook"
+
+
+# ===========================================================================
+# T-6.2 §6.2.2：Qoder 按领域安装（M10）
+#   install-qoder.js --domains frontend-client 只部署该领域 9 个 agent；
+#   sqlite agent_profiles 只记录已装领域行（mock sqlite）。
+# ===========================================================================
+
+_FRONTEND_AGENT_FILES = {
+    "manager-frontend-client.md",
+    "expert-engineering-desktop-app-engineer.md",
+    "expert-engineering-frontend-developer.md",
+    "expert-engineering-i18n-engineer.md",
+    "expert-engineering-mobile-app-builder.md",
+    "expert-engineering-mobile-release-engineer.md",
+    "expert-engineering-senior-developer.md",
+    "expert-engineering-webassembly-engineer.md",
+    "expert-engineering-wechat-mini-program-developer.md",
+}
+
+
+def _make_sqlite(db_path, rows):
+    """建一个最小 Qoder main.sqlite：agent_profiles 表 + 预置行。
+
+    rows: [(definition_name, archived_at)]；archived_at=None 表示未归档（活跃）。
+    schema 对齐 qoder-agent-records.js 的 REQUIRED_COLUMNS。
+    """
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db_path))
+    con.execute(
+        "CREATE TABLE agent_profiles ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " definition_name TEXT NOT NULL,"
+        " definition_source_kind TEXT NOT NULL DEFAULT 'user',"
+        " definition_source_owner_id TEXT NOT NULL DEFAULT 'qoder',"
+        " archived_at TEXT,"
+        " updated_at TEXT,"
+        " enabled INTEGER NOT NULL DEFAULT 1,"
+        " revision INTEGER NOT NULL DEFAULT 0)")
+    for name, archived in rows:
+        con.execute(
+            "INSERT INTO agent_profiles (definition_name, definition_source_kind,"
+            " definition_source_owner_id, archived_at, updated_at, enabled, revision)"
+            " VALUES (?, 'user', 'qoder', ?, '2026-12-02T00:00:00.000Z', ?, 0)",
+            (name, archived, 0 if archived else 1))
+    con.commit()
+    con.close()
+
+
+def _sqlite_rows(db_path):
+    con = sqlite3.connect(str(db_path))
+    rows = con.execute(
+        "SELECT definition_name, archived_at, enabled FROM agent_profiles"
+    ).fetchall()
+    con.close()
+    return rows
+
+
+def test_qoder_install_subset(sandbox, tmp_path):
+    """§6.2.2：install-qoder.js --domains frontend-client 只部署该领域 agent，
+    sqlite agent_profiles 只记录已装领域行（未装领域行保持未归档、不被改写）。"""
+    env, home, qoder = sandbox
+    # mock sqlite：预置 frontend（活跃）+ data-database（活跃）两类行
+    db_path = qoder / "main.sqlite"
+    _make_sqlite(db_path, [
+        ("前端开发者", None),                       # frontend 已装 → 应保持活跃
+        ("数据库优化专家", None),                    # data-database 未装 → 不应被本插件归档
+    ])
+    env = dict(env)
+    env["ZES_QODER_DB"] = str(db_path)             # 沙箱硬闸：显式指向 mock 库
+    env["ZES_QODER_ALLOW_EXTERNAL"] = "1"          # qoder 目录在沙箱 HOME 下，放行
+
+    proc = run_qoder(env, "--domains", "frontend-client")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # 1) agents 目录只含 frontend-client 的 9 个 agent
+    agents = qoder / "agents"
+    on_disk = {p.name for p in agents.glob("*.md")}
+    assert on_disk == _FRONTEND_AGENT_FILES, (
+        f"Qoder 应只部署 frontend-client 的 9 个 agent，实际 {len(on_disk)} 个："
+        f"{sorted(on_disk)}")
+
+    # 2) sqlite：frontend 行保持活跃（enabled=1, archived_at=NULL）；
+    #    data-database 行不被本插件归档（仍 enabled=1, archived_at=NULL）
+    rows = {name: (archived, enabled) for name, archived, enabled in _sqlite_rows(db_path)}
+    assert rows.get("前端开发者") == (None, 1), rows
+    assert rows.get("数据库优化专家") == (None, 1), (
+        "未装领域行被本插件误归档：%r" % rows)
+
+    # 3) 部署清单只含 9 个 agent
+    manifest = json.loads(
+        (qoder / "expert-system" / "qoder-deployed.json").read_text(encoding="utf-8"))
+    assert len(manifest["agents"]) == 9, manifest["agents"]
+    assert set(manifest["agents"]) == _FRONTEND_AGENT_FILES
+
+    # 4) 技能目录默认不嵌 agents/ 副本（P4）
+    assert not (qoder / "skills" / "zcode-expert-system" / "agents").exists(), (
+        "技能目录默认不得嵌套 agents/ 副本")

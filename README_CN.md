@@ -1,16 +1,16 @@
-# ZCode Expert System v3.3.1 - ZCode 专家体系
+# ZCode Expert System v3.3.2 - ZCode 专家体系
 
 [English](README.md) · **简体中文**
 ## 🏗️ 架构设计
 
 ### 系统概述
 
-ZCode Expert System v3.3.1 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的 331 位专家完整人格提示词，并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
+ZCode Expert System v3.3.2 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的专家完整人格提示词（按领域安装），并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
 
 | 轴 | 回答问题 | 实现 |
 |---|---|---|
 | **规模轴** | 走不走流程、走多长 | `zcode_dev_workflow.py` → 只读/轻量/中任务/大任务/Bug，决定 `trim_matrix` 与 `minimum_gates` |
-| **域轴** | 派哪位专家 | `zcode_expert_system.py` → 32 大类 → 331 位专家，决定 `subagent_type` |
+| **域轴** | 派哪位专家 | `zcode_expert_system.py` → 领域大类 → 专家（按领域安装），决定 `subagent_type` |
 
 **两轴正交、相互独立**：规模决定阶段裁剪，域决定 `subagent_type`。所有任务（含只读与机械任务）都必须完成两轴分诊，域路由不可跳过（W10）。
 
@@ -23,7 +23,7 @@ ZCode Expert System v3.3.1 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
   │    → 最少过几道门禁（minimum_gates）                    │
   │                                                        │
   └─── 域轴（zcode_expert_system.py）─────────────────────┐
-       32 大类 → 331 位专家                                 │
+       领域大类 → 专家（按领域安装）                │
        → subagent_type（专家中文显示名）                   │
                                                           ▼
                                         二维派发计划（plan）
@@ -39,19 +39,19 @@ ZCode Expert System v3.3.1 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
   ▼
 ┌─────────────────────────────────┐
 │  第一层：任务分类               │
-│  32 个一级大类                  │
+│  第一层：任务分类（领域大类）    │
 └──────────┬──────────────────────┘
            │
            ▼
 ┌─────────────────────────────────┐
-│  第二层：领域总经理（32 个）     │
+│  第二层：领域总经理              │
 │  负责任务分解与专家派发          │
 │  由 slug `manager-<分类>` 派发   │
 └──────────┬──────────────────────┘
            │
            ▼
 ┌─────────────────────────────────┐
-│  第三层：领域专家（331 位）      │
+│  第三层：领域专家                │
 │  已注册为宿主子代理             │
 │  由专家中文显示名派发           │
 └─────────────────────────────────┘
@@ -59,7 +59,7 @@ ZCode Expert System v3.3.1 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
 
 **派发流程**：
 
-1. **任务分类** → 归类为 32 个一级大类之一（`zcode_expert_system.classify_task_detailed`）
+1. **任务分类** → 归类为配置的领域大类之一（`zcode_expert_system.classify_task_detailed`）
 2. **总经理路由** → 对应的领域总经理（`manager-<分类>`）
 3. **专家粗筛** → 从该大类专家中选 Top-5 候选（Embedding 可用时用向量，否则词元重叠打分）
 4. **语义精判** → **主控（会话模型）必须亲自做**；Python 的选择只是词元计数，不是语义判断。`semantic_selection_required=true` 时，主控必须查看 `top_candidates[].score_detail` 按业务语义定夺，必要时用 `build_dispatch_for_expert("<专家名>", task)` 改判
@@ -84,7 +84,7 @@ ZCode Expert System v3.3.1 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
 
 ### 角色 × 专家矩阵（工作流角色）
 
-工作流角色是**职责**，331 位专家是**领域能力**，二者正交组合：
+工作流角色是**职责**，专家是**领域能力**，二者正交组合：
 
 | 角色 | 是否可派 | 核心约束 |
 |---|---|---|
@@ -220,7 +220,9 @@ ZCode Expert System v3.3.1 是适配 ZCode、Claude Code 与 Qoder Desktop 的�
 - **双重确认门**（老板条款）：① 老板选 A/B/C 方案，选定前不动代码；② 选定后确认执行（「好的」「OK」不算，需要「执行/开始/修」等明确动词）
 - **红旗**（出现即回阶段 1）：「先快速修一下」「改改 X 试试」「跳过测试手工验」「我大致知道在哪」——猜测式修复是失败之母
 
-### 32 个一级大类
+### 领域大类（按领域安装）
+
+本节列出 32 个一级大类（按领域安装）；完整注册表随仓库发布，`--domains` 可安装子集。第二层领域菜单、内部 `--domains` 参数、`installed-domains.json` 注册表、未装领域硬阻断、6 域工作流适配均在此说明。下表大类与专家数仅作参考，权威来源以 `config/categories.json` 与 `config/experts.json` 为准。
 
 | 大类 | 专家数 | 大类 | 专家数 |
 |---|---|---|---|
@@ -465,4 +467,4 @@ ZCode/Qoder 走各自安装器）；`ZES_CLAUDE_INSTALL=legacy` 或未检测到 
 
 专家人格提示词来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 开源项目（MIT）。
 
-**ZCode Expert System v3.3.1** - 让 AI 专家协作更智能 🚀
+**ZCode Expert System v3.3.2** - 让 AI 专家协作更智能 🚀

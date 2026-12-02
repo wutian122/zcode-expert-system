@@ -34,6 +34,7 @@ from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKFLOW_PATH = os.path.join(BASE_DIR, "config", "workflow.json")
+CATEGORIES_PATH = os.path.join(BASE_DIR, "config", "categories.json")
 
 OK = "OK"
 WARN = "WARN"
@@ -2821,6 +2822,28 @@ def self_check(wf):
                             errors.append("组件 %r 的必需脚本 %s 路径不存在：%s"
                                           % (comp, script_name, script_rel))
 
+    # 9. workflow_domains.applies_to 存在性 + 成员合法性（T-4.1，P1=A 单一声明源）
+    #    applies_to 成员必须是 config/categories.json 的 key——写错 slug 会让
+    #    工作流适用域判定静默漂移（拼错的域永远不适配，且无人察觉）。
+    wd = wf.get("workflow_domains")
+    if not isinstance(wd, dict):
+        errors.append("缺 workflow_domains 块（工作流适用域唯一声明源，T-4.1）")
+    else:
+        applies = wd.get("applies_to")
+        if not isinstance(applies, list) or not applies:
+            errors.append("workflow_domains.applies_to 必须是非空列表")
+        else:
+            try:
+                with io.open(CATEGORIES_PATH, "r", encoding="utf-8") as f:
+                    cat_keys = set(json.load(f).keys())
+            except (OSError, ValueError):
+                cat_keys = None
+            if cat_keys is not None:
+                bad = [m for m in applies if m not in cat_keys]
+                if bad:
+                    errors.append("workflow_domains.applies_to 含非 categories.json "
+                                  "key 的成员：%r" % bad)
+
     return errors
 
 
@@ -2857,7 +2880,8 @@ def explain(ctx):
 # 主流程
 # ---------------------------------------------------------------------------
 
-def run(change=None, plan=None, scale=None, root=None, expect_archive=False):
+def run(change=None, plan=None, scale=None, root=None, expect_archive=False,
+        workflow_domain=None):
     wf = load_workflow()
     if root:
         root = os.path.abspath(root)
@@ -2961,7 +2985,25 @@ def run(change=None, plan=None, scale=None, root=None, expect_archive=False):
     stage_ids = [s["id"] for s in wf["stages"]]
     checkers = [(_BY_ID[sid], sid) for sid in stage_ids if sid in _BY_ID]
 
+    # T-4.5：工作流适用域判定——非工作域全阶段 SKIP（九阶段不适用）。
+    # 传入 --workflow-domain 时按该 slug 判；不传时从账本读「工作流适配：否」。
+    _applies_to = set((wf.get("workflow_domains") or {}).get("applies_to") or [])
+    non_workflow = False
+    if workflow_domain is not None:
+        non_workflow = workflow_domain not in _applies_to
+    elif ctx.get("ledger"):
+        # 显式三态：read 返回 None（读不出）与空串（真空）不混同（P8 护栏）。
+        _ltext = read(ctx["ledger"])
+        non_workflow = _ltext is not None and "工作流适配：否" in _ltext
+
     for fn, sid in checkers:
+        if non_workflow:
+            rep.add(gate_label(wf, sid), "阶段已裁剪（非工作流域）", SKIP,
+                    "[inapplicable:workflow_domain] %s ∉ workflow_domains.applies_to"
+                    % (workflow_domain or "账本:工作流适配=否"),
+                    id="%s.WORKFLOW_DOMAIN" % sid,
+                    reason="inapplicable:workflow_domain")
+            continue
         trim = "必" if not scale_valid else trim_of(wf, scale_key, sid)
         if trim == "-":
             rep.add(gate_label(wf, sid), "阶段已裁剪（trim_matrix）", SKIP,
@@ -3144,11 +3186,13 @@ def main(argv=None):
     ap.add_argument("--emit-evidence", action="store_true",
                     help="把核对结果落盘为独立证据片段"
                          "（evidence/verify-<ts>.json），不改账本")
+    ap.add_argument("--workflow-domain", metavar="<slug>",
+                    help="工作流适用域判定：传入 category slug；非 6 域则全 SKIP")
     args = ap.parse_args(argv)
 
     # 非法 --scale 走参数错误（rc=2），与「内容不合格」（rc=1）区分开。
     # 不做宽容匹配：`Medium`/` medium` 一律拒绝——门禁参数不接受猜测，
-    # 否则一次笔误会变成一次未声明的门禁裁剪，而报告里看不出异常。
+    # 否则一次笔误会变成一次未经声明的门禁裁剪，而报告里看不出异常。
     # 这里显式 print + return 2 而非 argparse.error()（后者抛 SystemExit），
     # 使 main() 保持「返回码函数」契约，便于被测试与库调用方直接消费。
     if args.scale is not None:
@@ -3156,6 +3200,20 @@ def main(argv=None):
         if not valid:
             print("参数错误：--scale 取值非法：%r（可选：%s）"
                   % (args.scale, "|".join(scale_keys(wf))), file=sys.stderr)
+            return 2
+
+    # T-4.5：--workflow-domain 非法 slug 校验（对齐 --scale 非法 rc=2）。
+    # applies_to 成员必须是 categories.json 的 key（T-4.1 self_check 已守卫）。
+    try:
+        with io.open(CATEGORIES_PATH, "r", encoding="utf-8") as f:
+            cat_keys = set(json.load(f).keys())
+    except (OSError, ValueError):
+        cat_keys = None
+    if args.workflow_domain is not None:
+        if cat_keys is None or args.workflow_domain not in cat_keys:
+            print("参数错误：--workflow-domain 取值非法：%r（可选：%s）"
+                  % (args.workflow_domain, "|".join(sorted(cat_keys or []))),
+                  file=sys.stderr)
             return 2
 
     if args.self_check:
@@ -3172,7 +3230,8 @@ def main(argv=None):
 
     rep, ctx = run(change=args.change, plan=args.plan,
                    scale=args.scale, root=args.root,
-                   expect_archive=args.expect_archive)
+                   expect_archive=args.expect_archive,
+                   workflow_domain=args.workflow_domain)
     rc = 1 if rep.has_fail() else 0
     ev_path = None
     if args.emit_evidence:

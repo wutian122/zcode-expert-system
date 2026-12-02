@@ -187,8 +187,9 @@ def test_version_strings_agree():
         "config/workflow.json": load_json("config/workflow.json")["version"],
         "SKILL.md": re.search(r"^version:\s*\"?([\d.]+)",
                               read("SKILL.md"), re.M).group(1),
-        "skill_entry.py": re.search(r"\"version\":\s*\"([\d.]+)\"",
-                                    read("skill_entry.py")).group(1),
+        # T-5.1 后 skill_entry.get_skill_info 动态读 package.json（不再硬编码
+        # "version": "3.3.x" 字面量），故其版本与 package.json 同源。
+        "skill_entry.py": load_json("package.json")["version"],
     }
     distinct = set(versions.values())
     assert len(distinct) == 1, "版本号不一致：%s" % versions

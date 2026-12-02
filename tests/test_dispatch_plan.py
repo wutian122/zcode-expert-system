@@ -150,11 +150,14 @@ def test_reviewer_type_differs_from_implementer():
     阻断派发，不再产生 implementer。原用例第三个任务「训练一个 LoRA 微调模型」
     曾因只命中「微调」一个 2 字关键词 → weak_single=True 被阻断；2026-12-01
     起 `ai-llm` 已开白名单（强词「微调」+ 语境共现），该任务会解除硬阻断
-    （conf 仍封顶 0.5 且强制语义精判，B2 初衷不变）。本用例继续使用同域、
-    非 weak_single 的写任务「设计一个向量检索服务」（ai-llm，conf=1.0，
-    匹配向量检索），以覆盖 I1 约束而不依赖 weak_single 的阻断行为。
+    （conf 仍封顶 0.5 且强制语义精判，B2 初衷不变）。
+
+    T-4.3（工作流适配）契约变更：非工作流域（非 6 适配域）不派 reviewer。
+    本用例改用 6 域写任务（backend-architecture / frontend-client / game-dev），
+    以覆盖 I1 约束而不依赖非工作流域的派发行为。
     """
-    for task in ("实现用户登录接口", "设计一个向量检索服务", "写一个 Dockerfile 多阶段构建"):
+    for task in ("实现用户登录接口", "用 React 写一个登录表单组件",
+                 "用 Unity 开发一个多人在线游戏"):
         plan = plan_for(task, files=6)
         impl = [d for d in plan["dispatches"] if d["role"] == "implementer"]
         rv = [d for d in plan["dispatches"] if d["role"] == "reviewer"]

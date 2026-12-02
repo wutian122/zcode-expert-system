@@ -33,6 +33,7 @@ Git Bash 风格的 `/tmp/...` 会让 node 找不到目录——`tmp_path` 给出
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -596,3 +597,129 @@ def test_reminder_review_own_output_needs_independent_expert():
         "R-2：缺「独立专家」锚点——复核自己产出必须派独立专家")
     assert "实施者" in ctx and "审查者" in ctx, (
         "R-2：缺「实施者≠审查者」锚点（复核自己产出不得自审）")
+
+
+# ===========================================================================
+# T-6.4 §6.4.1：守卫四闸门适配（whitelist / fail-open / 已装专家 allow）
+#   subprocess 真跑 hooks/guard-dispatch.mjs，在沙箱 HOME 下写注册表，
+#   绝不接触真实 ~/.zcode / ~/.claude / ~/.qoder。
+# ===========================================================================
+
+_GUARD = PROJECT_ROOT / "hooks" / "guard-dispatch.mjs"
+
+pytestmark_node_hooks = pytest.mark.skipif(
+    shutil.which("node") is None, reason="环境无 node，跳过 guard 四闸门用例")
+
+
+def _expert_name(category: str) -> str:
+    """取某领域第一名专家（与 test_domain_not_installed.py 同口径）。"""
+    experts = json.loads((PROJECT_ROOT / "config" / "experts.json").read_text(
+        encoding="utf-8"))
+    if isinstance(experts, dict):
+        experts = experts.get("experts", [])
+    return next(e["name"] for e in experts if e.get("category") == category)
+
+
+_DATA_EXPERT_HOOKS = _expert_name("data-database")
+_FRONTEND_EXPERT_HOOKS = _expert_name("frontend-client")
+
+
+def _write_registry_hooks(home: Path, domains):
+    """在沙箱 HOME 下为三宿主各写注册表（只装给定领域）。
+
+    guard 的 loadAllInstalledDomains 遍历 zcode/claude-code/qoder，任一
+    宿主注册表缺失 → 返回 null（全量兼容，不减）。必须三宿主都有
+    注册表，白名单收窄才会生效。
+    """
+    for host, base in (("zcode", home / ".zcode"),
+                       ("claude-code", home / ".claude"),
+                       ("qoder", home / ".qoder")):
+        d = base / "expert-system"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "installed-domains.json").write_text(
+            json.dumps({"version": "3.3.1", "host": host, "domains": list(domains),
+                        "updatedAt": "2026-12-02T10:00:00.000Z"}, ensure_ascii=False),
+            encoding="utf-8")
+
+
+def _run_guard_hooks(home: Path, log_dir: Path, subagent_type: str):
+    env = dict(os.environ)
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    env["HOMEDRIVE"] = home.drive or "C:"
+    env["HOMEPATH"] = str(home)[len(home.drive):] if home.drive else str(home)
+    env["ZES_GUARD_MODE"] = "enforce"
+    env["ZES_GUARD_LOG_DIR"] = str(log_dir)
+    for k in ("QODER_HOME", "QODER_PRODUCT_ID", "CLAUDE_PLUGIN_ROOT",
+              "CLAUDE_PROJECT_DIR", "ZCODE_PLUGIN_ROOT", "ZCODE_HOME",
+              "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
+              "ZES_GUARD_HOST"):
+        env.pop(k, None)
+    payload = {"hook_event_name": "PreToolUse", "tool_name": "Task",
+               "tool_input": {"subagent_type": subagent_type}}
+    p = subprocess.run(["node", str(_GUARD)],
+                       input=json.dumps(payload).encode("utf-8"),
+                       capture_output=True, env=env, timeout=60)
+    decision = None
+    if p.stdout.strip():
+        try:
+            decision = json.loads(p.stdout.decode("utf-8"))[
+                "hookSpecificOutput"]["permissionDecision"]
+        except Exception:
+            decision = None
+    # reason_code 落在审计日志（guard-audit.jsonl 最后一行），stdout 只有 reason 文本
+    reason_code = None
+    audit = Path(log_dir) / "guard-audit.jsonl"
+    if audit.exists():
+        lines = [ln for ln in audit.read_text(encoding="utf-8").splitlines()
+                 if ln.strip()]
+        if lines:
+            try:
+                reason_code = json.loads(lines[-1]).get("reason_code")
+            except Exception:
+                reason_code = None
+    return p.returncode, decision, reason_code, p.stdout.decode(
+        "utf-8", "replace")
+
+
+@pytestmark_node_hooks
+def test_guard_whitelist_uninstalled_expert_denies(tmp_path):
+    """whitelist 闸门：未装专家 → deny + reason_code=domain_not_installed（M5）。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    _write_registry_hooks(home, ["frontend-client"])  # 只装前端，data-database 未装
+    log_dir = tmp_path / "audit"
+    log_dir.mkdir()
+
+    rc, decision, reason_code, out = _run_guard_hooks(
+        home, log_dir, _DATA_EXPERT_HOOKS)
+    assert decision == "deny", (rc, out)
+    assert reason_code == "domain_not_installed", (reason_code, out)
+
+
+@pytestmark_node_hooks
+def test_guard_whitelist_installed_expert_allows(tmp_path):
+    """whitelist 闸门：已装专家 → allow（回归，防收窄过度）。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    _write_registry_hooks(home, ["frontend-client"])  # frontend-client 已装
+    log_dir = tmp_path / "audit"
+    log_dir.mkdir()
+
+    rc, decision, reason_code, out = _run_guard_hooks(
+        home, log_dir, _FRONTEND_EXPERT_HOOKS)
+    assert rc == 0 and decision is None, (rc, out)
+
+
+@pytestmark_node_hooks
+def test_guard_registry_missing_allows_all(tmp_path):
+    """注册表缺失 → 全集放行（fail-open，§3.6.3）：data-database 专家不被阻断。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    # 不写任何 installed-domains.json → loadAllInstalledDomains 返回 null → 全集
+    log_dir = tmp_path / "audit"
+    log_dir.mkdir()
+
+    rc, decision, reason_code, out = _run_guard_hooks(
+        home, log_dir, _DATA_EXPERT_HOOKS)
+    assert rc == 0 and decision is None, (rc, out)

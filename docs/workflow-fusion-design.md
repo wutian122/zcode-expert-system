@@ -21,13 +21,13 @@
 |---|---|---|
 | **OpenSpec** | 规格真相源：proposal / design / tasks / delta spec 四件产物，delta 可机械合并；已内置为 `scripts/openspec_engine.py`（8 个子命令：list / new-change / status / instructions / validate / sync-specs / archive-change / validate-specs），纯 Python 标准库，无需外部 OpenSpec CLI | 只管「规格写没写」，不管「实施有没有按规格做」 |
 | **Superpowers** | 执行纪律：TDD、根因调查、审查派发、验证门函数；已收编为 `zes-*` 技能（vendor/skills/zes-*） | 纪律靠自觉执行，没有机械核验 |
-| **多 Agent** | 领域能力：331 位专家按域派发 | 派发后缺少状态与证据的追踪 |
+| **多 Agent** | 领域能力：领域专家按域派发（按领域安装） | 派发后缺少状态与证据的追踪 |
 
 融合的判断是：**把 Superpowers 的纪律变成 OpenSpec 的产物，再用一个机械核对脚本盯住产物。**
 
 于是有了两轴：
 
-- **域轴**（`zcode_expert_system.py`）：这活该派谁 —— 32 类 → 331 专家
+- **域轴**（`zcode_expert_system.py`）：这活该派谁 —— 领域大类 → 专家（按领域安装）
 - **规模轴**（`zcode_dev_workflow.py`）：这活要走多长流程 —— 只读/轻量/中/大/Bug
 
 两轴正交：规模决定阶段裁剪，域决定 `subagent_type`。
