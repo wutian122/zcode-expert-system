@@ -1301,7 +1301,7 @@ function prettoolMatcher(json) {
  * ZCode 用户级配置的**唯一**权威路径。
  *
  * 宿主 `hookRunner` 的构造门只读这一份 `hooks.enabled`（README_CN「MOUNTED 判定」
- * 与 `docs/guard-fix-plan-v2.md` §7.1 事实基线同源；`docs/dispatch-gate-audit.md`
+ * 事实基线以本文件与 tests/test_guard_anchor.py 为准。
  * 也以 `~/.zcode/cli/config.json` 指称用户级 hooks 配置）。
  *
  * 轮 12：`~/.zcode/config.json`、`~/.zcode/settings.json` 曾是「候选」，实测没有任何
