@@ -80,12 +80,14 @@
  */
 
 import { readdirSync, readFileSync, writeFileSync, statSync, existsSync,
-  appendFileSync, mkdirSync, unlinkSync, accessSync, constants as fsConstants }
+  appendFileSync, mkdirSync, unlinkSync, accessSync, constants as fsConstants,
+  openSync, readSync, closeSync }
   from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { StringDecoder } from 'node:string_decoder';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -220,7 +222,8 @@ function installerDefaultCandidates() {
     }
     const m = String(raw || '').trim().toLowerCase();
     if (!m) continue;
-    out.push({ mode: MODE_RANK[m] === undefined ? 'enforce' : m,
+    // P2-1：`MODE_RANK[m]` 会沿原型链命中 constructor/toString 等，须用 hasOwn。
+    out.push({ mode: !Object.hasOwn(MODE_RANK, m) ? 'enforce' : m,
       source: 'installer_default', path: p });
   }
   return out;
@@ -241,7 +244,8 @@ function modeInfo() {
   if (raw != null && raw !== '') {
     const m = String(raw).trim().toLowerCase();
     // 严格白名单：未设置 → shadow；拼错（1/true/"enforce " 之外）→ enforce。
-    cands.push({ mode: MODE_RANK[m] === undefined ? 'enforce' : m, source: 'host_env' });
+    // P2-1：用 hasOwn 而非 `MODE_RANK[m]===undefined`，堵原型链穿透（constructor 等）。
+    cands.push({ mode: !Object.hasOwn(MODE_RANK, m) ? 'enforce' : m, source: 'host_env' });
   }
   cands.push(...installerDefaultCandidates());
   if (!cands.length) {
@@ -320,21 +324,22 @@ function installedDomainsModule() {
 
 /** 聚合三宿主已装领域（并集）。
  * 任一宿主注册表缺失（loadInstalledDomains===null）→ 全量兼容 → 返回 null（不减）。
- * installed-domains.js 不可 require → 返回 null（fail-open，§3.6.3）。
- * 返回 Set<slug> 表示已装领域。
+ * P2-5：installed-domains.js 不可 require → 返回 false（fail-closed，区别于 null=宿主缺失）。
+ * 返回 Set<slug> 表示已装领域；false 表示不可 require（调用方须 deny）。
  */
 function loadAllInstalledDomains() {
   const mod = installedDomainsModule();
   if (!mod || typeof mod.loadAllInstalledDomains !== 'function') {
     try {
-      process.stderr.write('[guard] sync_warning: installed-domains.js 不可 require，loadWhitelist 回退全集（不减未装领域）\n');
+      process.stderr.write('[guard] sync_warning: installed-domains.js 不可 require，loadWhitelist fail-closed（deny）\n');
     } catch { /* ignore */ }
-    return null;
+    return false;
   }
   try {
     return mod.loadAllInstalledDomains();
   } catch {
-    return null;
+    // P2-5：require 成功但调用异常同样 fail-closed。
+    return false;
   }
 }
 
@@ -363,8 +368,11 @@ function loadWhitelist() {
   }
 
   // T-3.6（§3.6.1）：全集减去「未装领域的 manager + expert_ids」。
-  // loadAllInstalledDomains() 返回 null = 注册表缺失/不可 require → 全量兼容（不减）。
+  // loadAllInstalledDomains() 返回 null = 注册表缺失 → 全量兼容（不减）；
+  // 返回 false = 不可 require → fail-closed（deny）。
   const installed = loadAllInstalledDomains();
+  // P2-5：false = 不可 require（fail-closed）→ deny（返回 null 让 loadWhitelist ok=false）。
+  if (installed === false) return null;
   const uninstalled = new Set();   // 未装领域的 agent 名（供 decide 判 reasonCode）
   if (installed !== null) {
     for (const [agent, slug] of domainOf) {
@@ -451,6 +459,8 @@ function anchorCanonical(a) {
     anchorTaskHash(a.task), a.issued_at, a.nonce, a.project_hash,
     a.agent];
   if (version === SIG_VERSION_V3) parts.push(String(a.degrade_scope || ''));
+  // P2-3：字段含 `|` 会破坏 canonical 分隔，拒绝（当前 331 专家名不含 `|`）。
+  if (parts.some((p) => String(p == null ? '' : p).includes('|'))) return null;
   return parts.join('|');
 }
 
@@ -520,6 +530,8 @@ function verifyAnchor(data, projectHash) {
   }
   if (!sigBuf || sigBuf.length !== 32) return { ok: false, reason: 'bad_signature' };
   const canonical = anchorCanonical(data);
+  // P2-3：canonical 含 `|` 等非法分隔 → null → 按验签失败处理（fail-closed）。
+  if (!canonical) return { ok: false, reason: 'bad_signature' };
   // key_id 只是「先试哪一把」的提示，不是信任依据：命中失败再全试，
   // 这样密钥轮换（旧 key_id 的锚点仍由旧密钥验签）不会误伤。
   const prefer = keys.filter((k) => k.id === data.key_id);
@@ -584,10 +596,20 @@ function sddRootOf(cwd) {
 // --- 账本读取（Scale + plan_id 双链锚） -------------------------------------
 
 function ledgerHead(path) {
+  // P2-4：只读前 4096 字节（约 60 行），避免大账本整文件读入逼近超时。
+  let fd;
   try {
-    return readFileSync(path, 'utf8').split(/\r?\n/).slice(0, 60).join('\n');
+    fd = openSync(path, 'r');
+    const buf = Buffer.alloc(4096);
+    const n = readSync(fd, buf, 0, 4096, 0);
+    // 复核修正：StringDecoder 会缓存被 4096 字节边界切开的多字节 UTF-8 序列，
+    // 避免 toString('utf8') 在边界处产出 U+FFFD。
+    const head = new StringDecoder('utf8').write(buf.slice(0, n));
+    return head.split(/\r?\n/).slice(0, 60).join('\n');
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
   }
 }
 
@@ -609,6 +631,19 @@ function parseScaleHead(head) {
   return null;
 }
 
+// P1-12：终态账本（DONE/PARKED/COMPLETE）不再授权 general-purpose 降级。
+// 与 prepend-global-rules-reminder.mjs 的 TERMINAL 判定同口径。
+const TERMINAL_STATUSES = new Set(['DONE', 'PARKED', 'COMPLETE']);
+function isTerminalLedger(ledgerPath) {
+  // P2 复审 #4：复用 ledgerHead（已只读前 4096 字节），不整文件读。
+  // 边界：Overall Status 若落在前 4096 字节之外，会判为非终态（fail-open）；
+  // 模板布局下状态行在前 24 行，实际不触发。
+  const head = ledgerHead(ledgerPath);
+  if (!head) return false;   // 读失败按未终态处理（fail-open，与既有行为一致）
+  const m = head.match(/^#+\s*Overall Status\s*\n+\s*(\S+)/m);
+  return !!(m && TERMINAL_STATUSES.has(m[1].trim()));
+}
+
 /** 最新活跃账本（跳过已归档与无 progress.md 的目录），只在项目根下枚举。 */
 function findLedger(cwd) {
   const sdd = sddRootOf(cwd);
@@ -628,6 +663,8 @@ function findLedger(cwd) {
       // 归档探测失败按未归档处理（与既有行为一致）
     }
     const ledger = join(sdd, name, 'progress.md');
+    // P1-12：跳过终态账本，已完成计划不再被选为降级依据。
+    if (isTerminalLedger(ledger)) continue;
     try {
       const st = statSync(ledger);
       if (st.isFile() && st.mtimeMs > bestMtime) {
@@ -869,7 +906,8 @@ function denyReason(rawAgent, names) {
 function decide(tool, input, whitelist, cwd) {
   if (tool === 'Workflow') return decideWorkflow(input, whitelist, cwd);
 
-  const raw = input && input.subagent_type;
+  // P2-2：审计读 `subagent_type || agentType`，判定须同口径（否则 agentType 派发被误 deny）。
+  const raw = input && (input.subagent_type || input.agentType);
   const agent = normalizeAgent(raw);
   if (!agent) {
     return { decision: 'deny', basis: 'fail_closed', reasonCode: 'missing_subagent_type',

@@ -26,8 +26,9 @@
  * 1. **先校验、后动手**：所有前置校验（源树完整性）必须在任何 `rmSync` 之前。
  *    旧实现先删插件缓存与用户技能目录，最后才校验 agents/ 是否存在——
  *    缺 agents/ 时用户得到「旧的已删、新的没装」且无回滚。
- * 2. **删前备份、成功才清**：覆盖 `~/.zcode/skills/<name>/`（用户目录，不是缓存）
- *    前先 rename 成 `.bak-<ts>`；部署成功且自检通过后才删备份，中途失败则回滚。
+ * 2. **删前备份、失败保留**：覆盖 `~/.zcode/skills/<name>/`（用户目录，不是缓存）
+ *    前先 rename 成 `.bak-<ts>`；部署成功且自检通过后才删备份，中途失败则**保留**
+ *    备份并打印路径（不自动回滚，由用户手工 rename 恢复）。
  * 3. **集合幂等**：重装时删除「旧清单有、本次源没有」的陈旧 agent。
  *    旧实现只写不删，源里删掉的专家会变成永久幽灵（清单也不记录，卸载删不掉）。
  * 4. **`--dry-run` 先看再删**：只打印将要删除的绝对路径与数量，零写入。
@@ -253,6 +254,184 @@ function agentFileDomain(file) {
   if (file.startsWith('expert-')) {
     const eid = file.slice(0, -'.md'.length);
     return EXPERT_CATEGORY[eid] || null;
+  }
+  return null;
+}
+
+/**
+ * 计算应删除的陈旧子代理（P0-2：只删上次安装清单记录过、本次不再部署的文件）。
+ *
+ * 旧实现遍历目标目录**全部** `.md`，`agentFileDomain() === null` 即判陈旧——
+ * 会把用户自建的 `my-helper.md` 与其他插件投放的 `.md` 一起删掉（无备份）。
+ * 现在：
+ *   · 目录里存在但 `previousAgents` 未记录的文件一律保留；
+ *   · 无法判定领域的文件保守保留（与 `agentFileDomain` 的 null 契约一致）；
+ *   · 只有「清单记录过 + 本次不再部署 + 领域不在保留集」才删除。
+ *
+ * P0-2 返工（缺陷 A）：再加 **HEAD 语义**——源树里已删除、但清单记录过的
+ * agent 必须清理，且优先于 preserveDomains。否则全量安装时
+ * `preserveDomains = 注册表 32 域 ∪ 本次 32 域` 会把「源已删」的专家永久
+ * 判为保留（`install.js` 步骤 3 的注释承诺落空）。
+ *
+ * @param {object} p
+ * @param {string[]} p.existingDestFiles 目标目录现有 .md 文件名
+ * @param {string[]} p.selectedFiles     本次部署的 agent 文件名
+ * @param {string[]} p.previousAgents    上次 deployed-agents.json 记录的 agent
+ * @param {string[]} p.preserveDomains   保留领域（注册表已装 ∪ 本次选中）
+ * @param {string[]|Set<string>|null} [p.sourceSet] 本次源树 `agents/*.md` 文件名；
+ *   传入时启用「源已删 → 陈旧」判定；不传（旧调用/单测）保持历史行为。
+ * @returns {string[]} 应删除的文件名
+ */
+function computeStaleAgents({ existingDestFiles = [], selectedFiles = [],
+  previousAgents = [], preserveDomains = [], sourceSet = null } = {}) {
+  const selected = new Set(selectedFiles);
+  const previous = new Set(previousAgents);
+  const preserve = new Set(preserveDomains);
+  const source = sourceSet instanceof Set ? sourceSet
+    : (Array.isArray(sourceSet) ? new Set(sourceSet) : null);
+  return existingDestFiles.filter((name) => {
+    if (selected.has(name)) return false;   // 本次部署 → 保留
+    // 源里已删 + 清单记录过 → 陈旧（HEAD 语义；优先于 preserveDomains）。
+    if (source !== null && !source.has(name) && previous.has(name)) return true;
+    if (!previous.has(name)) return false;  // 清单未记录 → 保留（用户/其他插件）
+    const dom = agentFileDomain(name);
+    if (dom === null) return false;         // 无法判定归属 → 保守保留
+    return !preserve.has(dom);              // 记录过且领域不再保留 → 陈旧
+  });
+}
+
+/**
+ * 计算清单幽灵（P0-2 返工 · 缺陷 B）：上次清单记录过、源里已删且磁盘也
+ * 不存在。这类名字不会被 computeStaleAgents 看到（它只遍历磁盘），必须在
+ * 写回清单前剔除；否则 `thisPluginAgents = previous ∪ deployed − stale`
+ * 会把它永久写回 deployed-agents.json。
+ *
+ * @param {object} p
+ * @param {string[]} p.previousAgents    上次清单记录的 agent
+ * @param {string[]|Set<string>|null} [p.sourceSet] 本次源树 agents/*.md
+ * @param {string[]} p.existingDestFiles 目标目录现有 .md
+ * @returns {string[]} 应从清单移除的幽灵条目
+ */
+function computeGhostAgents({ previousAgents = [], sourceSet = null,
+  existingDestFiles = [] } = {}) {
+  const source = sourceSet instanceof Set ? sourceSet
+    : (Array.isArray(sourceSet) ? new Set(sourceSet) : null);
+  if (source === null) return [];
+  const existing = new Set(existingDestFiles);
+  return previousAgents.filter(
+    (name) => !source.has(name) && !existing.has(name));
+}
+
+/**
+ * 计算「本次安装应管理的 agent 文件名」全集（P0-2-C 返工）。
+ *
+ * 数量校验不能只算源树侧期望（expectedSet）再与磁盘并排打印——那只是两个
+ * 数字，集合差异被吞掉。预期管理集 = 旧清单 ∪ 本次部署，且领域仍在保留集：
+ *   · 领域已不保留的旧条目交给 computeStaleAgents 清理，不纳入；
+ *   · `agentFileDomain() === null`（用户改名/未知归属）不纳入——不得因
+ *     用户改名把原文件判缺失再自愈出一个重复 agent。
+ *
+ * @param {object} p
+ * @param {string[]} p.previousAgents  上次清单记录的 agent
+ * @param {string[]} p.selectedFiles   本次部署的 agent
+ * @param {string[]} p.preserveDomains 保留领域（注册表已装 ∪ 本次选中）
+ * @returns {string[]} 应存在于用户级 agents/ 的受管文件
+ */
+function computeExpectedManagedAgents({ previousAgents = [],
+  selectedFiles = [], preserveDomains = [] } = {}) {
+  const preserve = new Set(preserveDomains);
+  const expected = [];
+  for (const name of new Set([...previousAgents, ...selectedFiles])) {
+    const dom = agentFileDomain(name);
+    if (dom === null) continue;        // 未知归属/用户改名 → 不纳入数量校验
+    if (!preserve.has(dom)) continue;  // 领域不再保留 → stale 会清理
+    expected.push(name);
+  }
+  return expected;
+}
+
+/**
+ * 将预期管理集与磁盘/源树对账（P0-2-C 返工，纯函数便于单测）。
+ *
+ * 分类：
+ *   · 磁盘已有 → 通过；
+ *   · 磁盘缺 + 源树仍有 → heal（自愈补拷，补拷后仍需复核）；
+ *   · 磁盘缺 + 源树也没有 + 本次选中 → fatal（部署残缺，硬失败）；
+ *   · 磁盘缺 + 源树也没有 + 非本次选中 → drop（正式移除专家等合法路径，
+ *     从清单剔除 + WARN，不阻断）。
+ *
+ * @param {object} p
+ * @param {string[]} p.expectedManaged 预期受管文件
+ * @param {string[]|Set<string>|null} [p.sourceSet] 源树 agents/*.md
+ * @param {string[]} p.diskSet 用户级 agents/ 现有 .md
+ * @param {string[]} p.selectedFiles 本次部署文件
+ * @returns {{heal: string[], drop: string[], fatal: string[]}}
+ */
+function reconcileManagedAgents({ expectedManaged = [], sourceSet = null,
+  diskSet = [], selectedFiles = [] } = {}) {
+  const source = sourceSet instanceof Set ? sourceSet
+    : new Set(sourceSet || []);
+  const disk = new Set(diskSet || []);
+  const selected = new Set(selectedFiles || []);
+  const heal = [];
+  const drop = [];
+  const fatal = [];
+  for (const name of new Set(expectedManaged)) {
+    if (disk.has(name)) continue;
+    if (source.has(name)) {
+      heal.push(name);                 // 源树仍在 → 自愈
+    } else if (selected.has(name)) {
+      fatal.push(name);                // 本次部署的源都没有 → 部署残缺
+    } else {
+      drop.push(name);                 // 源已删的旧条目 → 清单剔除
+    }
+  }
+  return { heal, drop, fatal };
+}
+
+/**
+ * 提取 agent md 的 frontmatter name（剥掉包裹引号），用于「疑似改名」识别。
+ * `buildAgentFile` 输出 `name: "<中文名>"`，故部署件与源件的 name 相同。
+ */
+function frontmatterNameOf(rawContent) {
+  try {
+    const { frontmatter } = parseMarkdown(rawContent);
+    return String(frontmatter.name || '').replace(/^["']+|["']+$/g, '').trim();
+  } catch (err) {
+    return '';
+  }
+}
+
+/**
+ * heal 补拷前的「疑似改名」识别：原名文件在磁盘缺失，但磁盘上有一个
+ * **非本插件管理**的文件与源件 frontmatter name 完全相同 → 判为用户改名。
+ *
+ * 命中则调用方**不补拷**（否则原名复活、与改名件重复），并把原名从清单
+ * 剔除，用户改名件原样保留。只有 name 精确相同才判改名：用户自建文件
+ * （name 不同）不会阻止其他文件的 heal。
+ *
+ * @param {object} p
+ * @param {string} p.file            原名（源树文件名）
+ * @param {string} p.sourceRaw       原名源文件全文
+ * @param {string[]} p.unmanagedFiles 非本插件管理的磁盘文件名
+ * @param {(name: string) => string} p.readFile  读取磁盘文件全文
+ * @returns {string|null} 疑似改名件文件名；无命中返回 null
+ */
+function detectRenamedAgent({ file, sourceRaw, unmanagedFiles = [],
+  readFile } = {}) {
+  const srcName = frontmatterNameOf(sourceRaw);
+  if (!srcName || typeof readFile !== 'function') return null;
+  for (const candidate of unmanagedFiles) {
+    if (candidate === file) continue;
+    let candidateRaw;
+    try {
+      candidateRaw = readFile(candidate);
+    } catch (err) {
+      // 读不到（并发删除 / EISDIR / 被占用）的文件不可能是改名件：跳过，
+      // 落回正常补拷。绝不让单次读取失败把整个安装器炸掉。
+      continue;
+    }
+    if (frontmatterNameOf(candidateRaw) === srcName) return candidate;
   }
   return null;
 }
@@ -484,14 +663,31 @@ function normalizeSkillMd(content) {
 
 function readInstalledPlugins(file) {
   if (!fs.existsSync(file)) return { version: 1, plugins: [] };
-  return JSON.parse(fs.readFileSync(file, 'utf8'));
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    // 复核修正：解析失败必须返回 null 并让调用方中止，绝不能返回空表——
+    // 空表会被调用方 upsert 后写回，清空宿主里其他插件的注册条目（数据丢失）。
+    log(`❌ 宿主插件注册表解析失败（${file}）：${e.message}`);
+    log('   文件未被改动。请先修复或移走该文件后重试；损坏前内容可能在同目录 .bak-* 中。');
+    return null;
+  }
 }
 
 function writeInstalledPlugins(file, data) {
   if (fs.existsSync(file)) {
     fs.copyFileSync(file, `${file}.bak-${Date.now()}`);
   }
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+  // P1-15：原子写——先写临时文件再 rename，避免写一半崩溃损坏注册表。
+  const tmp = `${file}.tmp-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    // rename/写失败时清理 tmp，避免残留垃圾文件（对齐 installed-domains.js 兜底）。
+    try { if (fs.existsSync(tmp)) fs.rmSync(tmp); } catch { /* 忽略 */ }
+    throw e;
+  }
 }
 
 // ---- 图标修复：本地 marketplace 注入 / 清理（C2，2026-11-23）----
@@ -589,16 +785,14 @@ function injectIconMarketplace(zcodeDir) {
         const hadLegacy = LEGACY_PLUGIN_ID in ep;
         const hadNew = `${PLUGIN_NAME}@${ICON_MARKETPLACE_ID}` in ep;
         if (hadLegacy || hadNew) {
-          // M3（2026-11-23）：尊重用户显式 false。旧实现
-          // `hadLegacy ? ep[legacy] : ep[new]` 在新键已存在且为 false 时
-          // 会被 hadNew 分支读出 false 又被 `=== false ? false : true`
-          // 覆盖——看起来保留了 false，但若新键缺失而旧键为 false，
-          // `ep[new]` 是 undefined，`undefined === false` 为 false → true，
-          // 用户禁用被翻回启用。改为 `(ep[new] ?? true)`：新键缺失时
-          // 默认 true（新装机默认启用），legacy=false 时保留 false。
-          const value = hadLegacy ? ep[LEGACY_PLUGIN_ID] : (ep[`${PLUGIN_NAME}@${ICON_MARKETPLACE_ID}`] ?? true);
+          // P2-2（2026-12-06）：双键并存时 new 优先，保留用户新键。
+          // 旧实现 `hadLegacy ? ep[legacy] : (ep[new] ?? true)` 在双键并存
+          // （legacy=false, new=true）时 hadLegacy 优先，把用户显式启用的
+          // 新键翻回 false。改为 hadNew 为 true 用新键值，否则用 legacy 值。
+          const newKey = `${PLUGIN_NAME}@${ICON_MARKETPLACE_ID}`;
+          const value = hadNew ? ep[newKey] : ep[LEGACY_PLUGIN_ID];
           delete ep[LEGACY_PLUGIN_ID];
-          ep[`${PLUGIN_NAME}@${ICON_MARKETPLACE_ID}`] = value === false ? false : true;
+          ep[newKey] = value === false ? false : true;
           act(`迁移 enabledPlugins 键到 ${PLUGIN_NAME}@${ICON_MARKETPLACE_ID}`,
             () => writeJsonWithBackup(configFile, config));
         }
@@ -656,6 +850,78 @@ function removeIconMarketplace(zcodeDir) {
   }
 }
 
+// 已移除宿主（Claude Code / Qoder）的废弃 hooks 标记。留在 hooks/ 会被
+// ZCode 当成同一插件的重复 hooks 文件扫描，触发 Duplicate 告警；部署时
+// 按黑名单排除，其余常规文件（hooks.json + *.mjs）全部复制。
+const DEPRECATED_HOOK_FILES = ['claude-hooks.json', 'qoder-hooks.json'];
+
+// 插件级 hooks 运行时三件套：hooks.json 引用两个 .mjs，缺一即守卫失效。
+const HOOK_RUNTIME_FILES = [
+  'hooks/hooks.json',
+  'hooks/guard-dispatch.mjs',
+  'hooks/prepend-global-rules-reminder.mjs',
+];
+
+/**
+ * 计算 `<pluginRoot>/hooks/` 应复制的文件名（P0-1：旧实现只复制
+ * hooks.json，hooks.json 引用的两个 .mjs 不落地 → 守卫静默失效）。
+ * 纯函数，供安装器与回归测试共用；目录项是否常规文件由调用方 stat 判定。
+ */
+function selectHookFiles(files) {
+  return (Array.isArray(files) ? files : [])
+    .filter((file) => typeof file === 'string'
+      && !DEPRECATED_HOOK_FILES.includes(file));
+}
+
+/**
+ * 校验插件级 hooks 运行时三件套是否齐全，返回缺失的相对路径（空数组即通过）。
+ * 只对插件缓存那一份调用：技能镜像有意 skip hooks（见 1b），不含该目录。
+ */
+function checkHookRuntime(root) {
+  return HOOK_RUNTIME_FILES.filter(
+    (rel) => !fs.existsSync(path.join(root, rel)));
+}
+
+/**
+ * 校验源树 agents 与 config/experts.json 的一致性（防 config 漂移静默）。
+ *
+ * `EXPERT_CATEGORY` 由 experts.json 运行时生成；若某专家 id 从 experts.json
+ * 丢失，`agentFileDomain()` 返回 null → 下游 computeExpectedManagedAgents
+ * 静默排除 → 该 agent 文件缺失永不报错。这里在任何 rmSync 之前把漂移变成
+ * 预检失败。id 自带 `expert-` 前缀：文件名去 `.md` 即 id，**不去前缀**。
+ * 用 hasOwnProperty 而非 `in`，避免原型链键（constructor 等）被当成已注册。
+ */
+function checkAgentExpertConsistency(root) {
+  const problems = [];
+  let files = [];
+  try {
+    files = fs.readdirSync(path.join(root, 'agents'));
+  } catch (err) {
+    return problems;
+  }
+  const has = Object.prototype.hasOwnProperty;
+  for (const f of files) {
+    if (!f.startsWith('expert-') || !f.endsWith('.md')) continue;
+    const id = f.slice(0, -'.md'.length);
+    if (!has.call(EXPERT_CATEGORY, id)) {
+      problems.push(`agents/${f} 的专家 id 不在 config/experts.json`);
+    }
+  }
+  for (const slug of Object.keys(CATEGORIES)) {
+    for (const id of (CATEGORIES[slug].expert_ids || [])) {
+      if (!has.call(EXPERT_CATEGORY, id)) {
+        problems.push(`${slug}.expert_ids 的 ${id} 不在 config/experts.json`);
+      }
+    }
+  }
+  // 名单为空/不可读时，逐条报出会有 331 条噪音且没有一条直指根因——
+  // 折叠成一条。只在确有不一致时折叠：零专家的合法形态仍返回空数组。
+  if (problems.length && !Object.keys(EXPERT_CATEGORY).length) {
+    return ['config/experts.json 的 experts 名单为空或不可读，无法与 agents/ 对账'];
+  }
+  return problems;
+}
+
 /**
  * 部署副本必须存在的运行时组件（相对技能根）。
  *
@@ -666,6 +932,9 @@ function removeIconMarketplace(zcodeDir) {
  *
  * 不列 `bin`/`context`：ZCode 技能目录在步骤 1c 主动剔除 `bin`，
  * `context/` 是运行时数据目录（按宿主隔离，随使用生成）。
+ *
+ * `hooks` 只在插件缓存那一份校验（verifyDeployment 的 hooksRoot 参数）：
+ * 技能镜像与用户技能目录有意不嵌 hooks/，不能按同一清单要求它们。
  */
 const RUNTIME_COMPONENTS = [
   'scripts/workflow_check.py',
@@ -675,6 +944,7 @@ const RUNTIME_COMPONENTS = [
   'templates',
   'references',
   'agents',
+  'hooks',
   'commands',
   'SKILL.md',
   'zcode_dev_workflow.py',
@@ -719,13 +989,27 @@ function checkCategoriesProfile(root) {
  * 只警告的旧形态让「装上了但 /wf:* 跑不起来」成为静默失败——用户看到的是
  * 「部署完成」。这里 rc=1，让失败可见、可回滚。
  */
-function verifyDeployment(root, label, domains = null) {
+function verifyDeployment(root, label, domains = null, opts = {}) {
   if (DRY_RUN) return;
   // 技能镜像不嵌 agents/ 副本，故不校验技能镜像内的 agents 组件。
-  const components = RUNTIME_COMPONENTS.filter((rel) => rel !== 'agents');
-  const problems = components
-    .filter((rel) => !fs.existsSync(path.join(root, rel)))
-    .map((rel) => `缺 ${rel}`);
+  // hooks 只部署在插件根（1b 的技能镜像 skip hooks），由调用方用 hooksRoot
+  // 指向插件根；未传时不校验（用户技能目录本来就没有 hooks/）。
+  const hooksRoot = opts.hooksRoot || null;
+  const components = RUNTIME_COMPONENTS.filter((rel) => {
+    if (rel === 'agents') return false;
+    if (rel === 'hooks') return hooksRoot !== null;
+    return true;
+  });
+  const problems = [];
+  for (const rel of components) {
+    const base = rel === 'hooks' ? hooksRoot : root;
+    if (!fs.existsSync(path.join(base, rel))) problems.push(`缺 ${rel}`);
+  }
+  if (hooksRoot !== null) {
+    // 只查 hooks 目录存在抓不到「只复制了 hooks.json」的回归——必须显式
+    // 断言 hooks.json 与它引用的两个 .mjs 同时落地。
+    problems.push(...checkHookRuntime(hooksRoot).map((rel) => `缺 ${rel}`));
+  }
   problems.push(...checkCategoriesProfile(root));
 
   // T-2.9：按 domains 动态校验部署侧 agents 数 == 选中领域 (1+expert_count) 之和；
@@ -746,6 +1030,9 @@ function verifyDeployment(root, label, domains = null) {
     log(`❌ ${label}部署校验失败：${root}`);
     for (const p of problems) log(`   · ${p}`);
     log('   部署不完整：/wf:* 命令、类目画像、模板或参考文档会落空。请修复源树后重装。');
+    // P1-17 最小修复：失败时提示备份位置，便于手工恢复（自动回滚待老板定）。
+    // 文案按场景区分：技能目录/用户数据有 .bak 备份；插件缓存目录无备份（removePath 直删）。
+    log('   如有 .bak-<时间戳> 备份（技能目录/用户数据），可手工 rename 回滚；无备份则修复源树后重装。');
     process.exit(1);
   }
   done(`✅ ${label}部署校验通过：workflow_check / categories(32 类) / templates / references 均在位`);
@@ -788,6 +1075,12 @@ function preflight(domains = null) {
     const p = path.join(PROJECT_ROOT, rel);
     if (!fs.existsSync(p)) problems.push(`缺 ${rel}：${p}`);
   }
+  // P0-1 加固：`hooks` 目录存在不代表三件套齐全。旧实现只查目录，源树缺
+  // `.mjs` 时先 `removePath(pluginRoot)` 删掉旧缓存，直到 verifyDeployment
+  // 才 exit(1)——留下「旧的已删、新的残件」半装状态。预检必须覆盖
+  // hooks.json 引用的两个 .mjs，失败发生在任何 rmSync 之前。
+  problems.push(...checkHookRuntime(PROJECT_ROOT).map(
+    (rel) => `缺 ${rel}：${path.join(PROJECT_ROOT, rel)}`));
   problems.push(...checkCategoriesProfile(PROJECT_ROOT));
 
   for (const rel of [
@@ -857,9 +1150,11 @@ function preflight(domains = null) {
     try {
       JSON.parse(fs.readFileSync(expertsPath, 'utf8'));
     } catch (err) {
-      problems.push(`config/experts.json 不是合法 JSON：${err.message}`);
+        problems.push(`config/experts.json 不是合法 JSON：${err.message}`);
+      }
     }
-  }
+  // agents ↔ experts.json 一致性：漂移必须早于任何 rmSync 失败。
+  problems.push(...checkAgentExpertConsistency(PROJECT_ROOT));
 
   if (problems.length) {
     const err = new Error('预检失败，未改动任何文件：\n  - ' + problems.join('\n  - '));
@@ -874,6 +1169,31 @@ function removePath(target, label) {
   if (!fs.existsSync(target)) return;
   act(`${label}：${target}（${countFiles(target)} 个文件）`,
     () => fs.rmSync(target, { recursive: true, force: true }));
+}
+
+/**
+ * P1-18：清理插件缓存父目录下除当前 version 外的所有旧版本子目录。
+ *
+ * 旧实现只 removePath(pluginRoot)（pluginRoot 含 version），旧版本目录残留，
+ * guard pluginGuardFiles 枚举所有版本子目录 → 旧版 .mjs 让 doctor 仍报
+ * MOUNTED=true。这里统一清掉所有非当前 version 的版本子目录；DRY_RUN 下
+ * 只打印不删。非目录条目与不可读目录不阻断。
+ */
+function cleanOldVersionDirs(pluginBase, version) {
+  if (DRY_RUN) {
+    log(`  [dry-run] 将清理 ${pluginBase} 下除 ${version} 外的旧版本目录`);
+    return;
+  }
+  if (!fs.existsSync(pluginBase)) return;
+  for (const name of fs.readdirSync(pluginBase)) {
+    if (name === version) continue;
+    const oldRoot = path.join(pluginBase, name);
+    try {
+      if (fs.statSync(oldRoot).isDirectory()) {
+        removePath(oldRoot, `清理旧版本缓存 ${name}`);
+      }
+    } catch { /* 旧版本目录不可读不阻断 */ }
+  }
 }
 
 /**
@@ -1517,6 +1837,7 @@ function install(targets = ['zcode'], domains = null) {
   );
   // agents/ 源目录：步骤 1g（插件缓存副本）与步骤 3（用户级）共用
   const agentsSrc = path.join(PROJECT_ROOT, 'agents');
+  // 先清当前版本目录（避免重装时旧 agent 残留、集合比较失真）。
   removePath(pluginRoot, '清理旧版本缓存');
   if (!DRY_RUN) {
     fs.mkdirSync(path.join(pluginRoot, '.zcode-plugin'), { recursive: true });
@@ -1649,23 +1970,23 @@ function install(targets = ['zcode'], domains = null) {
 
   // 1e. 插件级 hooks -> <pluginRoot>/hooks/
   //
-  // 只复制 hooks.json（ZCode 唯一识别的 hooks 配置文件）。claude-hooks.json /
-  // qoder-hooks.json 是已移除宿主（Claude Code / Qoder）的废弃标记，留在 hooks/
-  // 目录会被 ZCode 当成同一插件的重复 hooks 文件扫描，触发
-  // "Duplicate plugin hooks file ignored: hooks/hooks.json" 告警（每废弃文件一条）。
+  // 复制 hooks/ 下**全部常规文件**（hooks.json + 守卫 .mjs），仅按黑名单
+  // 排除 claude-hooks.json / qoder-hooks.json——这两个是已移除宿主
+  // （Claude Code / Qoder）的废弃标记，留在 hooks/ 会被 ZCode 当成同一
+  // 插件的重复 hooks 文件扫描，触发 "Duplicate plugin hooks file ignored:
+  // hooks/hooks.json" 告警（每废弃文件一条）。
   const hooksSrc = path.join(PROJECT_ROOT, 'hooks');
   if (!DRY_RUN && fs.existsSync(hooksSrc)) {
     const hooksDest = path.join(pluginRoot, 'hooks');
     fs.mkdirSync(hooksDest, { recursive: true });
-    for (const file of fs.readdirSync(hooksSrc)) {
-      if (file !== 'hooks.json') continue; // 只认 ZCode hooks 配置，废弃宿主文件不部署
+    for (const file of selectHookFiles(fs.readdirSync(hooksSrc))) {
       const src = path.join(hooksSrc, file);
       if (fs.statSync(src).isFile()) {
         fs.copyFileSync(src, path.join(hooksDest, file));
       }
     }
     // 清理历史残留：旧安装器把废弃文件也复制进了缓存 hooks/，重装不清理会持续告警。
-    for (const stale of ['claude-hooks.json', 'qoder-hooks.json']) {
+    for (const stale of DEPRECATED_HOOK_FILES) {
       const target = path.join(hooksDest, stale);
       if (fs.existsSync(target)) fs.rmSync(target, { force: true });
     }
@@ -1694,7 +2015,14 @@ function install(targets = ['zcode'], domains = null) {
 
   // 1h. 部署后校验（v3.2.5）：缺运行时组件即 exit(1)，不得只告警。
   //     放在注册与用户级同步之前——残件不注册、不扩散到 ~/.zcode 其他目录。
-  verifyDeployment(skillDest, 'ZCode 技能', domains);
+  //     hooks 三件套在插件根 <pluginRoot>/hooks/（技能镜像 skip），用
+  //     hooksRoot 单独校验，确保 hooks.json 引用的 .mjs 真的落地。
+  verifyDeployment(skillDest, 'ZCode 技能', domains, { hooksRoot: pluginRoot });
+
+  // 复核修正：旧版本目录必须等本次部署+校验通过后再清——提前删会让失败时
+  // 连可回退的旧版本都没有（与 P1-17「失败留 .bak」的回退口径一致）。
+  // P1-18：清理父目录下所有旧版本目录，避免旧版 .mjs 残留致 guard MOUNTED 判定失真。
+  cleanOldVersionDirs(path.dirname(pluginRoot), version);
 
   // ---------- 2. 技能独立目录（兼容仅扫描 ~/.zcode/skills 的版本） ----------
   //
@@ -1824,66 +2152,185 @@ function install(targets = ['zcode'], domains = null) {
 
   // 清理陈旧代理（T-2.7 T5 / T-2.10 M9）：保留集 = 注册表已装领域 ∪ 本次选择领域。
   // 删除条件（任一成立即陈旧）：
-  //   ① 源树里已没有该文件（旧行为：源删 → 清幽灵）；
-  //   ② 该 agent 的 domain 不在保留集（注册表未装且本次未选 → 跨宿主升级/子集清理）。
-  // 本次没选但注册表已装的领域 agent 不删（增量安装，P2=A）。注册表缺失（老机器
-  // 全量升级）→ 保留集 = 本次选择，未选领域 agent 被清理（M9 feature）。
-  // 无法判定 domain 的 agent（未知专家）保守保留，不误删。
+  //   A. 上次 deployed-agents.json 记录过（previousAgents）+ 源树已删
+  //      （不在 sourceSet）——HEAD 语义，优先于保留集。全量安装时保留集含
+  //      全部 32 域，没有这条就永远清不掉已从源里移除的专家；
+  //   B. previousAgents 记录过 + 本次不再部署 + 该 agent 的 domain 不在保留集。
+  // 目录里存在但清单未记录的文件（用户自建 / 其他插件投放）一律保留——
+  // 旧实现把 `agentFileDomain() === null` 直接判陈旧，install 会静默删除
+  // 这些文件且无备份（P0-2）。源里没有 + 清单记录过的条目按 A 清理；
+  // 源里没有 + 清单未记录的仍按「未记录」保留。
   //
   // **先删陈旧、后写新清单**：顺序反了会在中途失败时留下「清单已更新
   // 但陈旧文件还在」的更坏状态（清单说没装，磁盘上有 → 卸载永远漏删）。
-  let registryDomains = [];
+  // P1-14：注册表读不出时的保留策略。
+  //   - 文件损坏（存在但解析失败/结构异常）或宿主未知（unknown）→
+  //     fail-closed：保留全部已装域（Object.keys(CATEGORIES)），避免
+  //     `install --domains X` 静默删掉其他 31 域。
+  //   - 文件缺失（老版本升级 / 首次安装）→ 空集：保留集 = 本次选择，
+  //     旧全量中未选领域的 agent 按 stale 清理（§6.2.3 升级语义）。
+  // 两者 loadInstalledDomains 都返回 null，必须靠「文件是否存在」区分。
+  let registryDomains = null;
+  let registryExisted = false;
+  let hostUnknown = false;
   try {
-    registryDomains = installedDomains.loadInstalledDomains(
-      installedDomains.detectHost()) || [];
-  } catch { registryDomains = []; } // host=unknown 等 → 视为无注册表
-  const preserveDomains = new Set([...registryDomains, ...selectedSet]);
+    const host = installedDomains.detectHost();
+    if (host === 'unknown') {
+      hostUnknown = true;
+    } else {
+      const regFile = installedDomains.installedRegistryPath(host);
+      registryExisted = fs.existsSync(regFile);
+      registryDomains = installedDomains.loadInstalledDomains(host);
+    }
+  } catch { registryDomains = null; }
+  const failClosed = hostUnknown || registryExisted;
+  const preserveDomains = new Set([
+    ...(registryDomains === null && failClosed
+        ? Object.keys(CATEGORIES)
+        : (registryDomains || [])),
+    ...selectedSet,
+  ]);
   const sourceSet = new Set(
     fs.readdirSync(agentsSrc).filter((f) => f.endsWith('.md')));
-  // 修复 bug：旧逻辑遍历 previousAgents（旧安装清单），若清单为空/读取失败，
-  // 则 ~/.zcode/agents/ 里的旧残留（上次全量安装的 363 个）从未被清理，
-  // 子集安装时 verifyDeployment 校验失败（153 vs 28）→ 跳过步骤 4 注册 → ZCode 插件不可见。
-  // 改为遍历 agentsDest 目录现有文件，逐个判断是否保留：
-  //   · 在 selectedFiles（本次部署）→ 保留
-  //   · agentFileDomain=null 且不在 selectedFiles → 陈旧（旧残留）
-  //   · domain ∈ preserveDomains（注册表已装∪本次选择）→ 保留（增量 P2=A）
-  //   · 否则 → 陈旧
   const existingDestFiles = fs.existsSync(agentsDest)
     ? fs.readdirSync(agentsDest).filter((f) => f.endsWith('.md'))
     : [];
-  const stale = existingDestFiles.filter((name) => {
-    if (selectedFiles.has(name)) return false; // 本次部署 → 保留
-    const dom = agentFileDomain(name);
-    if (dom === null) return true; // 未知归属且本次未部署 → 陈旧（旧残留）
-    return !preserveDomains.has(dom); // 注册表未装且本次未选 → 陈旧
+  const stale = computeStaleAgents({
+    existingDestFiles,
+    selectedFiles: [...selectedFiles],
+    previousAgents,
+    preserveDomains: [...preserveDomains],
+    sourceSet,
   });
-  // 同时清理旧清单里但目录已不存在的条目（避免清单残留幽灵）。
-  for (const name of previousAgents) {
-    if (!sourceSet.has(name) && !existingDestFiles.includes(name)) {
-      // 源里已删且目录也没有 → 仅从清单移除（下方 thisPluginAgents 会处理）
-    }
-  }
+  // 清单幽灵：源里已删且目录也不存在。computeStaleAgents 只遍历磁盘，
+  // 看不到这些条目；必须单独剔除，否则写回清单时会被 previous ∪ deployed
+  // 再次带入（缺陷 B：修前这里只有注释的空循环，幽灵永久化）。
+  const ghosts = computeGhostAgents({
+    previousAgents,
+    sourceSet,
+    existingDestFiles,
+  });
   for (const name of stale) {
     removePath(path.join(agentsDest, name), `删除陈旧子代理 ${name}`);
   }
   if (stale.length) {
     done(`✅ 已清理 ${stale.length} 个陈旧子代理（注册表未装且本次未选）`);
   }
+  if (ghosts.length) {
+    done(`✅ 已从清单清理 ${ghosts.length} 个幽灵条目（源已删且磁盘不存在）`);
+  }
 
   // 部署侧 agents 数动态校验（T-2.9）：
   //   - domains=null（全量）：不校验（363 由 verifyDeployment/测试兜底）。
   //   - 子集：agentsDest 应恰好等于「注册表已装 ∪ 本次选择」领域的 agent 集合，
   //     即保留集（增量安装时已装未选领域的 agent 会保留，不视为幽灵）。
+  let manifestDrops = new Set();
   if (!DRY_RUN && domains !== null && fs.existsSync(agentsDest)) {
-    const expectedAgentCount = computeSelectedAgentFiles([...preserveDomains])
-      .files.length;
-    const actualAgentCount = fs.readdirSync(agentsDest)
-      .filter((f) => f.endsWith('.md')).length;
-    if (actualAgentCount !== expectedAgentCount) {
-      log(`❌ 部署校验失败：${agentsDest} 有 ${actualAgentCount} 个 agent，应为 ${expectedAgentCount}`);
+    const expectedSet = new Set(
+      computeSelectedAgentFiles([...preserveDomains]).files);
+    // 只统计本插件管理的文件：清单未记录且本次未部署的（用户自建 /
+    // 其他插件投放）按 P0-2 保留，但不得计入本插件的数量校验，否则
+    // 「保留用户文件」会反过来让子集安装校验失败。
+    const previousAgentSet = new Set(previousAgents);
+    const diskAgentSet = new Set(fs.readdirSync(agentsDest)
+      .filter((f) => f.endsWith('.md')));
+    const managedOnDisk = [...diskAgentSet]
+      .filter((f) => selectedFiles.has(f) || previousAgentSet.has(f));
+    // P0-2 返工（缺陷 C）：数量校验从「必须相等」放宽为「不得多出 + 本次
+    // 部署必须落地」。原相等断言在两个合法场景必然 exit(1)：
+    //   · 新版本正式移除专家：expected 按源树算少 1、actual 按清单算多 1，
+    //     且清单在失败前不重写 → 重试永远失败；
+    //   · 用户改名/手工删除已装 agent：actual 少 1，同样失败。
+    // 多出的文件不是数据风险（可能是清单/配置漂移），只告警不阻断；
+    // 真正要硬拦的是「本次 selectedFiles 没落地」——那是部署残缺。
+    //
+    // P0-2-C 返工（第三轮）：此前只并排打印 managedOnDisk.length 与
+    // expectedSet.size，**从不做集合比较**——保留域里少一个 agent
+    // （27 对 28）仍 rc=0，清单与注册表继续宣称该域完整。现在逐文件对账：
+    //   · 预期管理集（旧清单 ∪ 本次部署，领域仍在保留集）缺文件时，源树
+    //     仍在 → 自愈补拷；补拷后复核仍缺 → exit(1)；
+    //   · 源树也没有（正式移除专家）→ 从清单剔除 + WARN，不阻断；
+    //   · 本次 selectedFiles 缺失 → 部署残缺，保留原硬断言 exit(1)。
+    const expectedManaged = computeExpectedManagedAgents({
+      previousAgents,
+      selectedFiles: [...selectedFiles],
+      preserveDomains: [...preserveDomains],
+    });
+    const recon = reconcileManagedAgents({
+      expectedManaged,
+      sourceSet,
+      diskSet: [...diskAgentSet],
+      selectedFiles: [...selectedFiles],
+    });
+    manifestDrops = new Set(recon.drop);
+    // 「非本插件管理」的磁盘文件 = 既不在本次 selectedFiles、也不在旧清单。
+    const unmanagedOnDisk = existingDestFiles.filter(
+      (f) => !selectedFiles.has(f) && !previousAgentSet.has(f));
+    for (const file of recon.heal) {
+      const raw = fs.readFileSync(path.join(agentsSrc, file), 'utf8');
+      // P2：改名识别——用户把已装 agent 改了文件名后，原名在磁盘缺失但源树
+      // 仍在；若照旧补拷，原名复活、与改名件重复。命中则不补拷，原名交
+      // manifestDrops 从清单剔除，用户改名件原样保留。
+      const renamedTo = detectRenamedAgent({
+        file,
+        sourceRaw: raw,
+        unmanagedFiles: unmanagedOnDisk,
+        readFile: (name) => fs.readFileSync(path.join(agentsDest, name), 'utf8'),
+      });
+      if (renamedTo) {
+        log(`⚠️  疑似改名：${file} → ${renamedTo}，保留用户文件，不补拷`);
+        manifestDrops.add(file);
+        continue;
+      }
+      if (file.startsWith('manager-')) {
+        const slug = file.slice('manager-'.length, -'.md'.length);
+        writeAgentFile(path.join(agentsDest, `manager-${slug}.md`),
+          buildAgentFile(slug, raw, MANAGER_COLORS),
+          { zcodeDir, agentsDir: agentsDest });
+      } else {
+        const eid = file.slice(0, -'.md'.length);
+        writeAgentFile(path.join(agentsDest, file),
+          buildAgentFile(eid, raw, CATEGORY_COLORS,
+            EXPERT_CATEGORY[eid] || 'business-support'),
+          { zcodeDir, agentsDir: agentsDest });
+      }
+      if (!fs.existsSync(path.join(agentsDest, file))) {
+        log(`❌ 部署校验失败：自愈补拷 ${file} 后仍不存在`);
+        process.exit(1);
+      }
+      done(`✅ 自愈补拷缺失子代理 ${file}（源树仍在）`);
+    }
+    if (recon.fatal.length) {
+      log(`❌ 部署校验失败：${recon.fatal.length} 个应管理 agent`
+        + ` 磁盘与源树都不存在（本次部署残缺）：`
+        + `${recon.fatal.slice(0, 6).join(', ')}`);
       process.exit(1);
     }
-    done(`✅ 用户级 agents 数量校验通过：${actualAgentCount} 个`);
+    if (recon.drop.length) {
+      log(`⚠️  保留域清单有 ${recon.drop.length} 个条目源树已删`
+        + `（从清单剔除，不阻断）：${recon.drop.slice(0, 6).join(', ')}`
+        + (recon.drop.length > 6 ? ` 等 ${recon.drop.length} 个` : ''));
+    }
+    const extra = managedOnDisk.filter((f) => !expectedSet.has(f));
+    if (extra.length) {
+      log(`⚠️  用户级 agents 有 ${extra.length} 个清单/配置外的文件`
+        + `（保留不删，仅提示）：${extra.slice(0, 6).join(', ')}`
+        + (extra.length > 6 ? ` 等 ${extra.length} 个` : ''));
+    }
+    const missingSelected = [...selectedFiles].filter(
+      (f) => !fs.existsSync(path.join(agentsDest, f)));
+    if (missingSelected.length) {
+      log(`❌ 部署校验失败：本次应部署的 ${missingSelected.length} 个 agent`
+        + ` 未落地：${missingSelected.slice(0, 6).join(', ')}`);
+      process.exit(1);
+    }
+    const finalManaged = fs.readdirSync(agentsDest)
+      .filter((f) => f.endsWith('.md'))
+      .filter((f) => selectedFiles.has(f) || previousAgentSet.has(f));
+    done(`✅ 用户级 agents 数量校验通过：${finalManaged.length} 个`
+      + `（预期 ${expectedSet.size}）`
+      + (recon.heal.length ? `，自愈 ${recon.heal.length} 个` : '')
+      + (recon.drop.length ? `，剔除源已删 ${recon.drop.length} 个` : ''));
   }
 
   // 写安装清单（T-2.7 D-2）：每条 agent 升级为 {file, domain}，卸载据此按 domain 过滤。
@@ -1891,6 +2338,11 @@ function install(targets = ['zcode'], domains = null) {
   // 同前缀文件（避免卸载误删），也不含未写入的未选领域（除非注册表已装而保留）。
   const thisPluginAgents = new Set([...previousAgents, ...deployedAgentNames]);
   for (const name of stale) thisPluginAgents.delete(name);
+  for (const name of ghosts) thisPluginAgents.delete(name);
+  // P0-2-C：保留域里「源树已删且磁盘也没有」的旧条目已在数量对账时判定
+  // drop（与 ghost 同语义），此处统一从清单剔除，避免上一轮留下的漂移
+  // 条目被 previous ∪ deployed 再次写回。
+  for (const name of manifestDrops) thisPluginAgents.delete(name);
   const deployedAgentEntries = [...thisPluginAgents].map((file) => ({
     file,
     domain: agentFileDomain(file) || 'business-support',
@@ -1939,6 +2391,10 @@ function install(targets = ['zcode'], domains = null) {
     log(`  [dry-run] 将注入图标 marketplace ${ICON_MARKETPLACE_ID}`);
   } else {
     const installed = readInstalledPlugins(installedFile);
+    if (installed === null) {
+      log('❌ 注册表损坏：已中止安装（未写入任何注册变更，其他插件记录安全）');
+      process.exit(1);
+    }
     // 先取旧记录（upsert 语义：保留首装 installedAt 与 cacheTransactionId），
     // 再按目标 id 过滤后写回——只删「本次要写的那个 id」，
     // 其他命名空间的同名插件记录（历史遗留或用户自装）原样保留。
@@ -2025,14 +2481,19 @@ function uninstall(domains = null) {
   const pluginIds = [LEGACY_PLUGIN_ID, `${PLUGIN_NAME}@${ICON_MARKETPLACE_ID}`];
   if (!DRY_RUN && fs.existsSync(installedFile)) {
     const installed = readInstalledPlugins(installedFile);
-    const before = (installed.plugins || []).length;
-    installed.plugins = (installed.plugins || [])
-      .filter((p) => !p || !pluginIds.includes(p.id));
-    if (installed.plugins.length !== before) {
-      writeInstalledPlugins(installedFile, installed);
-      log(`✅ 已移除插件注册（剩余 ${installed.plugins.length} 个）`);
+    if (installed === null) {
+      // 卸载不应因注册表损坏而中止（离线文件清理才是主目的），但绝不能写回。
+      log('⚠️  注册表损坏：跳过注册清理（文件未改动）。可手工编辑该文件移除本插件条目。');
     } else {
-      log('ℹ️  插件注册不存在，跳过');
+      const before = (installed.plugins || []).length;
+      installed.plugins = (installed.plugins || [])
+        .filter((p) => !p || !pluginIds.includes(p.id));
+      if (installed.plugins.length !== before) {
+        writeInstalledPlugins(installedFile, installed);
+        log(`✅ 已移除插件注册（剩余 ${installed.plugins.length} 个）`);
+      } else {
+        log('ℹ️  插件注册不存在，跳过');
+      }
     }
   } else if (DRY_RUN && fs.existsSync(installedFile)) {
     log(`  [dry-run] 将从 ${installedFile} 移除插件注册`);
@@ -2356,16 +2817,25 @@ function uninstall(domains = null) {
   }
 
   // 5d. --purge：连用户运行时数据一起清除
+  //
+  // P2-3（2026-12-06）：--domains 指定时（部分卸载）只清选中域，不删整份
+  // expert-system/ 目录——否则 installed-domains.json 注册表里其他域记录被
+  // 静默清除，守卫/重装按全量兼容误判。全量卸载（domains=null）仍彻底清除。
   if (PURGE) {
     const ctxDir = path.join(esDir, 'context');
     if (fs.existsSync(ctxDir)) {
       removePath(ctxDir, '删除运行时数据 context/');
     }
-    if (fs.existsSync(esDir)) {
+    if (domains !== null && domains.length > 0) {
+      // 部分卸载 + --purge：保留注册表（已由 5b/清单重建为保留域），只清运行时数据。
+      done('✅ 已彻底清除选中域（--purge + --domains）：仅清选中域，保留其他域注册表');
+    } else if (fs.existsSync(esDir)) {
       act(`删除 expert-system 目录 ${esDir}（含 guard.key / mode.default / 审计日志）`,
         () => fs.rmSync(esDir, { recursive: true, force: true }));
+      done('✅ 已彻底清除（--purge）：密钥、模式默认值、审计日志与运行时数据全部删除');
+    } else {
+      done('✅ 已彻底清除（--purge）：密钥、模式默认值、审计日志与运行时数据全部删除');
     }
-    done('✅ 已彻底清除（--purge）：密钥、模式默认值、审计日志与运行时数据全部删除');
   }
 
   log('');
@@ -2561,8 +3031,21 @@ module.exports = {
   detectTargets,
   selectTargets,
   computeSelectedAgentFiles,
+  selectHookFiles,
+  checkHookRuntime,
+  verifyDeployment,
+  cleanOldVersionDirs,
+  checkAgentExpertConsistency,
+  frontmatterNameOf,
+  detectRenamedAgent,
+  computeStaleAgents,
+  computeGhostAgents,
+  computeExpectedManagedAgents,
+  reconcileManagedAgents,
   CATEGORIES,
   log,
+  readInstalledPlugins,
+  writeInstalledPlugins,
 };
 
 // 测试钩子（T-6.2）：设置 ZCODE_INSTALL_TEST_MODE 时 require 本模块不自动执行

@@ -248,6 +248,23 @@ def test_general_purpose_implementer_fails_at_medium(proj):
     assert item(rep, "S5.IMPLEMENTER_IS_EXPERT")["status"] == wc.FAIL
 
 
+def test_implementer_with_plugin_prefix_passes(proj):
+    """P1-7：agent 带 `zcode-expert-system:` 前缀时，IMPLEMENTER_IS_EXPERT
+    必须归一后判 OK（与 DISPATCH_SUBAGENT_TYPE 口径一致），不得报
+    missing:implementer_expert。"""
+    prefixed = dispatch_line(
+        "1", "implementer", "zcode-expert-system:软件架构师",
+        "backend-architecture")
+    rev_prefixed = dispatch_line(
+        "1", "reviewer", "zcode-expert-system:代码审查员",
+        "engineering-quality")
+    build(proj, dispatches=[prefixed, rev_prefixed])
+    rep, _ = run_medium(proj)
+    it = item(rep, "S5.IMPLEMENTER_IS_EXPERT")
+    assert it["status"] == wc.OK, (it["status"], it["detail"])
+    assert it["reason"] != "missing:implementer_expert"
+
+
 # ---------------------------------------------------------------------------
 # M3 / audit D3：S5.DISPATCH_SUBAGENT_TYPE —— 全部 role 的 agent 白名单合规
 # ---------------------------------------------------------------------------

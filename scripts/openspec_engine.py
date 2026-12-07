@@ -25,7 +25,9 @@ PRODUCTS = {
 
 # I-05：归档前校验 tasks.md 实际勾选。口径与 workflow_check.count_checkboxes
 # 一致——空框 [] 算未完成，仅 x/X 算完成（[ x ] 带空格同样算 x）。
-_TASK_LINE_PATTERN = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[([^\]]*)\]\s*(.*)$")
+# mark 限单字符或空（P1-10）：排除 Markdown 普通链接 `- [文档](url)` 里的
+# 多字符 `[文档]`，避免被误当作未完成任务而阻断归档。
+_TASK_LINE_PATTERN = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[(?:\s*([^\]\s]?)\s*)\]\s*(.*)$")
 
 
 def count_task_checkboxes(text):
@@ -48,13 +50,55 @@ def count_task_checkboxes(text):
     return done, todo
 
 
+# 变更名必须是单段 slug：与 workflow_check.py 的合法 change 名同形态。
+# 拒绝 `.`/`..`/路径分隔符与绝对路径，防止 `new-change ../../../evil`
+# 把目录创建到 openspec/changes 之外（P0-4）。
+_CHANGE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+# Windows 保留设备名：`con`/`prn`/`aux`/`nul`/`com1-9`/`lpt1-9`（大小写不敏感，
+# 带扩展名同样保留：`con.txt` 也不能落盘）。落盘时 Windows 会拒绝或以设备
+# 语义解释，导致 FileNotFoundError 等未捕获异常。
+_WINDOWS_RESERVED_RE = re.compile(
+    r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$", re.I)
+
+
 def change_dir(root: Path, name: str) -> Path:
     # 库模式抛 ValueError（调用方自行处置）；6 个 CLI 入口捕获后转
     # 「error: ... + return 1」，进程退出码语义不变——勿在库函数里
     # sys.exit，那会以 SystemExit 炸宿主进程。
-    if name == "archive":
+    if not isinstance(name, str) or not _CHANGE_NAME_RE.fullmatch(name):
+        raise ValueError(
+            "invalid change name %r: must match %s (single path segment, "
+            "no '.'/'..' or path separators)"
+            % (name, _CHANGE_NAME_RE.pattern))
+    # 先按「规范化后的名字」判归档容器：`archive.` 在 Windows 上落盘为
+    # `archive`，会污染保留容器，必须与 `archive` 同等拒绝。
+    if name.rstrip(". ").lower() == "archive":
         raise ValueError("'archive' is a reserved container name, not a change")
+    # Windows 会静默吃掉文件名尾部的点/空格：`a.` → `a`。这会让两个不同
+    # 变更名指向同一目录，也会把 `archive.` 变成 `archive`。显式拒绝。
+    if name != name.rstrip(". "):
+        raise ValueError(
+            "invalid change name %r: trailing dot/space is not allowed "
+            "(Windows would truncate it)" % (name,))
+    if _WINDOWS_RESERVED_RE.match(name):
+        raise ValueError(
+            "invalid change name %r: Windows reserved device name" % (name,))
     return root / "openspec" / "changes" / name
+
+
+def _ensure_within_changes(root: Path, cdir: Path) -> Path:
+    """解析后校验变更目录仍在 `<root>/openspec/changes` 之下（P0-4 双保险）。
+
+    change_dir 的白名单已经只允许单段 slug；这里再按 resolve 后的真实
+    路径复核一次，防符号链接等绕过。返回解析后的绝对路径。
+    """
+    changes_root = (root / "openspec" / "changes").resolve()
+    resolved = cdir.resolve()
+    if resolved == changes_root or changes_root not in resolved.parents:
+        raise ValueError(
+            "change path escapes %s: %s" % (changes_root, resolved))
+    return resolved
 
 
 def write_metadata(cdir: Path, name: str) -> None:
@@ -79,7 +123,7 @@ def write_status(cdir: Path, status: dict) -> None:
 def cmd_new_change(args) -> int:
     root = Path(args.root).resolve()
     try:
-        cdir = change_dir(root, args.name)
+        cdir = _ensure_within_changes(root, change_dir(root, args.name))
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -309,6 +353,18 @@ def _find_change_spec(cdir: Path):
     return None, None
 
 
+def _find_change_specs(cdir: Path):
+    """在 change 目录下找所有 specs 产物：返回 [(capability, spec_path), ...]（P1-9）。"""
+    specs_dir = cdir / "specs"
+    if not specs_dir.is_dir():
+        return []
+    out = []
+    for entry in sorted(specs_dir.iterdir()):
+        if entry.is_dir() and (entry / "spec.md").is_file():
+            out.append((entry.name, entry / "spec.md"))
+    return out
+
+
 def _merge_delta_into_main(main_text: str, delta_text: str,
                            capability: str = None) -> str:
     """把 delta spec 合并进主 spec（行级/段落级规则）。
@@ -411,8 +467,9 @@ def _merge_delta_into_main(main_text: str, delta_text: str,
 
 
 def cmd_sync_specs_change(args) -> int:
-    """sync-specs --change <name>：delta 合并进主 spec，输出 JSON，rc=0。
+    """sync-specs --change <name>：所有 capability 的 delta 合并进主 spec，输出 JSON，rc=0。
 
+    P1-9：多 capability change 全部同步（原实现只同步第一个）。
     P0-2 安全契约：--dry-run 只计算不写入；正常执行时对主 spec 做
     .bak-<ts> 备份后再覆盖，保证合并出错可回滚。
     """
@@ -425,49 +482,55 @@ def cmd_sync_specs_change(args) -> int:
     if not cdir.exists():
         print(f"error: change not found: {cdir}", file=sys.stderr)
         return 1
-    capability, delta_path = _find_change_spec(cdir)
-    if capability is None or delta_path is None:
+    specs = _find_change_specs(cdir)
+    if not specs:
         print(f"error: specs product not found in change: {cdir}", file=sys.stderr)
         return 1
-    main_dir = root / "openspec" / "specs" / capability
-    main_dir.mkdir(parents=True, exist_ok=True)
-    main_path = main_dir / "spec.md"
-    main_text = main_path.read_text(encoding="utf-8") if main_path.is_file() else ""
-    delta_text = delta_path.read_text(encoding="utf-8")
-    main_has_purpose = _has_purpose(_split_sections(main_text))
-    delta_has_purpose = _has_purpose(_split_sections(delta_text))
-    purpose_mode = ("main" if main_has_purpose
-                    else ("delta" if delta_has_purpose else "placeholder"))
-    merged = _merge_delta_into_main(main_text, delta_text, capability)
-
-    if args.dry_run:
-        print(json.dumps({
+    results = []
+    for capability, delta_path in specs:
+        main_dir = root / "openspec" / "specs" / capability
+        # P1-9 复审：dry-run 不建目录（只读预演无副作用）；非 dry-run 才 mkdir。
+        if not args.dry_run:
+            main_dir.mkdir(parents=True, exist_ok=True)
+        main_path = main_dir / "spec.md"
+        main_text = main_path.read_text(encoding="utf-8") if main_path.is_file() else ""
+        delta_text = delta_path.read_text(encoding="utf-8")
+        main_has_purpose = _has_purpose(_split_sections(main_text))
+        delta_has_purpose = _has_purpose(_split_sections(delta_text))
+        purpose_mode = ("main" if main_has_purpose
+                        else ("delta" if delta_has_purpose else "placeholder"))
+        merged = _merge_delta_into_main(main_text, delta_text, capability)
+        if args.dry_run:
+            results.append({
+                "change": args.change,
+                "capability": capability,
+                "dry_run": True,
+                "target": str(main_path),
+                "purpose": purpose_mode,
+                "purpose_placeholder": purpose_mode == "placeholder",
+            })
+            continue
+        backup_path = None
+        if main_path.is_file():
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S%f")
+            backup_path = main_path.with_name(f"{main_path.name}.bak-{ts}")
+            backup_path.write_text(main_text, encoding="utf-8")
+        main_path.write_text(merged, encoding="utf-8")
+        results.append({
             "change": args.change,
             "capability": capability,
-            "dry_run": True,
+            "merged": True,
             "target": str(main_path),
+            "backup": str(backup_path) if backup_path else None,
             "purpose": purpose_mode,
             "purpose_placeholder": purpose_mode == "placeholder",
-        }, ensure_ascii=False, indent=2))
-        return 0
-
-    # 备份主 spec（.bak-<ts>，同一目录下），覆盖写入前保留回滚点
-    backup_path = None
-    if main_path.is_file():
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S%f")
-        backup_path = main_path.with_name(f"{main_path.name}.bak-{ts}")
-        backup_path.write_text(main_text, encoding="utf-8")
-    main_path.write_text(merged, encoding="utf-8")
+            **({"purpose_hint": "主 spec 已写入 TBD Purpose，请补充后再归档"}
+               if purpose_mode == "placeholder" else {}),
+        })
     print(json.dumps({
         "change": args.change,
-        "capability": capability,
-        "merged": True,
-        "target": str(main_path),
-        "backup": str(backup_path) if backup_path else None,
-        "purpose": purpose_mode,
-        "purpose_placeholder": purpose_mode == "placeholder",
-        **({"purpose_hint": "主 spec 已写入 TBD Purpose，请补充后再归档"}
-           if purpose_mode == "placeholder" else {}),
+        "count": len(results),
+        "capabilities": results,
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -487,7 +550,7 @@ def cmd_archive_change(args) -> int:
     """
     root = Path(args.root).resolve()
     try:
-        cdir = change_dir(root, args.name)
+        cdir = _ensure_within_changes(root, change_dir(root, args.name))
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -553,7 +616,6 @@ def cmd_archive_change(args) -> int:
         return 1
 
     archive_root = root / "openspec" / "changes" / "archive"
-    archive_root.mkdir(parents=True, exist_ok=True)
     target = archive_root / f"{date.today().isoformat()}-{args.name}"
     if target.exists():
         print(f"error: archive target already exists: {target}", file=sys.stderr)
@@ -566,6 +628,9 @@ def cmd_archive_change(args) -> int:
             "target": str(target),
         }, ensure_ascii=False, indent=2))
         return 0
+
+    # P1-11：dry-run 只读预演不建目录；正常归档才创建 archive 根目录。
+    archive_root.mkdir(parents=True, exist_ok=True)
 
     # 备份变更目录（.bak-<ts>），作为移动操作的回滚点
     ts = datetime.now().strftime("%Y%m%d-%H%M%S%f")

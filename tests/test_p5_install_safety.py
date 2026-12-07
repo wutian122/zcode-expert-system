@@ -734,6 +734,38 @@ def test_c2_field_wutian122_record_survives_reinstall(sandbox, tmp_path):
         "用户显式 false 被迁移逻辑翻回启用：%r" % ep)
 
 
+def test_enabled_plugins_new_key_wins_when_both_present(sandbox, tmp_path):
+    """P2-2：双键并存时 new 优先，不得用 legacy 覆盖用户新键。
+
+    抓的破坏：旧实现 `hadLegacy ? ep[legacy] : (ep[new] ?? true)`——双键
+    并存（legacy=false, new=true）时 hadLegacy 优先，把用户显式启用的新键
+    翻回 false。修复口径：hadNew 为 true 用新键值，否则用 legacy 值。
+    """
+    env, home = sandbox
+    src = make_source(tmp_path)
+
+    # 预置 config.json：legacy=false（旧禁用）+ new=true（用户新启用）
+    cli_dir = zcode(home) / "cli"
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    (cli_dir / "config.json").write_text(json.dumps({
+        "plugins": {"enabledPlugins": {
+            LEGACY_ID: False,
+            PLUGIN_ID: True,
+        }},
+    }, indent=2), encoding="utf-8")
+
+    proc = run_installer(src, env)
+    assert proc.returncode == 0, "安装应成功：%s" % (proc.stderr or proc.stdout)[-500:]
+
+    ep = enabled_plugins(home)
+    assert ep is not None, "迁移后 enabledPlugins 丢失"
+    # 新键必须保持 true（用户显式启用，不得被 legacy=false 覆盖）
+    assert ep.get(PLUGIN_ID) is True, (
+        "P2-2：双键并存时 legacy=false 覆盖了用户新键 true：%r" % ep)
+    # legacy 键必须被清掉（迁移语义：合并到新键后删旧键）
+    assert LEGACY_ID not in ep, "P2-2：迁移后 legacy 死键未清：%r" % ep
+
+
 def test_uninstall_removes_icon_marketplace_symmetrically(sandbox, tmp_path):
     """C3：卸载对称性——卸载后 known/目录/enabledPlugins 三处皆清。
 
@@ -943,6 +975,50 @@ def test_uninstall_deletes_empty_backup_without_purge(sandbox, tmp_path):
     assert not bak.exists(), "只含插件产物的备份未被清理：%s" % bak
 
 
+def test_uninstall_purge_with_domains_keeps_registry(sandbox, tmp_path):
+    """P2-3：--purge + --domains 组合只清选中域，不删整份注册表。
+
+    抓的破坏：5d PURGE 分支无条件 rmSync 整个 expert-system/ 目录，把
+    installed-domains.json 注册表一并删掉——即使 --domains 指定了部分卸载，
+    其他域的注册表记录也被静默清除，守卫/重装按全量兼容误判。
+    修复口径：--domains 非空时 5d 跳过删整份注册表，只删该域数据。
+    """
+    env, home = sandbox
+    src = make_source(tmp_path)
+    # 全量安装（注册表记住全部 32 域）
+    first = run_installer(src, env)
+    assert first.returncode == 0, (first.stderr or first.stdout)[-800:]
+
+    reg = zcode(home) / "expert-system" / "installed-domains.json"
+    assert reg.is_file(), "全量安装后注册表缺失——夹具不成立"
+    before = read_json(reg)["domains"]
+    assert len(before) > 1, "全量安装注册表应含多域，实际：%s" % before
+
+    # --purge + --domains 部分卸载：只清 frontend-client 域
+    proc = subprocess.run(
+        ["node", str(src / "scripts" / "install.js"),
+         "--uninstall", "--zcode", "--purge",
+         "--domains", "frontend-client"],
+        env=env, capture_output=True, text=True, timeout=120, cwd=str(src),
+        encoding="utf-8", errors="replace")
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out[-800:]
+
+    # 注册表必须仍在（不得被 5d PURGE 整份删除）
+    assert reg.is_file(), (
+        "P2-3：--purge + --domains 删掉了整份注册表（其他域记录丢失）")
+    after = read_json(reg)["domains"]
+    # frontend-client 域应被移除，其他域保留
+    assert "frontend-client" not in after, (
+        "P2-3：选中域 frontend-client 未从注册表移除：%s" % after)
+    kept = [d for d in before if d != "frontend-client"]
+    assert set(after) == set(kept), (
+        "P2-3：注册表未按「保留其他域」重建：before=%s after=%s" % (before, after))
+    # 提示日志必须说明「仅清选中域」
+    assert "仅清选中域" in out or "保留其他域" in out, (
+        "P2-3：未打印「仅清选中域，保留其他域注册表」提示：%s" % out[-800:])
+
+
 # ===========================================================================
 # v3.2.5 部署完整性校验：运行时组件缺一不可，缺失必须报错（不得只警告）
 #
@@ -1080,8 +1156,12 @@ def test_upgrade_full_to_subset(sandbox, tmp_path):
 
     模拟老用户（v3.3.1 无 installed-domains.json 注册表）升级：
     第一次全量装后人为删除注册表（老版本无此文件），再按领域子集装。
-    注册表缺失→保留集=本次选择{frontend-client}，旧全量中未选领域的
-    26 域 agent 被当作 stale 清理。
+    注册表缺失（文件不存在）→ loadInstalledDomains 返回 []（空集，非 null）
+    → 保留集=本次选择{frontend-client}，旧全量中未选领域的 26 域 agent
+    被当作 stale 清理。
+
+    注：P1-14 修复后「注册表损坏/unknown（null）」改走 fail-closed 保留全集，
+    与「文件缺失（[]）」是两条不同路径——本用例守的是后者。
     """
     env, home = sandbox
     src = make_source(tmp_path)
@@ -1127,3 +1207,665 @@ def test_upgrade_full_to_subset(sandbox, tmp_path):
     # installed-domains.json 重建为 ['frontend-client']
     reg = json.loads(reg_path.read_text(encoding="utf-8"))
     assert reg["domains"] == ["frontend-client"], reg
+
+
+# ===========================================================================
+# P0-1 回归：hooks/ 必须整目录部署，不能只复制 hooks.json
+#
+# 工作区版曾在 hooks 复制循环里写 `if (file !== 'hooks.json') continue;`，
+# 而 hooks.json 引用的 guard-dispatch.mjs / prepend-global-rules-reminder.mjs
+# 全部不落地 → 新装机器上守卫静默失效。下面用安装器导出的纯函数断言，
+# 不执行安装器本体（ZCODE_INSTALL_TEST_MODE=1 只加载模块、不跑 main）。
+# ===========================================================================
+
+def _installer_pure(expr):
+    """加载安装器模块并执行纯函数表达式，返回 JSON 结果。
+
+    安装脚本末尾有测试钩子：`ZCODE_INSTALL_TEST_MODE=1` 时 require 不自动
+    执行 main()，因此这里只加载模块、不触碰任何用户目录。真实安装/卸载
+    仍由既有沙箱用例覆盖。
+    """
+    env = dict(os.environ)
+    env["ZCODE_INSTALL_TEST_MODE"] = "1"
+    code = (
+        "process.env.ZCODE_INSTALL_TEST_MODE = '1';"
+        "const m = require(%s);"
+        "process.stdout.write('@@RESULT@@' + JSON.stringify(%s));"
+    ) % (json.dumps(str(INSTALLER)), expr)
+    proc = subprocess.run(
+        ["node", "-e", code], env=env, capture_output=True, text=True,
+        timeout=60, cwd=str(PROJECT_ROOT), encoding="utf-8", errors="replace")
+    assert proc.returncode == 0, (
+        "加载安装器纯函数失败：%s" % (proc.stderr or proc.stdout)[-800:])
+    marker = "@@RESULT@@"
+    idx = proc.stdout.rfind(marker)
+    assert idx >= 0, "纯函数未输出结果：%s" % proc.stdout[-500:]
+    return json.loads(proc.stdout[idx + len(marker):])
+
+
+def test_select_hook_files_copies_mjs_and_skips_deprecated_json():
+    """应复制的 hooks 文件必须含两个 .mjs，且排除两个废弃宿主 json。"""
+    selected = _installer_pure(
+        "m.selectHookFiles(['hooks.json', 'guard-dispatch.mjs', "
+        "'prepend-global-rules-reminder.mjs', 'claude-hooks.json', "
+        "'qoder-hooks.json'])")
+    assert "hooks.json" in selected
+    assert "guard-dispatch.mjs" in selected, (
+        "hooks.json 引用的 guard-dispatch.mjs 未进入复制集合——守卫不会落地")
+    assert "prepend-global-rules-reminder.mjs" in selected, (
+        "hooks.json 引用的 prepend-global-rules-reminder.mjs 未进入复制集合")
+    assert "claude-hooks.json" not in selected, "废弃宿主标记会被复制（Duplicate 告警）"
+    assert "qoder-hooks.json" not in selected, "废弃宿主标记会被复制（Duplicate 告警）"
+
+
+def test_select_hook_files_covers_actual_hooks_dir():
+    """用仓库真实 hooks/ 目录驱动：两个 .mjs 必须被选中。"""
+    files = sorted(os.listdir(str(PROJECT_ROOT / "hooks")))
+    selected = _installer_pure("m.selectHookFiles(%s)" % json.dumps(files))
+    for required in ("hooks.json", "guard-dispatch.mjs",
+                     "prepend-global-rules-reminder.mjs"):
+        assert required in selected, "真实 hooks/ 目录里的 %s 不会被部署" % required
+    assert "claude-hooks.json" not in selected
+    assert "qoder-hooks.json" not in selected
+
+
+def test_check_hook_runtime_reports_missing_mjs(tmp_path):
+    """只复制 hooks.json 的残缺部署必须被检出（缺两个 .mjs）。"""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "hooks.json").write_text("{}", encoding="utf-8")
+
+    missing = _installer_pure("m.checkHookRuntime(%s)" % json.dumps(str(tmp_path)))
+    assert "hooks/guard-dispatch.mjs" in missing
+    assert "hooks/prepend-global-rules-reminder.mjs" in missing
+    assert "hooks/hooks.json" not in missing
+
+
+def test_check_hook_runtime_ok_when_all_three_present(tmp_path):
+    """三件套齐全时校验必须通过（不得误报）。"""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for name in ("hooks.json", "guard-dispatch.mjs",
+                 "prepend-global-rules-reminder.mjs"):
+        (hooks / name).write_text("", encoding="utf-8")
+
+    assert _installer_pure(
+        "m.checkHookRuntime(%s)" % json.dumps(str(tmp_path))) == []
+
+
+def test_installer_no_longer_only_copies_hooks_json():
+    """源码守卫：复制循环不得再按 hooks.json 名字过滤。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    assert "if (file !== 'hooks.json') continue" not in src, (
+        "hooks 复制循环仍只认 hooks.json——.mjs 守卫不会落地")
+    assert "selectHookFiles(fs.readdirSync(hooksSrc))" in src, (
+        "hooks 复制循环未使用 selectHookFiles 纯函数")
+
+
+def test_agent_expert_consistency_flags_orphan_expert_file(tmp_path):
+    """agents/ 下的专家文件 id 不在 experts.json → 必须报出该文件名。"""
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    (agents / "expert-ghost-id.md").write_text(
+        "---\nname: ghost\n---\n", encoding="utf-8")
+
+    problems = _installer_pure(
+        "m.checkAgentExpertConsistency(%s)" % json.dumps(str(tmp_path)))
+    assert any("expert-ghost-id.md" in p for p in problems), problems
+
+
+def test_agent_expert_consistency_repo_self_is_clean():
+    """仓库自身 agents ↔ experts.json 一致 → 必须返回空。
+
+    这条同时证明不会「331 个专家全误报」（id 自带 expert- 前缀，不得去前缀）。
+    """
+    assert _installer_pure(
+        "m.checkAgentExpertConsistency(%s)" % json.dumps(str(PROJECT_ROOT))) == []
+
+
+def test_detect_renamed_agent_matches_frontmatter_name():
+    """源件与未管理磁盘件 frontmatter name 相同 → 判改名，返回改名件名。"""
+    src_raw = '---\nname: "后端架构总经理"\ndescription: "d"\n---\nbody\n'
+    disk = {
+        "my-backend-manager.md": '---\nname: "后端架构总经理"\n---\nx\n',
+        "other.md": '---\nname: "别人"\n---\ny\n',
+    }
+    hit = _installer_pure(
+        "m.detectRenamedAgent({file:'manager-backend-architecture.md',"
+        " sourceRaw:%s, unmanagedFiles:%s,"
+        " readFile:(n)=>(%s)[n]})" % (
+            json.dumps(src_raw), json.dumps(list(disk)), json.dumps(disk)))
+    assert hit == "my-backend-manager.md", hit
+
+
+def test_detect_renamed_agent_ignores_different_name():
+    """name 不同（用户自建文件）→ 不判改名，不得阻止 heal。"""
+    src_raw = '---\nname: "后端架构总经理"\n---\nbody\n'
+    disk = {"my-helper.md": '---\nname: "我自己的助手"\n---\nz\n'}
+    hit = _installer_pure(
+        "m.detectRenamedAgent({file:'manager-backend-architecture.md',"
+        " sourceRaw:%s, unmanagedFiles:%s,"
+        " readFile:(n)=>(%s)[n]})" % (
+            json.dumps(src_raw), json.dumps(list(disk)), json.dumps(disk)))
+    assert hit is None, hit
+
+
+def test_detect_renamed_agent_survives_unreadable_candidate():
+    """候选文件读取抛错（并发删除/EISDIR/被占用）→ 按不是改名处理，不得炸安装器。"""
+    src_raw = '---\nname: "manager-backend-architecture"\n---\nbody\n'
+    hit = _installer_pure(
+        "m.detectRenamedAgent({file:'manager-backend-architecture.md',"
+        " sourceRaw:%s, unmanagedFiles:['gone.md'],"
+        " readFile:()=>{throw new Error('ENOENT')}})" % json.dumps(src_raw))
+    assert hit is None, hit
+
+
+def test_agent_expert_consistency_empty_roster_reports_root_cause():
+    """源码守卫：名单为空时只报一条根因，不得刷 331 条噪音。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    assert "experts 名单为空或不可读" in src, "缺「名单为空」根因提示"
+
+
+# ===========================================================================
+# P0-2 回归：安装不得删除「清单未记录」的未知归属 agent
+#
+# 工作区版曾遍历 ~/.zcode/agents/ 全部 .md，`agentFileDomain() === null`
+# 即判陈旧删除——连用户自建的 my-helper.md 与其他插件投放的文件一起删。
+# 删除集合必须限定为「上次 deployed-agents.json 记录过、本次不再部署」。
+# ===========================================================================
+
+def test_compute_stale_agents_keeps_unlisted_files():
+    """目录里存在但清单未记录的文件一律保留（用户/其他插件）。"""
+    stale = _installer_pure(
+        "m.computeStaleAgents({existingDestFiles:['my-helper.md', "
+        "'manager-other-plugin.md', 'expert-other.md'], selectedFiles:[], "
+        "previousAgents:[], preserveDomains:[]})")
+    assert stale == [], (
+        "未记录文件被当陈旧删除：%s" % stale)
+
+
+def test_compute_stale_agents_removes_recorded_unselected_domain():
+    """清单记录过、本次不再部署、领域也不在保留集 → 陈旧。"""
+    stale = _installer_pure(
+        "m.computeStaleAgents({existingDestFiles:['manager-olddomain.md'], "
+        "selectedFiles:[], previousAgents:['manager-olddomain.md'], "
+        "preserveDomains:[]})")
+    assert stale == ["manager-olddomain.md"], stale
+
+
+def test_compute_stale_agents_keeps_recorded_preserved_domain():
+    """清单记录过、但领域在保留集（注册表已装/本次选中）→ 保留。"""
+    stale = _installer_pure(
+        "m.computeStaleAgents({existingDestFiles:['manager-keptdomain.md'], "
+        "selectedFiles:[], previousAgents:['manager-keptdomain.md'], "
+        "preserveDomains:['keptdomain']})")
+    assert stale == [], stale
+
+
+def test_compute_stale_agents_keeps_files_deployed_this_run():
+    """本次部署的文件永远不陈旧。"""
+    stale = _installer_pure(
+        "m.computeStaleAgents({existingDestFiles:['manager-fresh.md'], "
+        "selectedFiles:['manager-fresh.md'], "
+        "previousAgents:['manager-fresh.md'], preserveDomains:[]})")
+    assert stale == [], stale
+
+
+def test_compute_stale_agents_keeps_unresolvable_domain():
+    """清单记录过但无法判定领域 → 保守保留（与 agentFileDomain 注释一致）。"""
+    stale = _installer_pure(
+        "m.computeStaleAgents({existingDestFiles:['weird-name.md'], "
+        "selectedFiles:[], previousAgents:['weird-name.md'], "
+        "preserveDomains:[]})")
+    assert stale == [], stale
+
+
+def test_installer_stale_uses_previous_manifest_only():
+    """源码守卫：陈旧集合不得再按「目录全部 .md」直接判。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    assert "if (dom === null) return true; // 未知归属且本次未部署 → 陈旧" not in src
+    assert "computeStaleAgents({" in src, "陈旧集合未走纯函数"
+
+
+# ===========================================================================
+# P0-2 返工（缺陷 A/B/C）：源已删除清理、清单幽灵、数量校验不误伤升级/改名
+#
+# 第一轮只做到「保留未知归属」，但丢了 HEAD 的「源已删除 → 清理」语义：
+#   A. computeStaleAgents 缺 sourceSet → 全量安装 preserve 含全部 32 域，
+#      源里删掉的 expert 永远被判保留；
+#   B. 「源已删且磁盘也没有」的旧清单条目只进了空循环 → 幽灵永久化；
+#   C. 数量校验用源树 expected vs 清单 actual 严格相等 → 正式移除专家后
+#      升级、用户改名 agent 后子集安装都会 exit(1)，且清单失败前不重写。
+# ===========================================================================
+
+def test_compute_stale_agents_removes_source_deleted_recorded():
+    """清单记录过、源里已删 → 陈旧，即使领域仍在保留集（HEAD 语义）。"""
+    stale = _installer_pure(
+        "m.computeStaleAgents({existingDestFiles:['manager-olddomain.md'], "
+        "selectedFiles:[], previousAgents:['manager-olddomain.md'], "
+        "preserveDomains:['olddomain'], sourceSet:['manager-keptdomain.md']})")
+    assert stale == ["manager-olddomain.md"], (
+        "源已删但领域在保留集时未清理（全量安装 preserve 含全部 32 域，"
+        "该专家会永久残留）：%s" % stale)
+
+
+def test_compute_stale_agents_keeps_source_deleted_unrecorded():
+    """源里没有、清单也没记录 → 用户/其他插件文件，必须保留。"""
+    stale = _installer_pure(
+        "m.computeStaleAgents({existingDestFiles:['my-helper.md'], "
+        "selectedFiles:[], previousAgents:[], preserveDomains:[], "
+        "sourceSet:['manager-x.md']})")
+    assert stale == [], stale
+
+
+def test_compute_ghost_agents_detects_manifest_phantoms():
+    """清单记录过、源已删、磁盘也不存在 → 幽灵，必须从清单剔除。"""
+    ghosts = _installer_pure(
+        "m.computeGhostAgents({previousAgents:['expert-ghost.md', "
+        "'manager-kept.md', 'manager-user.md'], "
+        "sourceSet:['manager-kept.md'], "
+        "existingDestFiles:['manager-user.md']})")
+    assert ghosts == ["expert-ghost.md"], ghosts
+
+
+def test_installer_ghosts_removed_from_manifest(sandbox, tmp_path):
+    """重装后 deployed-agents.json 不得保留「源已删且磁盘不存在」的幽灵。"""
+    env, home = sandbox
+    src = make_source(tmp_path)
+    first = run_installer(src, env)
+    assert first.returncode == 0, (first.stderr or first.stdout)[-800:]
+
+    manifest_file = zcode(home) / "expert-system" / "deployed-agents.json"
+    data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    ghost = "expert-ghost-never-existed.md"
+    data["agents"].append({"file": ghost, "domain": "business-support"})
+    manifest_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    second = run_installer(src, env)
+    assert second.returncode == 0, (second.stderr or second.stdout)[-800:]
+    files = {e["file"] if isinstance(e, dict) else e
+             for e in json.loads(manifest_file.read_text(encoding="utf-8"))["agents"]}
+    assert ghost not in files, "幽灵条目仍在清单中：%s" % ghost
+
+
+def test_installer_removes_agent_deleted_from_source(sandbox, tmp_path):
+    """源里删掉的 agent 重装后必须从用户级目录与清单中清理（HEAD 语义）。
+
+    复现真实路径：先全量装 32 域（注册表记住全部领域），源里删掉一个
+    frontend 专家，再做 backend 子集安装——frontend 不在本次选择、但
+    注册表仍判「已装」，旧实现会因 preserveDomains 含 frontend 而保留。
+    """
+    env, home = sandbox
+    src = make_source(tmp_path)
+    first = run_installer(src, env)
+    assert first.returncode == 0, (first.stderr or first.stdout)[-800:]
+
+    victim = "expert-engineering-frontend-developer.md"
+    assert (zcode(home) / "agents" / victim).exists()
+    (src / "agents" / victim).unlink()
+
+    # 只选 backend：preflight 只核对选中领域，不会被删掉的 frontend 源文件拦住
+    second = run_installer(src, env, "--targets", "zcode",
+                           "--domains", "backend-architecture")
+    assert second.returncode == 0, (second.stderr or second.stdout)[-800:]
+    assert not (zcode(home) / "agents" / victim).exists(), (
+        "源已删除的 agent 仍留在用户级目录（全量安装 preserve 含全部领域，"
+        "源删除语义失效）")
+    manifest = json.loads(
+        (zcode(home) / "expert-system" / "deployed-agents.json")
+        .read_text(encoding="utf-8"))
+    files = {e["file"] if isinstance(e, dict) else e for e in manifest["agents"]}
+    assert victim not in files, "源已删除的 agent 仍留在清单"
+
+
+def test_subset_install_tolerates_renamed_previous_agent(sandbox, tmp_path):
+    """用户改名已装 agent 后再做子集安装，不得因数量校验 exit(1)。
+
+    修复前：expected 按源树算、actual 按清单扫描算；改名后 original 不在
+    磁盘、新名不在清单 → actual 少 1 → `actual !== expected` → exit(1)。
+    """
+    env, home = sandbox
+    src = make_source(tmp_path)
+    r1 = run_installer(src, env, "--targets", "zcode",
+                       "--domains", "frontend-client,backend-architecture")
+    assert r1.returncode == 0, (r1.stderr or r1.stdout)[-800:]
+
+    agents_dir = zcode(home) / "agents"
+    original = agents_dir / "manager-backend-architecture.md"
+    assert original.exists()
+    original.rename(agents_dir / "my-backend-manager.md")
+
+    r2 = run_installer(src, env, "--targets", "zcode", "--domains", "frontend-client")
+    assert r2.returncode == 0, (
+        "改名后被数量校验误杀（exit != 0）：%s" % (r2.stderr or r2.stdout)[-800:])
+    assert (agents_dir / "my-backend-manager.md").exists(), "用户改名的文件被删"
+    # P2：改名后原名不得被 heal 自愈复活（否则磁盘两份、清单与实际不符）
+    assert not original.exists(), (
+        "改名后原名被自愈补拷复活，磁盘出现重复 agent：%s"
+        % sorted(p.name for p in agents_dir.glob("manager-backend*")))
+    manifest = json.loads(
+        (zcode(home) / "expert-system" / "deployed-agents.json").read_text(
+            encoding="utf-8"))
+    assert "manager-backend-architecture.md" not in [
+        e["file"] for e in manifest.get("agents", [])], (
+        "改名前的原名仍留在清单里：%s" % manifest)
+
+
+def test_missing_hook_runtime_fails_before_touching_disk(sandbox, tmp_path):
+    """源树缺 hooks .mjs 时必须在删旧缓存前失败（P0-1 加固）。"""
+    env, home = sandbox
+    src = make_source(tmp_path)
+    ok = run_installer(src, env)
+    assert ok.returncode == 0, (ok.stderr or ok.stdout)[-800:]
+
+    before = sorted(zcode(home).rglob("guard-dispatch.mjs"))
+    assert before, "首次安装未部署 guard-dispatch.mjs"
+
+    (src / "hooks" / "guard-dispatch.mjs").unlink()
+    proc = run_installer(src, env)
+    assert proc.returncode != 0, "源树缺 hook 运行时文件仍安装成功"
+    combined = proc.stdout + proc.stderr
+    assert "guard-dispatch.mjs" in combined, combined[-800:]
+    after = sorted(zcode(home).rglob("guard-dispatch.mjs"))
+    assert after == before, (
+        "预检失败前已删除旧部署的 hook 运行时：before=%s after=%s"
+        % (before, after))
+
+
+# ===========================================================================
+# P0-2-C 返工（第三轮）：数量校验必须做**集合比较**
+#
+# 修前 install.js 只并排打印 expectedSet.size 与 managedOnDisk.length，从不
+# 相减：保留域里少一个 agent（managedOnDisk=27 / expectedSet=28）仍 rc=0，
+# 清单与注册表继续宣称该域完整——数量封装成了状态，校验退化为存在性。
+# ===========================================================================
+
+def test_subset_install_self_heals_missing_preserved_agent(sandbox, tmp_path):
+    """保留域 agent 磁盘缺失但源树仍在 → 重装自动补拷，rc=0。"""
+    env, home = sandbox
+    src = make_source(tmp_path)
+    first = run_installer(src, env, "--targets", "zcode",
+                          "--domains", "frontend-client,backend-architecture")
+    assert first.returncode == 0, (first.stderr or first.stdout)[-800:]
+
+    victim = "manager-backend-architecture.md"
+    victim_path = zcode(home) / "agents" / victim
+    assert victim_path.exists()
+    victim_path.unlink()
+
+    second = run_installer(src, env, "--targets", "zcode",
+                           "--domains", "frontend-client")
+    assert second.returncode == 0, (
+        "保留域缺 agent 未被自愈反而失败：%s"
+        % (second.stderr or second.stdout)[-800:])
+    combined = second.stdout + second.stderr
+    assert victim_path.exists(), "保留域缺失 agent 未补拷回来"
+    assert "自愈" in combined, "补拷未留自愈提示：%s" % combined[-800:]
+
+
+def test_subset_install_drops_source_deleted_preserved_agent(sandbox, tmp_path):
+    """保留域 agent 磁盘缺失且源树也没有 → WARN + 清单剔除，rc=0。"""
+    env, home = sandbox
+    src = make_source(tmp_path)
+    first = run_installer(src, env, "--targets", "zcode",
+                          "--domains", "frontend-client,backend-architecture")
+    assert first.returncode == 0, (first.stderr or first.stdout)[-800:]
+
+    victim = "manager-backend-architecture.md"
+    (zcode(home) / "agents" / victim).unlink()
+    (src / "agents" / victim).unlink()
+
+    second = run_installer(src, env, "--targets", "zcode",
+                           "--domains", "frontend-client")
+    assert second.returncode == 0, (second.stderr or second.stdout)[-800:]
+    combined = second.stdout + second.stderr
+    assert "源树已删" in combined and victim in combined, combined[-800:]
+    manifest = json.loads(
+        (zcode(home) / "expert-system" / "deployed-agents.json")
+        .read_text(encoding="utf-8"))
+    files = {e["file"] if isinstance(e, dict) else e for e in manifest["agents"]}
+    assert victim not in files, "源已删条目仍被清单宣称：%s" % victim
+
+
+def test_selected_agent_missing_everywhere_is_fatal():
+    """本次 selected 缺失且源树也没有 → 分类为 fatal（安装器据此 exit(1)）。
+
+    该状态经 CLI 不可达（selected 本身由源树推导），所以用纯函数钉住分类：
+    分类为 fatal 后，install() 的重合校验既会走 fatal 分支 exit(1)，也会被
+    "selectedFiles 必须全部落地" 的硬断言兜住。
+    """
+    res = _installer_pure(
+        "m.reconcileManagedAgents({expectedManaged:['expert-gone.md'], "
+        "sourceSet:[], diskSet:[], selectedFiles:['expert-gone.md']})")
+    assert res["fatal"] == ["expert-gone.md"], res
+    assert res["heal"] == [] and res["drop"] == [], res
+
+
+def test_user_renamed_agent_not_counted_as_missing():
+    """用户改名文件（领域不可判定）不得进入预期管理集，更不得被判缺失。"""
+    res = _installer_pure(
+        "m.computeExpectedManagedAgents({"
+        "previousAgents:['my-backend-manager.md'], selectedFiles:[], "
+        "preserveDomains:['backend-architecture']})")
+    assert res == [], res
+
+
+# ===========================================================================
+# P1-15（2026-12-06）：宿主全局配置原子写 + JSON.parse 保护
+#
+# 抓的破坏：readInstalledPlugins 对损坏 JSON 无 try → 解析失败抛异常，
+# install() 在文件已落盘后抛错留半装；writeInstalledPlugins 非原子写 →
+# 写一半崩溃损坏宿主全插件注册表（installed_plugins.json）。
+# ===========================================================================
+
+def test_read_installed_plugins_corrupt_json_returns_null(tmp_path):
+    """复核修正：损坏 JSON 必须返回 null 让调用方中止，不得按空表处理。
+
+    空表会被安装侧 upsert 后写回，只含本插件 → 宿主里其他所有插件的
+    注册条目被清空（数据丢失）。原 P1-15 断言「返回空表」正是该缺陷，
+    现改为 null，并顺带断言只读函数不改动损坏文件。
+    """
+    f = tmp_path / "installed_plugins.json"
+    original = "{ this is not valid json "
+    f.write_text(original, encoding="utf-8")
+
+    res = _installer_pure(
+        "m.readInstalledPlugins(%s)" % json.dumps(str(f)))
+    assert res is None, (
+        "损坏注册表必须返回 null（调用方中止）；返回 %r 会被写回并清空其他插件" % (res,))
+    assert f.read_text(encoding="utf-8") == original, (
+        "readInstalledPlugins 是只读函数，不得改写损坏的注册表文件")
+
+
+def test_read_installed_plugins_missing_file_returns_empty(tmp_path):
+    """P1-15 双向：文件不存在 → 空注册表（既有行为，不得回归）。"""
+    res = _installer_pure(
+        "m.readInstalledPlugins(%s)" % json.dumps(str(tmp_path / "nope.json")))
+    assert res == {"version": 1, "plugins": []}, res
+
+
+def test_write_installed_plugins_atomic_no_tmp_residue(tmp_path):
+    """P1-15：原子写——目标内容正确且不留 .tmp-* 残留。"""
+    f = tmp_path / "installed_plugins.json"
+    payload = {"version": 1, "plugins": [{"id": "x@y"}]}
+
+    res = _installer_pure(
+        "(function(){ m.writeInstalledPlugins(%s, %s); "
+        "const fs=require('fs'); const dir=%s; "
+        "return { leftovers: fs.readdirSync(dir).filter("
+        "n=>n.indexOf('.tmp-')>=0), "
+        "content: JSON.parse(fs.readFileSync(%s,'utf8')) }; })()"
+        % (json.dumps(str(f)), json.dumps(payload),
+           json.dumps(str(tmp_path)), json.dumps(str(f))))
+    assert res["leftovers"] == [], (
+        "原子写后残留临时文件：%s" % res["leftovers"])
+    assert res["content"] == payload, res["content"]
+
+
+# ===========================================================================
+# P1-14（2026-12-06）：注册表损坏/缺失当"无需保留" → 静默清掉已装领域
+#
+# 抓的破坏：registryDomains 读不出（null/异常）当空集 → preserveDomains
+# 只剩 selectedSet → `install --domains X` 静默删其他 31 域。
+# 修复口径：
+#   - 注册表存在但损坏（解析失败/结构异常）或 host=unknown → fail-closed
+#     保留全集 Object.keys(CATEGORIES)；
+#   - 注册表文件缺失（老版本升级/首次安装）→ 空集，保留集=本次选择
+#     （§6.2.3 升级语义，test_upgrade_full_to_subset 守）。
+#
+# 说明：preserveDomains 是 install() 主体内的局部变量，无法直接单测；
+# 这里用源码守卫钉住 fail-closed 形态（与 test_installer_no_longer_only_
+# copies_hooks_json 同风格），行为正确性由逻辑审查 + 既有子集安装用例兜底。
+# ===========================================================================
+
+def test_preserve_domains_fail_closed_on_corrupt_registry():
+    """P1-14 源码守卫：注册表损坏/unknown 时保留集必须并入全部 CATEGORIES。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    assert "registryDomains === null && failClosed" in src, (
+        "P1-14：preserveDomains 未对损坏注册表 fail-closed（会静默删其他领域）")
+    assert "Object.keys(CATEGORIES)" in src
+    assert "registryExisted = fs.existsSync(regFile)" in src, (
+        "P1-14：未区分「文件缺失」与「文件损坏」，升级语义会被 fail-closed 破坏")
+    # 旧破坏形态不得回归：null 被 `|| []` 吞成空集
+    assert "installedDomains.detectHost()) || []" not in src, (
+        "P1-14 回归：注册表读 null 被 `|| []` 吞成空集，preserveDomains 只剩本次选择")
+
+
+# ===========================================================================
+# P1-18（2026-12-06）：安装只清当前版本目录，旧版本残留使 MOUNTED 判定失真
+#
+# 抓的破坏：install() 只 removePath(pluginRoot)（含 version），旧版本子目录
+# 里的 .mjs 残留 → guard pluginGuardFiles 枚举所有版本子目录 → doctor 仍报
+# MOUNTED=true。修复：抽出纯函数 cleanOldVersionDirs(pluginBase, version)，
+# 清理父目录下除当前 version 外的所有版本子目录；DRY_RUN 只打印不删。
+# ===========================================================================
+
+def test_clean_old_version_dirs_removes_stale_versions(tmp_path):
+    """P1-18：旧版本目录必须被清理，当前 version 与非目录文件保留。"""
+    base = tmp_path / "cache" / "zcode-expert-system"
+    base.mkdir(parents=True)
+    for name in ("3.0.0", "3.1.0", "3.2.0"):
+        (base / name).mkdir()
+        (base / name / "guard-dispatch.mjs").write_text("// old", encoding="utf-8")
+    # 非目录条目（如说明文件）不应被误删
+    (base / "README.txt").write_text("keep", encoding="utf-8")
+
+    remaining = _installer_pure(
+        "(() => { m.cleanOldVersionDirs(%s, '3.2.0');"
+        " return require('fs').readdirSync(%s).sort(); })()"
+        % (json.dumps(str(base)), json.dumps(str(base))))
+
+    assert remaining == ["3.2.0", "README.txt"], (
+        "P1-18：应只保留当前版本 3.2.0 与非目录文件，实际剩 %s" % remaining)
+    assert not (base / "3.0.0").exists(), "P1-18：旧版本 3.0.0 未被清理"
+    assert not (base / "3.1.0").exists(), "P1-18：旧版本 3.1.0 未被清理"
+
+
+# ===========================================================================
+# P1-17（2026-12-06，最小修复）：备份/回滚不对称，失败时留半装无提示
+#
+# 抓的破坏：verifyDeployment 失败直接 exit(1)，留「旧目录 .bak + 新目录半量」，
+# 用户不知道 .bak 在哪、如何恢复。最小修复（不自动回滚）：失败时打印
+# 「旧版本已备份为 .bak-<时间戳>；如需回滚请手工 rename 回去」。
+# ===========================================================================
+
+def test_verify_deployment_failure_hints_backup(tmp_path):
+    """P1-17：部署校验失败时必须提示 .bak 备份位置与回滚方式。"""
+    empty = tmp_path / "deploy"
+    empty.mkdir()
+    harness = (
+        "process.env.ZCODE_INSTALL_TEST_MODE='1';"
+        "const m=require(%s);"
+        "const logs=[];const o=console.log;console.log=(...a)=>logs.push(a.join(' '));"
+        "let code=null;process.exit=(c)=>{code=c;throw new Error('__EXIT__');};"
+        "try{m.verifyDeployment(%s,'TEST',null,{});}"
+        "catch(e){if(e.message!=='__EXIT__'){console.log=o;throw e;}}"
+        "console.log=o;"
+        "process.stdout.write('@@RESULT@@'+JSON.stringify({logs,code}));"
+    ) % (json.dumps(str(INSTALLER)), json.dumps(str(empty)))
+    env = dict(os.environ)
+    env["ZCODE_INSTALL_TEST_MODE"] = "1"
+    proc = subprocess.run(
+        ["node", "-e", harness], env=env, capture_output=True, text=True,
+        timeout=60, cwd=str(PROJECT_ROOT), encoding="utf-8", errors="replace")
+    assert proc.returncode == 0, (
+        "加载安装器校验失败分支失败：%s" % (proc.stderr or proc.stdout)[-800:])
+    marker = "@@RESULT@@"
+    idx = proc.stdout.rfind(marker)
+    assert idx >= 0, "校验失败分支未输出结果：%s" % proc.stdout[-500:]
+    data = json.loads(proc.stdout[idx + len(marker):])
+    assert data["code"] == 1, "P1-17：校验失败应以 exit(1) 收场，实际 %s" % data["code"]
+    joined = "\n".join(data["logs"])
+    assert ".bak-" in joined, (
+        "P1-17：失败提示未指出 .bak 备份位置：%s" % joined[-400:])
+    assert "回滚" in joined, (
+        "P1-17：失败提示未说明如何回滚：%s" % joined[-400:])
+
+
+# ===========================================================================
+# 复核回归（2026-12-07）：3 处修复的源码守卫
+#
+# 1. 注册表解析失败返回空表 → 安装侧 upsert 后写回只含本插件，清空宿主
+#    其他插件注册（数据丢失）。修复：readInstalledPlugins 返回 null，
+#    安装侧中止；卸载侧跳过注册清理（不写回）。
+# 2. 旧版本目录在部署开始前被删光 → 拷贝/校验失败时新旧版本都没有，
+#    无法回退。修复：cleanOldVersionDirs 移到 verifyDeployment 之后。
+# 3. 安全契约文案写「中途失败则回滚」，实际实现是保留 .bak 由用户手工
+#    rename（P1-17 口径）。文案必须与实现一致。
+# ===========================================================================
+
+def test_install_side_aborts_on_corrupt_registry():
+    """复核回归：安装侧读到 null 必须 process.exit(1)，且先于任何写回。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    call = src.index("const installed = readInstalledPlugins(installedFile);")
+    write_at = src.index("writeInstalledPlugins(installedFile, installed)", call)
+    region = src[call:write_at]
+    assert "if (installed === null)" in region, (
+        "安装侧未检查 readInstalledPlugins 返回 null——损坏注册表仍会被写回覆盖")
+    assert "process.exit(1)" in region, (
+        "安装侧读到损坏注册表未中止（应为 process.exit(1)，不得继续 upsert）")
+    assert region.index("if (installed === null)") < region.index("process.exit(1)")
+
+
+def test_uninstall_side_skips_registry_write_on_corrupt_registry():
+    """复核回归：卸载侧读到 null 必须跳过注册清理，null 分支内不得写回。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    first = src.index("const installed = readInstalledPlugins(installedFile);")
+    call = src.index("const installed = readInstalledPlugins(installedFile);",
+                     first + 1)
+    write_at = src.index("writeInstalledPlugins(installedFile, installed)", call)
+    write_end = write_at + len("writeInstalledPlugins(installedFile, installed)")
+    region = src[call:write_end]
+    assert "if (installed === null)" in region, (
+        "卸载侧未检查 readInstalledPlugins 返回 null")
+    null_at = region.index("if (installed === null)")
+    else_at = region.index("} else {", null_at)
+    null_branch = region[null_at:else_at]
+    assert "跳过注册清理" in null_branch, (
+        "卸载侧 null 分支未提示跳过注册清理")
+    assert "writeInstalledPlugins" not in null_branch, (
+        "卸载侧 null 分支不得写回注册表（会以空表覆盖宿主其他插件）")
+    assert "writeInstalledPlugins" in region[else_at:], (
+        "卸载侧 else 分支应保留正常移除逻辑")
+
+
+def test_clean_old_version_dirs_runs_after_deploy_verification():
+    """复核回归：旧版本目录清理必须在本次部署校验通过之后。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    verify_at = src.index("verifyDeployment(skillDest, 'ZCode 技能'")
+    call_at = src.index("cleanOldVersionDirs(path.dirname(pluginRoot), version)")
+    assert verify_at < call_at, (
+        "cleanOldVersionDirs 仍在 verifyDeployment 之前执行——部署失败将无可回退旧版本")
+    assert "cleanOldVersionDirs(pluginBase, version);" not in src, (
+        "旧的提前清理调用仍在，旧版本目录会在部署开始前被删光")
+
+
+def test_security_contract_documents_backup_retention_not_rollback():
+    """复核回归：安全契约文案必须写「失败保留备份」，不得写「中途失败则回滚」。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    assert "删前备份、失败保留" in src
+    assert "中途失败则**保留**" in src
+    assert "不自动回滚" in src
+    assert "中途失败则回滚" not in src, (
+        "契约文案仍宣称自动回滚，与实际实现（保留 .bak 手工恢复）矛盾")
+    assert "删前备份、成功才清" not in src

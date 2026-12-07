@@ -37,3 +37,106 @@
 **工作流适用域**：九阶段仅对 `workflow_domains.applies_to` 的 6 个领域生效；非工作流域 readonly 任务不得降级 general-purpose（fail-closed），只能派白名单专家（analyst）或阻断，不得因不进九阶段而降级 general-purpose。
 
 **豁免仅两级**：纯闲聊/问候可直答；老板明示豁免专家体系时必须记 Ruling（W10）。
+
+---
+
+# 项目操作手册（面向本仓库的 ZCode Agent）
+
+以下为跨语言实现细节，规则文件之外的**工程事实**。读完可避免 80% 的返工。
+
+## 一、这是什么
+
+ZCode 专家路由插件：**两轴正交路由** = 规模轴（决定跑几个阶段）+ 领域轴（决定派哪个专家）。
+Python 3 + Node.js 双栈，无第三方依赖（`package.json` dependency 为空，`engines` 也未声明）。
+331 位专家 / 32 领域 / 363 个 `agents/*.md`（32 manager + 331 expert），数字恒等式已核。
+
+```
+宿主层  hooks/hooks.json (SessionStart/UserPromptSubmit/PreToolUse)
+   ↓
+守卫层  hooks/guard-dispatch.mjs        ← PreToolUse 拦截非注册派发
+   ↓
+CLI 入口  bin/cli.js → scripts/install.js   |  skill_entry.py → zcode_expert_system.py
+   ↓
+领域路由  zcode_expert_system.py + config/{categories,experts}.json
+   ↓
+工作流引擎 zcode_dev_workflow.py（规模轴）+ scripts/workflow_check.py（门禁核对）
+   ↓
+数据层  agents/*.md（提示词本体）
+```
+
+## 二、契约源：改代码前先改配置
+
+`config/workflow.json` 是**唯一声明源**（阶段/门禁/状态机/裁剪矩阵/最小门禁/角色）。
+`config/categories.json` 是领域与 `expert_count` 的源；`config/experts.json` 的 `experts[].file`
+是专家名单的源。三者与 `agents/` 实盘必须同步，否则 `workflow_check.py` 与守卫会拒。
+
+专家数量、manager 名称、阶段序列**禁止硬编码**——一律运行时读配置。已有测试
+（`tests/test_version_sync.py`）会钉住版本号同步。
+
+## 三、常用命令
+
+```bash
+# 规模轴 + 领域路由一次产出（所有任务必跑，cwd 建议在仓库外避免写账本）
+python zcode_dev_workflow.py triage "<任务>" [--files N] [--json]
+python zcode_dev_workflow.py stages|plan|states|transition|keygen|doctor
+
+# 门禁机械核对
+python scripts/workflow_check.py --scale <readonly|light|medium|large|bug> --root <项目根> [--json]
+
+# 全量回归（唯一可靠防线）
+python -m pytest tests/ -q
+```
+
+`tests/conftest.py` 是 autouse fixture：`ZCODE_EXPERT_CONTEXT_DIR` 与 `ZES_GUARD_KEY_FILE`
+被强制重定向到 `tmp_path`，测试**永不**读写真实 `~/.zcode`。改动任何安装器逻辑后必须跑全量。
+
+## 四、绝不能做的事
+
+1. **不要运行安装器/守卫脚本**：`scripts/install.js`、`guard-mode.js`、
+   `installed-domains.js` 及 `bin/cli.js` 一旦执行就**真实改动用户磁盘**
+   （写 `~/.zcode/`）。它们也不解析 `--help`，试探即等于安装。必须静态读源码。
+2. **不要在仓库内跑 triage/plan**：`zcode_dev_workflow.py` 会按 **cwd** 建账本，
+   在仓库内执行会留下 `.sdd/` 等未跟踪文件。用仓库外目录作 cwd。
+3. **不要用 `require()`/`import` 加载 `scripts/*.js`**——顶层即执行。
+4. 全量 pytest 曾因本机运行态删掉真实插件缓存与技能目录；跑前确认已理解
+   `tests/` 中涉及 `HOME` 重定向的用例，必要时先只跑单文件。
+
+## 五、守卫（guard-dispatch.mjs）行为要点
+
+- 三态 `off < shadow < enforce`，**取最严格**：`ZES_GUARD_MODE=off` 不能把安装器已写入
+  的 `enforce` 降下来（`hooks/guard-dispatch.mjs:238-256`）。
+- `ZES_GUARD_MODE` 走**严格白名单**：拼错或非法值 → 直接按 `enforce` 处理（`:244`，
+  安装器默认值分支同理见 `:223`）。本机当前 `shadow`（只记账不拦）。
+- 只拦 `Agent`/`Task`/`Workflow` 三类工具（`:102`）；`general-purpose` 在无账本时
+  仅 `readonly`/`light` 放行（`:110`）。
+- 审计写 `~/.zcode/expert-system/guard/guard-audit.jsonl`；连续 3 次写失败 → 断路器 deny。
+- 锚点签名 HMAC-SHA256：light/readonly 为 v3（携带 `degrade_scope`），其余 v2；
+  验签失败一律按「无锚点」处理。改签名逻辑需同步 `zcode_dev_workflow.py` 与 `tests/test_guard_anchor.py`。
+
+## 六、已知陷阱（实测）
+
+| 陷阱 | 说明 |
+|---|---|
+| `CLAUDE_*` 不是宿主信号 | ZCode 会注入 `CLAUDE_PROJECT_DIR` 等兼容变量；判定宿主只认 `ZCODE_*`（`:122-126`）。写宿主探测时别把 `CLAUDE_*` 当真 |
+| Mimosa 钩子按**文件名字面量**拦 Bash | 命令行里出现 `install.js`、`cat -n`、重定向等会被判「写源码」而拒绝。读这类文件改用 Read 工具，或把路径拼成变量 |
+| 6 个废弃空壳 | `install-claude-code.js`、`install-qoder.js`、`cc-uninstall.js`、`qoder-agent-records.js`、`target-menu.js`、`tests/test_qoder_install.py` 都只剩 2 行注释。改它们等于改注释，别浪费时间 |
+| `scripts/*.js` 白名单是 npm glob | `package.json.files` 里的 `scripts/*.js` 字面 `existsSync` 必然 false，这是正常的，不是缺文件 |
+| 文档声称 ≠ 实盘 | `SKILL.md:419-425` 仍写「5 份角色契约 / 9 份阶段规格 / 6 个模板」，实盘是 4 角色 / 6 阶段（缺 S6、S7）/ 4 模板。改文档前先 `ls` 核对 |
+| 三套宿主适配只剩一套 | `claude-hooks.json`、`qoder-hooks.json` 已废弃；只有 `hooks/hooks.json` 注册真实脚本。别按「三套」去找重复实现 |
+| 发版版本号同步点多 | `package.json`、`.zcode-plugin/plugin.json`、`config/workflow.json`、`config/experts.json`、`SKILL.md`、`README*.md`、`zcode_*.py`、`hooks/guard-dispatch.mjs` 都带版本串，漏一个就有测试红 |
+| `llm_client.py` / `embedding_client.py` 是空实现桩 | `get_embedding()` 恒返回 `None`，`_call_llm()` 未配置即返回 `None`。它们**不联网**，与「本插件不配外部 LLM」的声明不冲突。别试图给它们接真 API |
+
+## 七、改动前必读
+
+改路由或派发：`zcode_expert_system.py`（`score_breakdown` / `build_dispatch_for_expert`）
++ `config/experts.json` + `tests/test_semantic_selection.py`。
+
+改门禁或阶段：`config/workflow.json` 优先，其次 `scripts/workflow_check.py` 的 `check_S0..S8`
++ `tests/test_workflow_check_gates.py`（1267 行，用例最密）。
+
+改安装/卸载：`scripts/install.js`（2575 行，48 个函数，`install`/`uninstall` 双模式）
++ `scripts/installed_domains.py`/`installed-domains.js`（双语言同能力，两侧都在用）
++ `tests/test_p5_install_safety.py`。改完必须跑全量 pytest。
+
+改守卫：`hooks/guard-dispatch.mjs` + `tests/test_dispatch_guard_hook.py`（1011 行）
++ `tests/test_guard_anchor.py`（868 行）——守卫的任何放宽都会被这两组测试抓到。

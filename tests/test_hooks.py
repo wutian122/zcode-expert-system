@@ -552,6 +552,54 @@ def test_chinese_field_values_pass_through(workspace):
 
 
 # ===========================================================================
+# P1-16：账本目录名（slug）也必须过 sanitizeField 消毒
+#
+# 抓的破坏：slug 直接由 best.split(...).slice(-2,-1)[0] 取目录名，
+# 未过 sanitizeField 即拼到 `账本: ${slug}`。目录名可含白名单外字符
+# （空格/`@`/`|`/换行等），被原样注入每一轮 additionalContext——提示注入通道。
+# 修复：slug 过 sanitizeField；空时整行不输出（filter(Boolean) 兜底）。
+#
+# Windows 夹具限制：NTFS 禁 `\\0`/`|`/`<`/`>`/`:`/`\"`/`?`/`*`，
+# 故注入字符用空格与 `@`（Windows 合法、sanitizeField 白名单外）。
+# ===========================================================================
+
+def test_slug_with_space_dropped(workspace):
+    """账本目录名含空格（白名单外）→ slug 被 sanitizeField 丢弃，不注入。
+
+    空格是 Windows 合法目录字符，但 sanitizeField 白名单不含空格，
+    整字段应被丢弃——账本行不出现原始 `bad name`。
+    """
+    ws, sub = workspace
+    write_ledger(ws, "bad name")
+    proc = run_hook({"prompt": "继续", "cwd": str(sub)})
+    assert proc.returncode == 0
+    ctx = additional_context(proc)
+    assert "账本: bad name" not in ctx, "含空格的目录名未消毒即注入"
+    assert "bad name" not in ctx, "白名单外目录名应整字段丢弃"
+
+
+def test_slug_with_at_dropped(workspace):
+    """账本目录名含 `@`（白名单外）→ 整字段丢弃，不注入账本行。"""
+    ws, sub = workspace
+    write_ledger(ws, "evil@name")
+    proc = run_hook({"prompt": "继续", "cwd": str(sub)})
+    assert proc.returncode == 0
+    ctx = additional_context(proc)
+    assert "evil@name" not in ctx, "含 `@` 的目录名未消毒即注入"
+    assert "账本: evil" not in ctx, "含 `@` 的目录名应整字段丢弃"
+
+
+def test_slug_normal_passes_through(workspace):
+    """双向反例：正常目录名（连字符/数字）必须正常注入，白名单不误伤。"""
+    ws, sub = workspace
+    write_ledger(ws, "2026-12-06-my-feature")
+    proc = run_hook({"prompt": "继续", "cwd": str(sub)})
+    assert proc.returncode == 0
+    ctx = additional_context(proc)
+    assert "账本: 2026-12-06-my-feature" in ctx, "合法目录名被白名单误杀"
+
+
+# ===========================================================================
 # R-1 / R-2（2026-11-19）：hook 触发条件全称化 + 复核自己产出须派独立专家
 #
 # 抓的破坏（本会话域路由被跳过的两个根因）：

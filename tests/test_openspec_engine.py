@@ -153,10 +153,64 @@ def test_sync_specs_合并(tmp_path):
     assert r.returncode == 0, r.stderr
     data = json.loads(r.stdout)
     assert "change" in data
-    assert data["capability"] == "auth"
+    assert data["count"] == 1
+    assert data["capabilities"][0]["capability"] == "auth"
     merged = main_spec.read_text(encoding="utf-8")
     assert "登录场景" in merged
     assert "新增字段" in merged
+
+
+def test_sync_specs_多capability全部同步(tmp_path):
+    """P1-9：change 下 specs/ 有多个 <cap>/spec.md 时，全部同步。
+
+    旧实现 _find_change_spec 只返回 sorted 后第一个，cmd_sync_specs_change
+    只同步一个 capability，导致 S8 遍历全部 capability 时失败。
+    """
+    run("new-change", "multi-cap", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "multi-cap"
+    for cap, body in (
+        ("auth", "## Purpose\n认证能力\n\n## Requirements\n登录\n- 双因子\n"),
+        ("billing", "## Purpose\n账单能力\n\n## Requirements\n出账\n- 发票\n"),
+    ):
+        d = cdir / "specs" / cap
+        d.mkdir(parents=True)
+        (d / "spec.md").write_text(body, encoding="utf-8")
+
+    r = run("sync-specs", "--change", "multi-cap", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    assert data["change"] == "multi-cap"
+    assert data["count"] == 2, f"应同步 2 个 capability：{data}"
+    caps = {c["capability"] for c in data["capabilities"]}
+    assert caps == {"auth", "billing"}, f"capabilities 应含两个能力：{caps}"
+    # 两个主 spec 都必须生成且内容正确
+    auth = (tmp_path / "openspec" / "specs" / "auth" / "spec.md").read_text(
+        encoding="utf-8")
+    billing = (tmp_path / "openspec" / "specs" / "billing" / "spec.md").read_text(
+        encoding="utf-8")
+    assert "双因子" in auth, f"auth 主 spec 未同步：{auth}"
+    assert "发票" in billing, f"billing 主 spec 未同步：{billing}"
+
+
+def test_sync_specs_单capability向后兼容(tmp_path):
+    """P1-9：单 capability change 仍正常，输出 count==1、capabilities 长度 1。"""
+    run("new-change", "my-change", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "my-change"
+    _write_spec(tmp_path, "auth",
+        "## Purpose\n认证主规格\n\n## Requirements\n登录场景\n")
+    d = cdir / "specs" / "auth"
+    d.mkdir(parents=True)
+    (d / "spec.md").write_text(
+        "## Purpose\n认证主规格\n\n## Requirements\n登录场景\n- 新增字段\n",
+        encoding="utf-8")
+
+    r = run("sync-specs", "--change", "my-change", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    assert data["change"] == "my-change"
+    assert data["count"] == 1
+    assert len(data["capabilities"]) == 1
+    assert data["capabilities"][0]["capability"] == "auth"
 
 
 def test_sync_specs_缺少delta报错(tmp_path):
@@ -199,8 +253,8 @@ def test_sync_specs_新能力无Purpose时补TBD并可通过validate(tmp_path):
     r = run("sync-specs", "--change", "new-cap", root=tmp_path)
     assert r.returncode == 0, r.stderr
     data = json.loads(r.stdout)
-    assert data["purpose"] == "placeholder"
-    assert data["purpose_placeholder"] is True
+    assert data["capabilities"][0]["purpose"] == "placeholder"
+    assert data["capabilities"][0]["purpose_placeholder"] is True
     merged = (tmp_path / "openspec" / "specs" / "billing" / "spec.md").read_text(
         encoding="utf-8")
     assert "## Purpose" in merged
@@ -224,7 +278,7 @@ def test_sync_specs_新能力复制deltaPurpose(tmp_path):
     r = run("sync-specs", "--change", "new-cap", root=tmp_path)
     assert r.returncode == 0, r.stderr
     data = json.loads(r.stdout)
-    assert data["purpose"] == "delta"
+    assert data["capabilities"][0]["purpose"] == "delta"
     merged = (tmp_path / "openspec" / "specs" / "billing" / "spec.md").read_text(
         encoding="utf-8")
     assert "## Purpose\n账单与发票能力" in merged
@@ -472,6 +526,28 @@ def test_archive_change_dry_run不移动(tmp_path):
     backups = [p for p in (tmp_path / "openspec" / "changes").iterdir()
                if p.name.startswith("my-change.bak-")]
     assert not backups, f"--dry-run 不得产生备份：{[p.name for p in backups]}"
+
+
+def test_archive_change_dry_run不创建archive根目录(tmp_path):
+    """P1-11：--dry-run 是只读预演，不得在判断前创建 archive 根目录。
+
+    旧实现 archive_root.mkdir(...) 在 if args.dry_run 之前执行，
+    dry-run 预演也污染工作区（建出空 archive/ 目录）。
+    本用例锁定：dry-run 后 archive 根目录不存在；正常归档后才存在。
+    """
+    _make_archivable_change(tmp_path)
+    archive_root = tmp_path / "openspec" / "changes" / "archive"
+
+    r = run("archive-change", "--dry-run", "my-change", root=tmp_path)
+    assert r.returncode == 0, f"dry-run archive should exit 0: {r.stderr}"
+    assert not archive_root.exists(), (
+        "--dry-run 不得创建 archive 根目录（只读预演无副作用）"
+    )
+
+    # 正常归档后 archive 根目录才存在
+    r2 = run("archive-change", "my-change", root=tmp_path)
+    assert r2.returncode == 0, r2.stderr
+    assert archive_root.is_dir(), "正常归档后 archive 根目录应存在"
 
 
 def test_archive_change_归档成功后清理备份(tmp_path):
@@ -734,6 +810,73 @@ def test_change_dir_库模式archive抛ValueError(tmp_path):
         assert p == tmp_path / "openspec" / "changes" / "normal-change"
     finally:
         sys.path.pop(0)
+
+
+def test_count_task_checkboxes_markdown链接不计入(tmp_path):
+    """P1-10：Markdown 普通链接 `- [文档](url)` 不得被当作 checkbox。
+
+    旧实现 `\\[([^\\]]*)\\]` 匹配任意 `[...]`，把多字符 mark `[文档]` 算 todo，
+    导致 archive-change 被误阻断。修复后 mark 限单字符或空，与
+    workflow_check.count_checkboxes 口径一致。
+    """
+    oe = _load_engine()
+    text = "- [文档](http://x)\n- [x] 真任务\n- [] 空框"
+    done, todo = oe.count_task_checkboxes(text)
+    assert done == 1, f"done 应为 1，实际 {done}"
+    assert todo == 1, f"todo 应为 1（Markdown 链接不计入），实际 {todo}"
+
+
+# ---------- P0-4：变更名校验（路径穿越） ----------
+
+def _load_engine():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    try:
+        import importlib
+        import openspec_engine as oe
+        importlib.reload(oe)
+        return oe
+    finally:
+        sys.path.pop(0)
+
+
+@pytest.mark.parametrize("name", [
+    "../../evil", "../../../evil", "a/b", "a\\b", ".", "..", "Archive",
+])
+def test_change_dir_拒绝非法变更名(tmp_path, name):
+    """变更名必须是单段 slug：拒绝 . / .. / 路径分隔符 / 保留名。"""
+    oe = _load_engine()
+    with pytest.raises(ValueError):
+        oe.change_dir(tmp_path, name)
+
+
+def test_change_dir_接受合法变更名(tmp_path):
+    """合法 slug 不得被误伤（白名单形态与 workflow_check 一致）。"""
+    oe = _load_engine()
+    p = oe.change_dir(tmp_path, "my-change")
+    assert p == tmp_path / "openspec" / "changes" / "my-change"
+    for legal in ("a", "a.b_c-d", "9lives"):
+        assert oe.change_dir(tmp_path, legal).name == legal
+
+
+@pytest.mark.parametrize("name", [
+    "archive.", "archive ", "a.", "a ", "con", "prn", "aux", "nul",
+    "com1", "lpt9", "CON", "Nul", "con.txt",
+])
+def test_change_dir_拒绝尾点尾空格与Windows保留名(tmp_path, name):
+    """Windows 会吃掉尾点/空格（'archive.' → 'archive' 污染归档容器），
+    保留设备名（con/nul/...）无法落盘——必须在入口拒绝。"""
+    oe = _load_engine()
+    with pytest.raises(ValueError):
+        oe.change_dir(tmp_path, name)
+
+
+def test_new_change_路径穿越被拒绝且不落盘(tmp_path):
+    """CLI 入口：../../../evil 不得在 changes/ 之外创建目录。"""
+    root = tmp_path / "sandbox"
+    root.mkdir()
+    r = run("new-change", "../../../evil", root=root)
+    assert r.returncode != 0, "路径穿越的变更名必须被拒绝"
+    assert not (tmp_path / "evil").exists(), "变更目录逃出了 openspec/changes"
 
 
 # ---------- vendored openspec 技能（zes-openspec-*） ----------

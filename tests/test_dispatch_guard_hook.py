@@ -55,6 +55,22 @@ def isolate_host_config(tmp_path_factory, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def guard_signing_key(tmp_path_factory, monkeypatch):
+    """为本文件所有用例提供临时守卫签名密钥（P1-12 测试基础设施）。
+
+    守卫（Node）与签发侧（Python）都认 `ZES_GUARD_KEY_FILE`；开发机真实
+    HOME 无密钥时既有 light/readonly 用例会因「缺密钥不写锚点」而失败。
+    这里生成 32 字节 hex 密钥并注入环境变量，两侧同源读取，不碰真实 HOME。
+    """
+    import secrets
+    key = secrets.token_hex(32)
+    key_file = tmp_path_factory.mktemp("guard-key") / "guard.key"
+    key_file.write_text(key, encoding="utf-8")
+    monkeypatch.setenv("ZES_GUARD_KEY_FILE", str(key_file))
+    return key_file
+
+
 def run_guard(payload, *, mode="enforce", cwd=None, log_dir=None):
     env = dict(os.environ)
     env["ZES_GUARD_MODE"] = mode
@@ -362,6 +378,60 @@ def test_archived_ledger_skipped_means_no_degrade(tmp_path):
         tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
         cwd=tmp_path, log_dir=tmp_path / "log")
     assert rc == 2 and decision == "deny"
+
+
+def _write_ledger_with_status(root, scale_cn, plan_id, status):
+    """写带 Overall Status 段的账本（P1-12 终态测试用）。"""
+    d = root / ".superpowers" / "sdd" / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    head = "# SDD ledger\n\n"
+    if plan_id:
+        head += "<!-- plan_id: %s -->\n\n" % plan_id
+    head += "## Scale\n%s\n\n## Overall Status\n%s\n" % (scale_cn, status)
+    (d / "progress.md").write_text(head, encoding="utf-8")
+
+
+def test_terminal_ledger_done_skips_degrade(tmp_path):
+    """P1-12：账本 Overall Status=DONE（终态），即便有合法 v3 锚点也不再放行降级。"""
+    plan_id = write_signed_anchor(tmp_path, "light")
+    _write_ledger_with_status(tmp_path, "轻量", plan_id, "DONE")
+    rc, decision, out = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 2 and decision == "deny", out
+    rec = json.loads((tmp_path / "log" / "guard-audit.jsonl").read_text(
+        encoding="utf-8").splitlines()[-1])
+    assert rec["reason_code"] == "no_ledger_scale", rec
+
+
+def test_terminal_ledger_parked_skips_degrade(tmp_path):
+    """P1-12：账本 Overall Status=PARKED（终态）同样跳过降级。"""
+    plan_id = write_signed_anchor(tmp_path, "light")
+    _write_ledger_with_status(tmp_path, "轻量", plan_id, "PARKED")
+    rc, decision, _ = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 2 and decision == "deny"
+
+
+def test_terminal_ledger_complete_skips_degrade(tmp_path):
+    """P1-12：账本 Overall Status=COMPLETE（终态）同样跳过降级。"""
+    plan_id = write_signed_anchor(tmp_path, "light")
+    _write_ledger_with_status(tmp_path, "轻量", plan_id, "COMPLETE")
+    rc, decision, _ = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 2 and decision == "deny"
+
+
+def test_non_terminal_ledger_in_progress_still_allows(tmp_path):
+    """P1-12 保护：账本 Overall Status=IN_PROGRESS（非终态）+ 合法 v3 锚点仍放行。"""
+    plan_id = write_signed_anchor(tmp_path, "light")
+    _write_ledger_with_status(tmp_path, "轻量", plan_id, "IN_PROGRESS")
+    rc, decision, _ = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 0 and decision is None
 
 
 def test_shadow_never_returns_deny(tmp_path):
@@ -1009,3 +1079,127 @@ def test_installed_expert_allows(isolate_host_config, tmp_path):
         encoding="utf-8").splitlines()[-1])
     assert rec["decision"] == "allow", rec
     assert rec["reason_code"] == "whitelist", rec
+
+
+# --- P2 修复：MODE_RANK 原型链穿透 / ledgerHead 截断 / installed-domains fail-closed ---
+
+def test_mode_constructor_not_treated_as_legal_mode(tmp_path):
+    """P2-1：MODE_RANK['constructor'] 返回 function 非 undefined → 旧实现误当合法模式。
+
+    旧实现 `MODE_RANK[m] === undefined` 对 `m='constructor'` 为 false（原型链穿透），
+    于是 'constructor' 被当作合法 mode 收下，排序时 MODE_RANK['constructor'] 是
+    function，比较 NaN → 排序结果不确定，可能落到非 enforce 分支而 fail-open。
+    修复后非法 env 一律按 enforce：幽灵专家必须 deny。
+    """
+    for bad in ("constructor", "toString", "hasOwnProperty"):
+        rc, decision, out = run_guard(
+            tool("Task", {"subagent_type": "幽灵专家"}, tmp_path),
+            mode=bad, cwd=tmp_path, log_dir=tmp_path / "log")
+        assert rc == 2 and decision == "deny", (bad, rc, decision, out)
+
+
+def test_ledger_head_reads_only_first_60_lines(tmp_path):
+    """P2-4：ledgerHead 旧实现 readFileSync 整文件读入，大账本逼近超时。
+
+    构造 200 行账本（前 60 行含 Scale + plan_id），general-purpose 降级应只依赖
+    前 60 行即可放行；同时把 plan_id 放到第 61 行之后 → 应读不到 → deny。
+    这证明 ledgerHead 只读前 60 行（而非整文件），且 60 行截断语义正确。
+    """
+    plan_id = write_signed_anchor(tmp_path, "light")
+    # 账本前 60 行含 plan_id + Scale，之后塞 200 行噪声（旧实现会整文件读入）。
+    d = tmp_path / ".superpowers" / "sdd" / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    head = "# SDD ledger\n\n<!-- plan_id: %s -->\n\n## Scale\n轻量\n" % plan_id
+    head += "".join("noise line %d\n" % i for i in range(200))
+    (d / "progress.md").write_text(head, encoding="utf-8")
+    rc, decision, out = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 0 and decision is None, (rc, out)
+
+    # plan_id 落到第 61 行之后 → 前 60 行读不到 → anchor_ledger_mismatch deny。
+    d2 = tmp_path / ".superpowers" / "sdd" / "q"
+    d2.mkdir(parents=True, exist_ok=True)
+    head2 = "# SDD ledger\n\n## Scale\n轻量\n"
+    head2 += "".join("noise line %d\n" % i for i in range(60))
+    head2 += "<!-- plan_id: %s -->\n" % plan_id
+    (d2 / "progress.md").write_text(head2, encoding="utf-8")
+    # 移除 p 账本避免被选中（p 在前 60 行有 plan_id 会放行）。
+    import shutil
+    shutil.rmtree(d)
+    rc, decision, out = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log2")
+    assert rc == 2 and decision == "deny", (rc, out)
+
+
+def test_ledger_head_multibyte_split_at_4096_boundary(tmp_path):
+    """复核项 2：ledgerHead 在 4096 字节边界切开多字节 UTF-8 时不得产出 U+FFFD。
+
+    修前 `buf.slice(0, n).toString('utf8')` 把被切开的序列解成 U+FFFD。
+    残字紧贴 `## Scale` 取值尾部时，合法 scale「轻量」被污染成「轻量\\ufffd」
+    → parseScaleHead 失败 → 持合法 v3 锚点的 general-purpose 降级被误 deny。
+    修后 StringDecoder 缓存残序列，取值仍是「轻量」→ 正常放行。
+
+    构造：plan_id 行 + 填充行 + `## Scale` 头共 4095 字节，其后「中」
+    （UTF-8 3 字节）的首字节恰好落在第 4096 字节，后两字节被窗口切掉。
+    """
+    plan_id = write_signed_anchor(tmp_path, "light")
+    prefix = "# SDD ledger\n<!-- plan_id: %s -->\n" % plan_id
+    scale_tail = "\n## Scale\n轻量"
+    pad_len = 4095 - len((prefix + scale_tail).encode("utf-8"))
+    body = prefix + "a" * pad_len + scale_tail + "中" + "\ntail line\n"
+    raw = body.encode("utf-8")
+    # 契约自检：「中」必须真正跨越 4096 边界（首字节在内，后两字节在外）。
+    assert raw[4095:4098] == "中".encode("utf-8"), raw[4094:4099]
+    assert len(raw) > 4096
+    d = tmp_path / ".superpowers" / "sdd" / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "progress.md").write_bytes(raw)
+
+    rc, decision, out = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    audit = (tmp_path / "log" / "guard-audit.jsonl").read_text(encoding="utf-8")
+    assert "\ufffd" not in out and "\ufffd" not in audit, "边界残字泄漏为 U+FFFD"
+    assert rc == 0 and decision is None, (
+        "合法 v3 锚点因边界残字被误判：rc=%s out=%s audit=%s" % (rc, out, audit))
+    rec = json.loads(audit.splitlines()[-1])
+    assert rec["decision"] == "allow" and rec["scale"] == "light", rec
+
+
+def test_installed_domains_unrequirable_fails_closed(tmp_path, monkeypatch):
+    """P2-5：installed-domains.js 不可 require 时旧实现 fail-open（返回 null=全集）。
+
+    修复后 fail-closed：不可 require → loadAllInstalledDomains 返回 false →
+    loadWhitelist 返回 null（deny）。这里通过把守卫复制到无 scripts/ 的隔离目录，
+    让 installedDomainsModule() 两个候选路径都 require 失败，断言 deny。
+    """
+    import shutil
+    sandbox = tmp_path / "sandbox"
+    (sandbox / "hooks").mkdir(parents=True)
+    # 复制守卫到隔离 hooks 目录（无 ../scripts/installed-domains.js）。
+    shutil.copy2(GUARD, sandbox / "hooks" / "guard-dispatch.mjs")
+    # 复制 config（experts.json/categories.json），否则 readJson 失败走另一条 deny。
+    (sandbox / "config").mkdir()
+    for name in ("experts.json", "categories.json"):
+        shutil.copy2(ROOT / "config" / name, sandbox / "config" / name)
+    log_dir = tmp_path / "log"
+    env = dict(os.environ)
+    env["ZES_GUARD_MODE"] = "enforce"
+    env["ZES_GUARD_LOG_DIR"] = str(log_dir)
+    p = subprocess.run(
+        ["node", str(sandbox / "hooks" / "guard-dispatch.mjs")],
+        input=json.dumps(tool("Task", {"subagent_type": "软件架构师"}, tmp_path)).encode("utf-8"),
+        capture_output=True, cwd=str(tmp_path), env=env, timeout=60)
+    decision = None
+    if p.stdout.strip():
+        try:
+            decision = json.loads(p.stdout.decode("utf-8"))["hookSpecificOutput"][
+                "permissionDecision"]
+        except Exception:
+            decision = None
+    # 不可 require → fail-closed → 即使是注册专家也 deny。
+    assert p.returncode == 2 and decision == "deny", (
+        p.returncode, decision, p.stdout.decode("utf-8", "replace"),
+        p.stderr.decode("utf-8", "replace"))

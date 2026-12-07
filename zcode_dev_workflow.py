@@ -82,11 +82,17 @@ def guard_key_candidates():
 
 
 def _key_bytes(raw):
-    """密钥文件 → 32 字节 key。64 hex 视为 hex；其余按原始字节（去首尾空白）。"""
+    """密钥文件 → 32 字节 key。64 hex 视为 hex；其余按 utf8 解码后首尾空白剥离。
+
+    与 guard-dispatch.mjs `parseKey` 同语义：Node 侧 `readFileSync(p,'utf8')`
+    后 `String(raw).trim()`（JS trim 去全角空白 U+3000 等）。修前 Python 用
+    `raw.strip()`（bytes.strip 只去 ASCII 空白），含全角空白的密钥两侧字节
+    不同 → 签名/验签不一致。统一为 utf8 解码后 strip 再 encode。
+    """
     text = raw.decode("utf-8", "replace").strip()
     if re.fullmatch(r"[0-9a-fA-F]{64}", text or ""):
         return bytes.fromhex(text)
-    return raw.strip()
+    return text.encode("utf-8")
 
 
 def load_guard_key():
@@ -362,6 +368,17 @@ BUG_CONTEXT = (
     "排查", "定位", "根因", "为什么报",
 )
 
+# 复核修正（P1-6 回归）：`排查/定位/诊断` 移出 STRONG_BUG 后，「排查 X 故障」
+# 这类没有独立语境词的纯排查句会掉 light，跳过根因流程。用「排查动作 + 故障
+# 宾语」单独成表判定：既保留「排查方案的风险/根因分析方法论/写一份故障排查
+# 手册/整理一下排查思路」不判 Bug，又让「排查 X 故障/耗尽/慢查询」判 Bug。
+_TROUBLESHOOT_RE = re.compile(
+    r"(?:排查|定位|诊断)[^，。；、,;！？!?\n]{0,14}"
+    r"(?:故障|异常|错误|报错|失败|崩溃|宕机|卡死|卡住|超时|白屏|闪退|"
+    r"泄漏|死锁|耗尽|丢包|中断|闪断|不可用|连不上|打不开|不工作|"
+    r"没反应|无响应|卡顿|延迟|抖动|慢查询|性能|瓶颈|根因)"
+    r"(?:的)?(?:原因|问题|现象)?(?=[，。；、,;！？!?\n]|$)")
+
 # 否定语境：这些词把「Bug 信号词」变成「要做的新功能」
 FEATURE_CONTEXT = (
     "设计", "实现", "增加", "新增", "添加", "开发", "重命名", "重构",
@@ -516,7 +533,7 @@ LARGE_SIGNALS = (
 STRONG_BUG = ("崩溃了", "报错了", "失败了", "不生效", "不工作", "没反应",
               "内存泄漏", "死锁", "500", "502", "503", "504",
               "为什么报", "老是", "总是", "一直", "偶发", "复现", "重现",
-              "排查", "定位", "根因", "不恢复")
+              "不恢复")
 
 # 现象词：**既可作故障描述，也可作名词/配置项**。
 #
@@ -924,14 +941,15 @@ def classify_scale(task_description, file_count=None):
     independent_ctx = [s for s in bug_ctx_hits if s not in bug_hits]
     independent_strong = [s for s in strong_hits if s not in bug_hits]
     explain_intent = _is_explain_intent(text)
+    troubleshoot_hit = bool(_TROUBLESHOOT_RE.search(text))
 
     # 现象词的判据（三层，见 _has_failure_marker / _phenomenon_as_nominal）：
     #   ① 有完成态/持续态旁证 → 算故障（`页面白屏了`）
     #   ② 现象词被用作名词/配置项 → **不算**故障（`超时重试机制`）
     #   ③ 都不成立时按陈述句处理 → 算故障（`登录失败`、`无法登录`）
-    phenomenon_nominal = _phenomenon_as_nominal(text)
     phenomenon_backed = ([s for s in phenomenon_hits
-                          if not phenomenon_nominal and _has_failure_marker(text)]
+                          if not _phenomenon_word_is_nominal(text, s)
+                          and _has_failure_marker(text)]
                          if phenomenon_hits else [])
 
     # 能力词（`无法`/`不能`）在新功能语境下不算故障。
@@ -1023,6 +1041,9 @@ def classify_scale(task_description, file_count=None):
     #
     # 判据保守：必须命中 STRONG_BUG（无可歧义的完成态词），或
     # 现象词 + 故障旁证；且不得有新功能语境。
+    # P1-6 第二步回退：pure_signal 必须用 strong_hits（含与 BUG_SIGNALS 重叠的词，
+    # 如「不工作」），否则「用户登录不工作」会掉 light。independent_strong 仅用于
+    # 上面新功能语境的「自证抵消」判断（:964/:967），那里剔除重叠是合理的。
     pure_signal = strong_hits or phenomenon_backed
     if pure_signal and not feature_ctx_hits and not explain_intent:
         reasons.append(
@@ -1037,6 +1058,13 @@ def classify_scale(task_description, file_count=None):
                "、".join(feature_ctx_hits[:3]))
         )
 
+    # --- 1c. 排查动作指向故障对象（复核修正 P1-6 回归）---
+    # `排查华为交换机 VLAN 故障` 没有独立语境词，但"排查动作 + 故障宾语"本身
+    # 构成故障语境；有新功能语境或解释意图时不触发（`实现一个排查故障的工具`）。
+    if troubleshoot_hit and not feature_ctx_hits and not explain_intent:
+        reasons.append("排查/定位/诊断动作指向故障对象 → 判 Bug")
+        return _build("bug", scales, wf, reasons, fallback="bug_signal")
+
     # --- 2. 只读判定 ---
     #
     # 只读语境优先：含「分析/解释/看看/合理吗/有什么风险」等纯理解型表述时，
@@ -1046,9 +1074,15 @@ def classify_scale(task_description, file_count=None):
     readonly_hits = [s for s in READONLY_CONTEXT if s in text]
     # A1：写动作命中统一走 _write_hits（整词匹配 + 英文动词），不再裸子串。
     write_hits = _write_hits(text)
-    HARD_WRITE = ("实现", "开发", "重构", "改", "加", "创建", "新建", "删除",
-                  "修复", "迁移", "升级", "替换", "接入", "配置", "写")
-    hard_write_hits = [s for s in HARD_WRITE if s in text]
+    # P1-4：HARD_WRITE 移除单字「改/加/写」——_word_hit 对中文单字走
+    # _chinese_word_hit（等价裸子串），单字「改」会命中「修改」导致
+    # 「不要修改任何文件，只做只读分析」被短路成 light。写判定由 write_hits
+    # （WRITE_SIGNALS 含单字，走 _write_hits）兜住，移除单字不影响真实写动作
+    # 识别（「修改登录逻辑」仍命中 write_hits → light）。统一走 _word_hit 整词
+    # （对双字词与裸子串等价，对齐 :1050 注释契约）。
+    HARD_WRITE = ("实现", "开发", "重构", "创建", "新建", "删除",
+                  "修复", "迁移", "升级", "替换", "接入", "配置")
+    hard_write_hits = [s for s in HARD_WRITE if _word_hit(s, text)]
     # 解释意图只抑制「被解释的动词」，不能吞掉真正的实施动作。
     # 位置优先：`说明修复流程`（说明在前 → 只读） vs
     # `修改登录逻辑，并解释原因`（修改在前 → 仍是写任务）。
@@ -1224,53 +1258,47 @@ def _ends_with_phenomenon(text):
     return False
 
 
-def _phenomenon_as_nominal(text):
-    """现象词是否被用作**名词/配置项**（而非故障陈述）。
+# 名词化尾巴（原 _phenomenon_as_nominal 内表，提到模块级供逐词判定复用）。
+_NOMINAL_TAILS = (
+    "率", "回调", "机制", "策略", "设置", "配置", "页面", "模块",
+    "报表", "日志", "方案", "功能", "提示", "处理", "优化", "采集",
+    "监控", "统计", "样式", "流程", "参数", "选项", "开关", "代码",
+    "字段", "接口", "文档", "说明", "列表", "表单", "组件", "库",
+    "重试", "上报", "埋点", "告警", "分析", "校验",
+    "时时间", "时长", "阈值", "上限", "下限",
+    "场景", "用例", "分类", "类型", "枚举", "区别", "定义",
+    "含义", "说明", "判定",
+    "时间", "秒", "毫秒", "分钟",
+)
 
-    判据：现象词后面紧跟名词化尾巴，**且该现象词自身不带完成态**。
 
-    最后那个条件很关键：`挂了自动重启策略` 里 `挂了` 已经带完成态后缀
-    「了」，它描述的是「已经挂了」这个事实，即使后面跟「策略」也仍是故障陈述。
-    初版只看「后面跟名词尾巴」就判名词化，把这条误判成了非故障。
+def _phenomenon_word_is_nominal(t, word):
+    """单个现象词在 t 中是否被用作名词/配置项（逐词判定，P1-5）。
 
-    这条偏置方向的理由：漏判只读 → 多走一趟流程；
-    误判 Bug → 让人去查一个不存在的根因。后者代价更高。
+    判据：该词后面紧跟名词化尾巴，且该词自身不带完成态。
+    `挂了自动重启策略` 里 `挂了` 已带「了」，仍算故障陈述。
     """
-    NOMINAL_TAILS = (
-        "率", "回调", "机制", "策略", "设置", "配置", "页面", "模块",
-        "报表", "日志", "方案", "功能", "提示", "处理", "优化", "采集",
-        "监控", "统计", "样式", "流程", "参数", "选项", "开关", "代码",
-        "字段", "接口", "文档", "说明", "列表", "表单", "组件", "库",
-        # 复合名词尾巴：`超时` + `重试机制` 中 `after` 以「重试」开头，
-        # 单靠「机制」匹配不上，所以补常见复合前缀。
-        # 刻意**不含**「自动/恢复」——那会让「挂了自动重启」被排除，
-        # 而它其实是「已经挂了，需要自动重启」的故障响应需求。
-        "重试", "上报", "埋点", "告警", "分析", "校验",
-        "时时间", "时长", "阈值", "上限", "下限",
-        # 元语言名词：`失败场景` / `Bug 与失败的区别` / `失败的判定标准`
-        # 是在讨论概念，不是故障陈述。
-        "场景", "用例", "分类", "类型", "枚举", "区别", "定义",
-        "含义", "说明", "判定",
-        # 配置谓词：`超时时间为 30 秒` —— `超时` 后跟「时间」再跟「为」，
-        # 属于「设置某个值」的表述，不是故障。
-        "时间", "秒", "毫秒", "分钟",
-    )
+    idx = 0
+    while True:
+        idx = t.find(word, idx)
+        if idx < 0:
+            return False
+        has_completion = (word.endswith("了")
+                          or t[idx + len(word):].startswith("了"))
+        if not has_completion:
+            after = t[idx + len(word):].lstrip(" \t的")
+            if any(after.startswith(n) for n in _NOMINAL_TAILS):
+                return True
+        idx += 1
+
+
+def _phenomenon_as_nominal(text):
+    """现象词是否被用作名词/配置项（任一 phenomenon 词名词化即 True）。
+
+    逐词判定见 _phenomenon_word_is_nominal；本函数保留全局语义供其他调用点。
+    """
     t = (text or "")
-    for word in PHENOMENON_WORDS:
-        idx = 0
-        while True:
-            idx = t.find(word, idx)
-            if idx < 0:
-                break
-            # 该处现象词自身已带完成态 → 是陈述，不是名词短语
-            has_completion = (word.endswith("了")
-                              or t[idx + len(word):].startswith("了"))
-            if not has_completion:
-                after = t[idx + len(word):].lstrip(" \t的")
-                if any(after.startswith(n) for n in NOMINAL_TAILS):
-                    return True
-            idx += 1
-    return False
+    return any(_phenomenon_word_is_nominal(t, w) for w in PHENOMENON_WORDS)
 
 
 def _build(scale_key, scales, wf, reasons, fallback=None):
@@ -1638,21 +1666,37 @@ def _workflow_applies_to():
         return set()
 
 
+def _all_categories():
+    """全集领域 slug（config/categories.json 顶层 key）。读失败返空集。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "config", "categories.json")
+    try:
+        with io.open(path, encoding="utf-8") as f:
+            return set(json.load(f).keys())
+    except (OSError, ValueError):
+        return set()
+
+
 def _load_installed_domains(host=None):
     """已装领域集合（复用第一波 scripts/installed_domains）。
 
     注册表缺失 / 不可读 / JSON 损坏 → 全量 32 类全集（§1.2.3 向后兼容），
     即「已装 ≠ 适配」时 6 域均视为已装，工作流只对 applies_to 的 6 域生效。
     本函数可被测试 monkeypatch，避免触真实注册表。
+
+    P2 修复：异常兜底由 `set()`（空集）改为全集——与 zcode_expert_system.py
+    `_installed_domains` 兜底同义。空集虽在 workflow_applicable_for 里
+    `not installed` 同义放行，但语义不一致会误导调用方（空集≠全集），
+    统一为全集更安全向后兼容。
     """
     try:
         from installed_domains import load_installed_domains as _lid
     except ImportError:
-        return set()
+        return _all_categories()
     try:
         return set(_lid(host=host))
     except Exception:
-        return set()
+        return _all_categories()
 
 
 def workflow_applicable_for(category, installed=None):

@@ -1265,3 +1265,582 @@ def test_fail_message_matches_three_char_threshold(proj):
         "FAIL 文案未写与实现一致的 ≥3：%r" % detail)
     assert "≥6 个非占位字符" not in detail, (
         "FAIL 文案仍在写已废弃的 ≥6：%r" % detail)
+
+
+# ---------------------------------------------------------------------------
+# P0-5：官方模板示例值不得被 S3/S6 当作真实证据
+#
+# 修前实测：把 templates/plan-sections.md 原样当计划文档，只补一个
+# `### Task 1:` 标题即可让 S6 全绿（independence: L0 / quality: APPROVED
+# 是真实可用的示例值）；bug 规模下 S3.BUG_EVIDENCE 也直接 OK
+# （`<代码逻辑 / 构建CI / ...>` 等尖括号占位不被识别为占位）。
+# ---------------------------------------------------------------------------
+
+TEMPLATE_PLAN = (Path(__file__).resolve().parent.parent
+                 / "templates" / "plan-sections.md").read_text(encoding="utf-8")
+
+
+def _item_by_id(rep, id_):
+    hits = [i for i in rep.items if i.get("id") == id_]
+    assert hits, "缺少检查项 %s（实际 ids=%s）" % (
+        id_, sorted({i.get("id") for i in rep.items if i.get("id")}))
+    return hits[0]
+
+
+def test_template_review_section_is_not_green(proj):
+    """原样照抄模板的 Review 段不得通过 S6（占位值不是证据）。"""
+    build(proj, plan=TEMPLATE_PLAN, workspace=False)
+    rep, _ = runp(proj, scale="medium")
+    ind = _item_by_id(rep, "S6.INDEPENDENCE")
+    rev = _item_by_id(rep, "S6.REVIEW")
+    assert ind["status"] != wc.OK, (
+        "模板中的 independence 示例值被当成真实证据：%s" % ind.get("detail"))
+    assert rev["status"] != wc.OK, (
+        "模板中的 spec/quality 示例值被当成审查结论：%s" % rev.get("detail"))
+
+
+def test_template_bug_investigation_is_not_green(proj):
+    """原样照抄模板的 Bug Investigation 占位不得通过 S3.BUG_EVIDENCE。"""
+    build(proj, plan=TEMPLATE_PLAN, workspace=False)
+    rep, _ = runp(proj, scale="bug")
+    ev = _item_by_id(rep, "S3.BUG_EVIDENCE")
+    assert ev["status"] != wc.OK, (
+        "模板中的 Bug 占位值被当成真实证据：%s" % ev.get("detail"))
+
+
+# ---------------------------------------------------------------------------
+# P0-5 返工：证据块必须**逐 token** 判 False，不能只在整项上断言
+#
+# 修前 `_bug_evidence_ok` 把整块拼接后算长度：模板里
+#   根因/假设块 `- 假设：<X 是根因>，因为 <Y>` 剥尖括号后剩「因为」→ 通过
+#   方案块     `- 分级：🔴 / 🟠 / 🟡 / 🟢` 的 emoji 让整块通过
+#   全量回归块 闭合代码围栏 ``` 被当实质内容
+# 整项断言只能证明「至少有一处 FAIL」；这四块必须各自为 False。
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("token", ["根因", "假设", "方案", "全量回归"])
+def test_template_bug_evidence_per_token_is_not_green(token):
+    """模板原文的四个证据块必须**各自**判 False（不是整项断言）。"""
+    body = wc.section_body(
+        TEMPLATE_PLAN, "Bug Investigation", keep_fences=True) or ""
+    blocks = wc._bug_evidence_blocks(body, token)
+    assert blocks, "模板中找不到 %s 的证据块" % token
+    ok = [b for b in blocks if wc._bug_evidence_ok(b, token)]
+    assert not ok, (
+        "%s 的模板占位块被判为证据：%r" % (token, ok[0]))
+
+
+def test_emoji_only_grading_legend_is_not_evidence():
+    """`🔴 / 🟠 / 🟡 / 🟢` 这类分级图例不是证据。"""
+    assert wc._bug_evidence_ok("- 分级：🔴 / 🟠 / 🟡 / 🟢", "分级") is False
+
+
+def test_code_fence_line_is_not_evidence():
+    """块尾闭合代码围栏 ``` 不是实质内容。"""
+    assert wc._bug_evidence_ok("```", "全量回归") is False
+
+
+def test_short_real_evidence_with_ascii_colon_still_passes():
+    """真实短证据（`根因: 缓存未命中`）仍必须通过（不得误伤）。"""
+    assert wc._bug_evidence_ok("根因: 缓存未命中", "根因") is True
+
+
+# ---------------------------------------------------------------------------
+# P0-5 L0 返工：`## Rulings` 段里只要出现 `Ruling:` 行，就必须是真实三段
+#
+# 修前只在 `independence: L1` 时要求 meaningful；L0 + 模板占位 Ruling
+# （`<决断 1> — <理由 1> — <若错了的代价 1>`）直接 OK。
+# ---------------------------------------------------------------------------
+
+def test_template_ruling_with_l0_fails(proj):
+    """L0 + 模板 `Ruling: <决断 1> — ...` 不得通过 S6.RULINGS。"""
+    plan = PLAN_FULL.replace(
+        "Ruling: x — y — z",
+        "Ruling: <决断 1> — <理由 1> — <若错了的代价 1>")
+    build(proj, plan=plan)
+    rep, _ = runp(proj, scale="medium")
+    it = _item_by_id(rep, "S6.RULINGS")
+    assert it["status"] == wc.FAIL, (
+        "L0 下模板 Ruling 占位被判 %s：%s" % (it["status"], it.get("detail")))
+
+
+def test_l0_empty_rulings_section_warns(proj):
+    """L0 + `## Rulings` 段存在但零 `Ruling:` 行 → WARN（提示，不阻断）。"""
+    plan = PLAN_FULL.replace("## Rulings\nRuling: x — y — z\n", "## Rulings\n")
+    build(proj, plan=plan)
+    rep, _ = runp(proj, scale="medium")
+    it = _item_by_id(rep, "S6.RULINGS")
+    assert it["status"] == wc.WARN, (it["status"], it.get("detail"))
+
+
+# ---------------------------------------------------------------------------
+# P0-5 第三轮返工：去尖括号后仍假绿的模板残句
+#
+# 实测（修前）：
+#   _ruling_is_meaningful('决断 1 — 理由 1 — 若错了的代价 1') -> True
+#   _bug_evidence_ok('- 假设：X 是根因，因为 Y', '假设')        -> True
+# 原因：尖括号剥除只处理 `<...>` 形态；模板原文被抄成纯汉字后，每段都
+# 「有内容、长度够」→ 假绿。保守扩展只收「模板词 + 数字」整段与模板残句。
+# ---------------------------------------------------------------------------
+
+def test_numbered_template_ruling_is_not_meaningful():
+    """`决断 1 — 理由 1 — 若错了的代价 1` 是模板占位，不是真实 Ruling。"""
+    assert wc._ruling_is_meaningful(
+        "决断 1 — 理由 1 — 若错了的代价 1") is False
+
+
+def test_template_hypothesis_without_angle_brackets_is_not_evidence():
+    """`X 是根因，因为 Y` 去掉尖括号后仍是模板残句，不是证据。"""
+    assert wc._bug_evidence_ok("- 假设：X 是根因，因为 Y", "假设") is False
+
+
+def test_real_hypothesis_with_mechanism_is_evidence():
+    """真实假设（含机制与数字）不得被新占位规则误伤。"""
+    assert wc._bug_evidence_ok(
+        "- 假设：连接池耗尽，因为 maxActive 配成 8", "假设") is True
+
+
+# ---------------------------------------------------------------------------
+# P0-5 第三轮返工：Ruling 分隔符过严
+#
+# 实测（修前）：
+#   '用Redis —— 多实例共享 —— 单实例成本' -> False（中文双破折号不切）
+#   '用Redis - 多实例共享 - 单实例成本'    -> False（ASCII 连字符不切）
+# 但放宽成 `-` 任意切分会让 `a-b-c` 这种 slug 被误判成三段。
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "用Redis —— 多实例共享 —— 单实例成本",
+    "用Redis - 多实例共享 - 单实例成本",
+])
+def test_ruling_accepts_double_dash_and_spaced_hyphen(text):
+    """双破折号（中文）与两侧带空格的单连字符（ASCII）都必须可切分。"""
+    assert wc._ruling_is_meaningful(text) is True
+
+
+def test_ruling_slug_without_spaces_is_not_split():
+    """无空格的 slug（`a-b-c`）不得被当成三段——保持 False。"""
+    assert wc._ruling_is_meaningful("a-b-c") is False
+
+
+# ---------------------------------------------------------------------------
+# P0-5 第四轮回归：分隔符归一化只认「带空格」形态
+#
+# 实测（修前）：
+#   '用Redis——多实例共享——单实例成本' -> False（中文标准排版无空格，不切）
+#   '用 Redis -- 因为 -- 成本'          -> False（ASCII 双连字符不切）
+#   '用Redis—因为—成本'                 -> False（中文单破折号无空格，不切）
+# 上一轮先把 `——` 归一成单 `—`，但切分正则仍要求两侧有空格，归一后依旧
+# 不匹配；ASCII `--` 则从未归一。正确做法是在归一化阶段就把多字符破折号
+# 换成「带空格的单 em dash」，让既有切分逻辑原样生效。
+# 保护项：`a-b-c` 这类无空格单个 ASCII `-` 不得归一（slug 不能被误切）。
+#
+# P2 遗留修复 4：下面第 2、3 条原为 `用 Redis -- 因为 -- 成本` 与
+# `用Redis—因为—成本`，中间段恰是纯连接词，现按「连接词不是真实内容」
+# 判 False（旧文本由 test_ruling_pure_connective_segment_is_not_meaningful
+# 锁为 False）。本用例锁的是分隔符归一化，故换成真实内容，True 断言不变。
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "用Redis——多实例共享——单实例成本",   # 中文 ——，无空格
+    "用 Redis -- 连接池会耗尽 -- 单实例多一层运维",   # ASCII --，带空格
+    "用Redis—连接池会耗尽—单实例多一层运维",          # 中文单 —，无空格
+])
+def test_ruling_accepts_dash_without_surrounding_spaces(text):
+    """多字符破折号与中文单破折号即使不带空格，也必须能切成三段。"""
+    assert wc._ruling_is_meaningful(text) is True
+
+
+def test_ruling_multi_dash_segments_still_pass():
+    """四段（`a — b — c — d`）按「至少三段」继续放行——保持 True。"""
+    assert wc._ruling_is_meaningful("a — b — c — d") is True
+
+
+# ---------------------------------------------------------------------------
+# P2 遗留修复 3：token 提前替换导致模板句漏判
+#
+# 修前实测：
+#   _bug_evidence_ok('X 是根因，因为 Y', '根因')          -> True
+#   _bug_evidence_ok('- 根因：X 是根因，因为 Y', '根因')  -> True
+# 原因：`_bug_line_is_evidence` 先 `.replace(token, " ")` 再做模板占位匹配；
+# token 恰为「根因」时，模板残句里的「根因」被先抹掉，
+# `_BUG_TEMPLATE_PLACEHOLDER_RE` 永远匹配不上 → 假绿。
+# 契约：替换 token **之前**先对原始取值做一次模板占位匹配，命中即 False；
+# 替换后的既有检查原样保留。
+# ---------------------------------------------------------------------------
+
+TEMPLATE_RESIDUE_WITH_TOKEN_INSIDE = [
+    ("X 是根因，因为 Y", "根因"),
+    ("- 根因：X 是根因，因为 Y", "根因"),
+    ("根因：X 是根因，因为 Y", "根因"),
+    ("- 根因：X是根因，因为Y", "根因"),
+    ("- 根因:X 是根因, 因为 Y", "根因"),
+    ("### 根因\nX 是根因，因为 Y", "根因"),
+]
+
+
+@pytest.mark.parametrize(
+    "block,token", TEMPLATE_RESIDUE_WITH_TOKEN_INSIDE,
+    ids=[b.replace("\n", "\\n") for b, _ in TEMPLATE_RESIDUE_WITH_TOKEN_INSIDE])
+def test_template_residue_surviving_token_replacement_is_not_evidence(block, token):
+    """token 本身出现在模板残句里（token=根因）时，残句仍必须判 False。"""
+    assert wc._bug_evidence_ok(block, token) is False, (
+        "token=%r 的模板残句被判为证据：%r" % (token, block))
+
+
+@pytest.mark.parametrize("block,token", [
+    ("- 假设：连接池耗尽，因为 maxActive 配成 8", "假设"),
+    ("根因: 缓存未命中", "根因"),
+    ("- 根因：缓存未命中导致重复查询 3 次", "根因"),
+    ("- 根因：假设成立，因为日志出现 3 次 CacheMiss", "根因"),
+    ("- 根因：X 是根因的说法被日志否定，实际是 Y 超时", "根因"),
+], ids=["hypothesis-mechanism", "short-ascii-colon", "cache-miss",
+        "hypothesis-confirmed", "not-loose-substring"])
+def test_raw_template_precheck_keeps_real_evidence(block, token):
+    """原始取值预检不得误伤真实证据（保守口径：只收模板残句整句）。"""
+    assert wc._bug_evidence_ok(block, token) is True, (
+        "真实证据被原始取值预检误伤：%r（token=%s）" % (block, token))
+
+
+# ---------------------------------------------------------------------------
+# 复核项 4：模板「入口类型候选串」整串照抄被当作证据（假绿）
+#
+# templates/plan-sections.md:185 `- 类型：<代码逻辑 / 构建CI / 依赖环境 /
+# Web UI / 远程服务器 / 工具失灵 / 性能>` 去掉尖括号后整串照抄，旧正则只认
+# 编号模板与 X/Y 残句 → `类型` 证据判 True。整串 7 项候选是占位；只选
+# 1~2 项（`构建CI`、`代码逻辑 / 构建CI`）仍是正常证据，不得误伤。
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("payload", [
+    "类型：代码逻辑 / 构建CI / 依赖环境 / Web UI / 远程服务器 / 工具失灵 / 性能",
+    "类型：代码逻辑/构建CI/依赖环境/WebUI/远程服务器/工具失灵/性能",
+    "类型：代码逻辑 / 构建CI / 依赖环境 / web ui / 远程服务器 / 工具失灵 / 性能",
+], ids=["spaced", "compact", "case-insensitive"])
+def test_entry_type_full_candidate_list_is_not_evidence(payload):
+    """整串 7 项入口类型候选（模板 `类型：<...>` 去尖括号照抄）不是证据。"""
+    assert wc._bug_line_is_evidence(payload, "类型") is False, (
+        "模板入口类型候选串被当成证据：%r" % payload)
+
+
+@pytest.mark.parametrize("payload", [
+    "类型：构建CI",
+    "类型：代码逻辑 / 构建CI",
+], ids=["single", "partial"])
+def test_entry_type_partial_candidate_list_stays_evidence(payload):
+    """只选部分候选（真实选择）仍是证据，占位修复不得误伤。"""
+    assert wc._bug_line_is_evidence(payload, "类型") is True, (
+        "真实入口类型选择被误伤：%r" % payload)
+
+
+# ---------------------------------------------------------------------------
+# P2 遗留修复 4：连接词作为 Ruling 独立段被当真实内容
+#
+# 修前实测：_ruling_is_meaningful('x — 因为 — y') -> True
+# 原因：逐段判定只查「非空 / 非占位词 / 非编号模板占位」，纯连接词
+# （因为/所以/…）整段被当成决断或理由。`_bug_line_is_evidence` 早已用
+# `_BUG_CONNECTIVE_RE` 拒绝这类残渣，Ruling 侧漏了同一条规则。
+# 契约：任一段是纯连接词 → False。
+# 注：本修复使 test_ruling_accepts_dash_without_surrounding_spaces 里两条
+# 中间段恰为「因为」的旧文本变 False，它们已改成真实内容；旧文本在本
+# 用例里锁为 False。
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "x — 因为 — y",
+    "用Redis — 所以 — 成本",
+    "决断 — 因此 — 代价",
+    "用 Redis -- 因为 -- 成本",
+    "用Redis—因为—成本",
+    "x — 因为。 — y",          # 带尾标点的连接词残渣同样拒绝（压紧后比对）
+    "x — （所以） — y",
+])
+def test_ruling_pure_connective_segment_is_not_meaningful(text):
+    """任一段是纯连接词（因为/所以/因此…）的 Ruling 不是真实三段。"""
+    assert wc._ruling_is_meaningful(text) is False, (
+        "纯连接词段被判为真实 Ruling：%r" % text)
+
+
+@pytest.mark.parametrize("text", [
+    "用Redis——多实例共享——单实例成本",
+    "用Redis — 多实例共享 — 单实例成本",
+    "用Redis — 多实例共享 — 单实例多运维成本",
+    "用 Redis -- 连接池会耗尽 -- 单实例多一层运维",
+    "用Redis—连接池会耗尽—单实例多一层运维",
+])
+def test_ruling_real_segments_still_meaningful(text):
+    """真实三段内容（含带「因为」的完整句子）不受连接词规则误伤。"""
+    assert wc._ruling_is_meaningful(text) is True, (
+        "真实 Ruling 被连接词规则误伤：%r" % text)
+
+
+@pytest.mark.parametrize("text", ["a-b-c", "a — b"])
+def test_ruling_non_three_segments_still_false(text):
+    """`a-b-c`（无空格 slug）与两段式保持 False。"""
+    assert wc._ruling_is_meaningful(text) is False
+
+
+def test_template_rulings_and_bug_evidence_stay_not_green():
+    """模板原文回归：四个证据块各自 False、Ruling 无一合规；合法三段 True。"""
+    body = wc.section_body(
+        TEMPLATE_PLAN, "Bug Investigation", keep_fences=True) or ""
+    for token in ("根因", "假设", "方案", "全量回归"):
+        blocks = wc._bug_evidence_blocks(body, token)
+        assert blocks, "模板中找不到 %s 的证据块" % token
+        ok = [b for b in blocks if wc._bug_evidence_ok(b, token)]
+        assert not ok, (
+            "%s 的模板占位块被判为证据：%r" % (token, ok[0]))
+    assert wc._has_meaningful_ruling(TEMPLATE_PLAN) is False
+    assert wc._ruling_is_meaningful(
+        "用Redis — 多实例共享 — 单实例多运维成本") is True
+
+
+# ---------------------------------------------------------------------------
+# P1-1 / P1-2（修复轮 3）：空值域路由行与账本身份路径比对
+#
+# P1-1 修前实测：templates/progress.md 的 Triage 表是
+#   | 领域（category） | |
+#   | 专家（name/basis） | |
+# 两行**值均为空**，旧实现只查首列键存在即判「有行」→ S0.DOMAIN 假绿。
+# 契约：两行**值均非空**才算有行；只补键不填值仍判 s0_domain_missing。
+#
+# P1-2 修前实测：账本首行 `# SDD ledger — plan: <任意路径>` 只要前缀对
+# 就 OK——占位 `<计划文件路径>` 或别的计划的账本都能骗过 S4.LEDGER_ID。
+# 契约：给了 --plan 时账本身份行路径必须与计划一致（repo-relative 或
+# absolute 两种拼写都认），不一致即 FAIL ledger_identity_mismatch。
+# ---------------------------------------------------------------------------
+
+_PROGRESS_TEMPLATE = (Path(__file__).resolve().parent.parent
+                      / "templates" / "progress.md").read_text(encoding="utf-8")
+
+
+def test_p1_1_triage_empty_value_rows_are_not_domain_rows():
+    """P1-1：模板的「键在值空」两行不得被判为域路由行（修前 True → 假绿）。"""
+    assert wc._triage_has_domain_rows(_PROGRESS_TEMPLATE) is False, (
+        "P1-1：模板 Triage 表 `| 领域（category） | |` + `| 专家（name/basis） | |` "
+        "值均为空，不得判为有域路由行（修前只查首列键 → 假绿）")
+
+
+def test_p1_1_triage_filled_rows_are_domain_rows():
+    """P1-1 正向：两行值都填了 → True（不得误伤真实账本）。"""
+    text = ("# SDD ledger — plan: docs/superpowers/plans/p.md\n\n"
+            "## Triage\n\n| 项 | 值 |\n|---|---|\n"
+            "| 领域（category） | backend-architecture |\n"
+            "| 专家（name/basis） | 软件架构师（semantic） |\n")
+    assert wc._triage_has_domain_rows(text) is True, (
+        "P1-1：两行值齐备的真实账本被判为缺行（假红）")
+
+
+def test_p1_1_triage_template_ledger_fails_s0_domain(proj):
+    """P1-1 端到端：照抄模板的空值 Triage 表 → S0.DOMAIN FAIL（修前 OK 假绿）。"""
+    build(proj)
+    _safe_write(proj, LEDGER_REL,
+                LEDGER_HEAD
+                + "## Triage\n\n| 项 | 值 |\n|---|---|\n"
+                + "| 任务名 | x |\n"
+                + "| 领域（category） | |\n"
+                + "| 专家（name/basis） | |\n\n"
+                + DISPATCHES
+                + "independence: L0\nTask 1: complete (abc123)\n")
+    rep, _ = runp(proj)
+    item = _item_by_id(rep, "S0.DOMAIN")
+    assert item["status"] == wc.FAIL, (
+        "P1-1：空值域路由行被 S0.DOMAIN 判为 %s（应为 FAIL / s0_domain_missing）；"
+        "detail=%s" % (item["status"], item.get("detail")))
+    assert item.get("reason") == "s0_domain_missing"
+
+
+def test_p1_2_ledger_identity_placeholder_path_fails(proj):
+    """P1-2：账本身份行是占位路径、--plan 指向真实计划 → S4.LEDGER_ID FAIL。
+
+    修前实测：只校验 `# SDD ledger — plan:` 前缀，占位 `<计划文件路径>`
+    与真实计划路径不一致也判 OK（假绿）。
+    """
+    build(proj)
+    _safe_write(proj, LEDGER_REL,
+                "# SDD ledger — plan: <计划文件路径>\n\n"
+                + DISPATCHES
+                + "independence: L0\nTask 1: complete (abc123)\n")
+    rep, _ = runp(proj)
+    item = _item_by_id(rep, "S4.LEDGER_ID")
+    assert item["status"] == wc.FAIL, (
+        "P1-2：占位身份行被 S4.LEDGER_ID 判为 %s（应 FAIL）；detail=%s"
+        % (item["status"], item.get("detail")))
+    assert item.get("reason") == "malformed:ledger_identity_mismatch", (
+        "P1-2：reason 应为 malformed:ledger_identity_mismatch，实际 %r"
+        % item.get("reason"))
+
+
+def test_p1_2_ledger_identity_other_plan_path_fails(proj):
+    """P1-2：账本身份行指向别的计划（old.md）→ FAIL（不得只比前缀）。"""
+    build(proj)
+    _safe_write(proj, LEDGER_REL,
+                "# SDD ledger — plan: docs/superpowers/plans/old.md\n\n"
+                + DISPATCHES
+                + "independence: L0\nTask 1: complete (abc123)\n")
+    rep, _ = runp(proj)
+    item = _item_by_id(rep, "S4.LEDGER_ID")
+    assert item["status"] == wc.FAIL, (
+        "P1-2：别的计划路径被 S4.LEDGER_ID 判为 %s（应 FAIL）；detail=%s"
+        % (item["status"], item.get("detail")))
+    assert item.get("reason") == "malformed:ledger_identity_mismatch"
+
+
+def test_p1_2_ledger_identity_matching_plan_is_ok(proj):
+    """P1-2 正向：账本身份行与 --plan 一致 → S4.LEDGER_ID OK（不得误伤）。"""
+    build(proj)
+    rep, _ = runp(proj)
+    item = _item_by_id(rep, "S4.LEDGER_ID")
+    assert item["status"] == wc.OK, (
+        "P1-2：身份行与计划一致的账本被判为 %s（应 OK）；detail=%s"
+        % (item["status"], item.get("detail")))
+
+
+# ===========================================================================
+# P1-8 —— S5 产物数量须 ≥ tasks.md 已完成任务数（中等严格度）
+#
+# 修前实测：Task 1 有 brief/report、Task 2 没有（已完成 2 项但只有 1 份产物）
+# 仍判 OK——「至少一份」语义让 S5.BRIEF/S5.REPORT 形同虚设。
+# 裁定：need = max(done_count, 1)，不强制任务号一一对应（避免命名歧义误伤）。
+# ===========================================================================
+
+WS_REL = ".superpowers/sdd/p"
+
+
+def test_p1_8_brief_report_fewer_than_done_fails(proj):
+    """P1-8：已完成 2 项但只有 1 份 brief + 1 份 report → 两者均 FAIL（need=2）。"""
+    build(proj, tasks="- [x] a\n- [x] b\n")  # 默认 workspace 仅 1 brief + 1 report
+    rep, _ = runp(proj)
+    brief = _item_by_id(rep, "S5.BRIEF")
+    report = _item_by_id(rep, "S5.REPORT")
+    assert brief["status"] == wc.FAIL, (
+        "P1-8：brief 1 份 < 已完成 2 项应 FAIL，实际 %s（detail=%s）"
+        % (brief["status"], brief.get("detail")))
+    assert brief.get("reason") == "missing:brief"
+    assert report["status"] == wc.FAIL, (
+        "P1-8：report 1 份 < 已完成 2 项应 FAIL，实际 %s（detail=%s）"
+        % (report["status"], report.get("detail")))
+    assert report.get("reason") == "missing:report"
+
+
+def test_p1_8_brief_report_match_done_is_ok(proj):
+    """P1-8 正向：已完成 2 项 + 2 份 brief + 2 份 report → 均 OK（不得误伤）。"""
+    build(proj, tasks="- [x] a\n- [x] b\n")
+    _safe_write(proj, WS_REL + "/task-2-brief.md", "brief2\n")
+    _safe_write(proj, WS_REL + "/task-2-report.md", "report2\n")
+    rep, _ = runp(proj)
+    assert _item_by_id(rep, "S5.BRIEF")["status"] == wc.OK, (
+        "P1-8：brief 2 份 = 已完成 2 项应 OK，实际 %s"
+        % _item_by_id(rep, "S5.BRIEF")["status"])
+    assert _item_by_id(rep, "S5.REPORT")["status"] == wc.OK, (
+        "P1-8：report 2 份 = 已完成 2 项应 OK，实际 %s"
+        % _item_by_id(rep, "S5.REPORT")["status"])
+
+
+def test_p1_8_zero_done_one_brief_is_ok(proj):
+    """P1-8 边界：已完成 0 项 + 1 份 brief → OK（保持「至少一份」语义，need=1）。"""
+    build(proj, tasks="- [ ] a\n")  # 默认 workspace 1 brief + 1 report，done=0
+    rep, _ = runp(proj)
+    assert _item_by_id(rep, "S5.BRIEF")["status"] == wc.OK, (
+        "P1-8：已完成 0 项时 1 份 brief 应 OK（至少一份），实际 %s"
+        % _item_by_id(rep, "S5.BRIEF")["status"])
+
+
+
+# ---------------------------------------------------------------------------
+# P1-3：S8.PARKED 只查 PARKED 任务行，排除模板说明文字
+# ---------------------------------------------------------------------------
+
+def test_p1_3_template_parked_text_not_fail(proj):
+    """P1-3：账本含模板说明文字（"PARKED 尤其不能省"）→ S8.PARKED 不误判。"""
+    build(proj)
+    _safe_write(proj, LEDGER_REL,
+                LEDGER_HEAD + "independence: L0\n"
+                "Task 1: complete (abc123)\n"
+                "> 七态完整枚举。**PARKED 尤其不能省**：它表示「已知问题但本轮不修」。\n")
+    rep, _ = runp(proj)
+    item = _item_by_id(rep, "S8.PARKED")
+    assert item["status"] == wc.OK, (
+        "P1-3：模板说明文字被误判为 PARKED 残留；status=%s detail=%s"
+        % (item["status"], item.get("detail")))
+
+
+def test_p1_3_real_parked_task_line_fails(proj):
+    """P1-3：账本含真实 PARKED 任务行 → S8.PARKED 仍 FAIL。"""
+    build(proj)
+    _safe_write(proj, LEDGER_REL,
+                LEDGER_HEAD + "independence: L0\n"
+                "Task 1: complete (abc123)\n"
+                "- [ ] PARKED 任务\n")
+    rep, _ = runp(proj)
+    item = _item_by_id(rep, "S8.PARKED")
+    assert item["status"] == wc.FAIL, (
+        "P1-3：真实 PARKED 任务行未被判 FAIL；status=%s detail=%s"
+        % (item["status"], item.get("detail")))
+
+
+def test_parked_tasks_table_status_column_fails(proj):
+    """PARKED 修复：Tasks 表 Status 单元格为 PARKED → S8.PARKED 必须 FAIL。
+
+    修前实测：`| 2 | 修复超时 | implementer | 张三 | 1 | PARKED | - |`
+    含 8 个 `|`，被 `line.count("|") < 2` 整行排除，归档被放行（违反 W8）。
+    """
+    build(proj)
+    _safe_write(proj, LEDGER_REL,
+                LEDGER_HEAD + "independence: L0\n"
+                "Task 1: complete (abc123)\n"
+                "| 2 | 修复超时 | implementer | 张三 | 1 | PARKED | - |\n")
+    rep, _ = runp(proj)
+    item = _item_by_id(rep, "S8.PARKED")
+    assert item["status"] == wc.FAIL, (
+        "Tasks 表 Status=PARKED 未被判 FAIL；status=%s detail=%s"
+        % (item["status"], item.get("detail")))
+
+
+def test_parked_overall_status_value_fails(proj):
+    """PARKED 修复：Overall Status 段落的 PARKED 值行 → S8.PARKED 必须 FAIL。"""
+    build(proj)
+    _safe_write(proj, LEDGER_REL,
+                LEDGER_HEAD + "## Overall Status\nPARKED\n\n"
+                "independence: L0\nTask 1: complete (abc123)\n")
+    rep, _ = runp(proj)
+    item = _item_by_id(rep, "S8.PARKED")
+    assert item["status"] == wc.FAIL, (
+        "Overall Status=PARKED 未被判 FAIL；status=%s detail=%s"
+        % (item["status"], item.get("detail")))
+
+
+def test_parked_template_enumeration_not_fail(proj):
+    """PARKED 修复回归：模板七态枚举行（含 6 个 `|`）→ 不误判。"""
+    build(proj)
+    _safe_write(proj, LEDGER_REL,
+                LEDGER_HEAD
+                + "<PENDING | IN_PROGRESS | REVIEW | NEEDS_FIX | BLOCKED | "
+                  "DONE | PARKED>\n\n"
+                  "independence: L0\nTask 1: complete (abc123)\n")
+    rep, _ = runp(proj)
+    item = _item_by_id(rep, "S8.PARKED")
+    assert item["status"] == wc.OK, (
+        "模板枚举行被误判为 PARKED 残留；status=%s detail=%s"
+        % (item["status"], item.get("detail")))
+
+
+# ---------------------------------------------------------------------------
+# self_check：畸形 component_registry.internal 不抛 IndexError
+# ---------------------------------------------------------------------------
+
+def test_self_check_malformed_internal_no_indexerror():
+    """self_check：internal 单段路径 → errors 含"畸形"，不抛异常。"""
+    import copy
+    wf = copy.deepcopy(wc.load_workflow())
+    # 取第一个有 internal 的组件改为单段
+    reg = wf["component_registry"]
+    target = None
+    for comp, entry in reg.items():
+        if isinstance(entry, dict) and entry.get("internal"):
+            target = comp
+            break
+    assert target is not None
+    reg[target]["internal"] = "x"
+    errors = wc.self_check(wf)
+    assert any("畸形" in e for e in errors), (
+        "self_check 未报告畸形 internal；errors=%s" % errors)

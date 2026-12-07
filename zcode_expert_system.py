@@ -11,6 +11,7 @@ ZCode Expert System v3 — 主入口：双层路由编排
 入口：zcode_expert_system(task_description) -> result (dict)
 """
 
+import io
 import json
 import math
 import os
@@ -111,6 +112,44 @@ CATEGORIES = [
 ]
 
 DEFAULT_CATEGORY = "business-support"
+
+
+def self_check_category_copies():
+    """校验手工副本 CATEGORIES/TASK_CATEGORIES 与 config/categories.json 一致（P2）。
+
+    三处手工副本（本模块 CATEGORIES、scripts/llm_client.TASK_CATEGORIES、
+    zcode_dev_workflow._pick_reviewer 的 alternates category）与配置漂移时
+    不易发现；本函数覆盖前两处，reviewer 副本由
+    tests/test_p4_consistency.py::test_reviewer_alternates_categories_subset_of_config
+    钉住（category ⊆ config keys）。
+
+    返回 errors 列表；空列表 = 一致。
+    """
+    cfg = os.path.join(CONFIG_DIR, "categories.json")
+    try:
+        with io.open(cfg, "r", encoding="utf-8-sig") as f:
+            keys = set(json.load(f).keys())
+    except (OSError, ValueError) as exc:
+        return ["config/categories.json 读不出：%s" % exc]
+    errors = []
+    if set(CATEGORIES) != keys:
+        errors.append(
+            "zcode_expert_system.CATEGORIES 与 categories.json 不一致"
+            "（缺 %s / 多 %s）"
+            % (sorted(keys - set(CATEGORIES)), sorted(set(CATEGORIES) - keys))
+        )
+    try:
+        from scripts.llm_client import TASK_CATEGORIES
+        if set(TASK_CATEGORIES) != keys:
+            errors.append(
+                "llm_client.TASK_CATEGORIES 与 categories.json 不一致"
+                "（缺 %s / 多 %s）"
+                % (sorted(keys - set(TASK_CATEGORIES)),
+                   sorted(set(TASK_CATEGORIES) - keys))
+            )
+    except ImportError:
+        errors.append("llm_client 不可 import")
+    return errors
 
 # 关键词映射（LLM 不可用时的兜底）
 # 顺序即优先级：越具体的领域越靠前，通用工程词靠后，避免被宽泛词抢先命中。
@@ -1735,6 +1774,17 @@ if __name__ == "__main__":
     _force_utf8_stdout()
     if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
         print("用法：python zcode_expert_system.py [\"<任务描述>\"]")
+        print("       python zcode_expert_system.py --self-check")
+        sys.exit(0)
+    if len(sys.argv) > 1 and sys.argv[1] == "--self-check":
+        errors = self_check_category_copies()
+        if errors:
+            for e in errors:
+                print("  [DRIFT] %s" % e)
+            print("\n结论：发现 %d 处副本漂移。" % len(errors))
+            sys.exit(2)
+        print("  [ OK ] CATEGORIES / TASK_CATEGORIES 与 categories.json 一致")
+        print("\n结论：无漂移。")
         sys.exit(0)
     task = sys.argv[1] if len(sys.argv) > 1 else "设计一个支持高并发的后端 API 接口"
     result = zcode_expert_system(task)

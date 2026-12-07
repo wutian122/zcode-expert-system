@@ -230,7 +230,8 @@ function summaryFromSddDir(sddDir, archiveRoot) {
   const scale = sanitizeField(pick(head, /^#+\s*Scale\s*\n+\s*(\S+)/m));
   if (!phase && !status) return '';   // 账本有效但无阶段字段 → 继续上溯
 
-  const slug = best.split(/[\\/]/).slice(-2, -1)[0];
+  // P1-16：目录名同样过白名单消毒，防止换行/ANSI/`|` 等注入 additionalContext。
+  const slug = sanitizeField(best.split(/[\\/]/).slice(-2, -1)[0]);
   // I-06：账本根目录 = sddDir 上两级（.superpowers/sdd → 仓库根）
   const rootDir = join(sddDir, '..', '..');
   const stats = taskCheckboxStats(best, rootDir);
@@ -241,7 +242,7 @@ function summaryFromSddDir(sddDir, archiveRoot) {
   }
   return [
     '【当前工作流】',
-    `账本: ${slug}`,
+    slug ? `账本: ${slug}` : '',
     phase ? `阶段: ${phase}` : '',
     scale ? `规模: ${scale}` : '',
     status ? `状态: ${status}` : '',

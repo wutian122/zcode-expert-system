@@ -126,14 +126,17 @@
 > medium/large/bug 缺失即 `S6.REVIEW_IDENTITIES` FAIL，light 降为 WARN。
 > 填 `config/experts.json` 里的专家名，**不得填「主控」**；
 > `independence: L1`（主控自审降级）必须在 `## Rulings` 留一条 `Ruling:` 说明理由。
+>
+> 下面是**占位示例**：尖括号内必须替换为真实值，照抄会被 `workflow_check`
+> 判为占位（不是审查结论）。
 
 ```markdown
 ## Review
-- independence: L0        # L0 独立子代理 / L1 主控自审降级 / L2 无审查（禁止交付）
-- implementer: 软件架构师
-- reviewer: 代码审查员
-- spec: ✅ SPEC-OK
-- quality: APPROVED
+- independence: <L0 | L1 | L2>   # L0 独立子代理 / L1 主控自审降级 / L2 无审查（禁止交付）
+- implementer: <专家名>
+- reviewer: <异域专家名>
+- spec: <✅ SPEC-OK | ❌ SPEC-FAIL>
+- quality: <APPROVED | NEEDS_FIX | BLOCKED>
 - round: 1
 ```
 
@@ -142,13 +145,14 @@
 ## Rulings
 
 > **必须落在计划文档。** workspace 删除后，这是唯一能回答"老板不知道的那些决定"的地方。
+> 下面三条是**占位示例**；每行必须是三段的真实内容，照抄会被门禁判为占位。
 
 ```markdown
 ## Rulings
 
-Ruling: 采用 Redis 而非本地缓存 — 多实例需共享状态 — 若部署为单实例则多一层运维成本
-Ruling: 任务 3 拆为两个 commit — 迁移脚本需独立回滚 — 若回滚粒度不符则需手工拆
-Ruling: 跳过 Task 5 的集成测试 — 该接口无外部依赖 — 若后续接入则漏检
+Ruling: <决断 1> — <理由 1> — <若错了的代价 1>
+Ruling: <决断 2> — <理由 2> — <若错了的代价 2>
+Ruling: <决断 3> — <理由 3> — <若错了的代价 3>
 ```
 
 格式固定三段，缺一段即不合格：`Ruling: <决断> — <理由> — <错了的代价>`

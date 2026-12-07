@@ -684,21 +684,27 @@ def _triage_has_domain_rows(ltext):
     Triage 表与真实账本：
       | 领域（category） | backend-architecture |
       | 专家（name/basis） | 软件架构师（semantic） |
-    两行齐备才算「有行」——只补一行仍是域路由信息不完整，判缺。
+    两行**值均非空**才算「有行」——只补键不填值仍是域路由信息不完整，判缺。
     """
     body = section_body(ltext or "", "Triage")
     if not body:
         return False
-    keys = []
+    domain_val = None
+    expert_val = None
     for line in body.splitlines():
         s = line.strip()
         if not s.startswith("|"):
             continue
-        first = s.strip("|").split("|")[0].strip()
-        if first:
-            keys.append(first)
-    return (any("领域" in k for k in keys)
-            and any("专家" in k for k in keys))
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        first = cells[0]
+        val = cells[1]
+        if "领域" in first:
+            domain_val = val
+        elif "专家" in first:
+            expert_val = val
+    return bool(domain_val) and bool(expert_val)
 
 
 def check_S0(ctx, rep, wf):
@@ -1138,7 +1144,22 @@ BUG_PLACEHOLDER_RE = re.compile(
     r"^(?:略|同上|同上所述|同上文|见上|见上文|待补|稍后补|待定|待确认|"
     r"暂无|略过|n/?a|todo|tbd|—|-|\.{2,}|…)$",
     re.I)
+# P0-5 第三轮：编号式模板占位（`决断 1`/`理由 1`/`若错了的代价 1`）与
+# 去尖括号后的模板残句（`X 是根因，因为 Y`）。修前只认 `略/TBD` 与 `<...>`，
+# 模板原文抄成纯汉字后每段都「有内容、长度够」→ 假绿。保守口径：只收
+# 「模板词 + 数字」整段与模板原文残句，不做宽松子串匹配，避免误伤
+# 「决断 1 小时后执行」「理由是连接池耗尽」这类真实内容。
+_BUG_TEMPLATE_PLACEHOLDER_RE = re.compile(
+    r"^(?:决断|理由|代价|若错了的代价)\s*\d+$"
+    r"|(?-i:^[XY]$)"
+    r"|(?-i:^X\s*是根因(?:[，,]?\s*因为\s*Y)?$)"
+    r"|^代码逻辑\s*/\s*构建CI\s*/\s*依赖环境\s*/\s*Web\s*UI\s*/\s*远程服务器"
+    r"\s*/\s*工具失灵\s*/\s*性能$",
+    re.I)
 BUG_EVIDENCE_MIN_CHARS = 3
+# P0-5：官方模板用 `<...>` 标占位（`<代码逻辑 / 构建CI / ...>`）。这类
+# 尖括号占位不是证据；同时用于 Ruling / Review 裁体判定。
+_ANGLE_PLACEHOLDER_RE = re.compile(r"<[^>\n]*>")
 _BUG_CMD_RE = re.compile(
     r"(?:^|\s)(?:python|pytest|node|npm|git|bash|sh|curl|make)\b"
     r"|\brc=|\bexit(?:=|_code|码)|passed|failed",
@@ -1168,32 +1189,90 @@ def _bug_evidence_blocks(body, token):
     return blocks
 
 
-def _bug_evidence_ok(block, token):
-    """证据块是否有最小信息量（D4 契约）。
+# P0-5 返工：逐行证据判定用到的辅助正则。
+#   · 围栏行（``` / ~~~）与水平线不是内容——模板块尾的闭合围栏曾被当证据；
+#   · 纯连接词（因为/所以/…）是占位式行文的残渣（`<X 是根因>，因为 <Y>`）；
+#   · 只含 emoji/符号的行（分级图例 `🔴 / 🟠 / 🟡 / 🟢`）不是证据。
+_BUG_FENCE_RE = re.compile(r"^\s{0,3}(?:`{3,}|~{3,})")
+_BUG_HR_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
+_BUG_CONNECTIVE_RE = re.compile(
+    r"^(?:因为|所以|因此|因而|并且|而且|以及|即|如下|同上|同前)$")
+_BUG_WORD_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
+# 证据取值「压紧」时剥掉的空白/标点。`_bug_line_is_evidence` 对替换前后的
+# 取值各压紧一次，两处必须是同一张字符表（P2 遗留修复 3）。
+_BUG_COMPACT_RE = re.compile(r"[\s，,；;。:：、/|（）()\[\]{}—–\-]+")
 
-    拒绝：占位语（略/同上/见上/待补/N/A/TODO/TBD）、空内容（纯标题）。
+
+def _bug_line_is_evidence(line, token):
+    """单行是否是「有信息量」的证据（P0-5 返工：逐行判定，不整块拼接）。
+
+    官方模板把每个证据值写成 `<代码逻辑 / 构建CI / ...>`；旧实现先按标点
+    切分再**整块拼接**算长度，尖括号占位/emoji 图例/闭合围栏都能凑出
+    ≥3 个字符。这里逐行剥掉标题、列表符、token、`标签：` 前缀与 `<...>`
+    占位，要求剩余内容含字母/数字/汉字且达到最小信息量（或含反引号/
+    命令/数字）——标题与图例行都只是标签，不是证据。
+    """
+    if not line or not line.strip():
+        return False
+    if _BUG_HEADING_RE.match(line):
+        return False
+    if _BUG_FENCE_RE.match(line):
+        return False
+    if _BUG_HR_RE.match(line):
+        return False
+    raw = re.sub(r"^\s*[-*+]\s+", "", line).strip()
+    # P2 遗留修复 3：**先**对未替换 token 的原始取值做一次模板占位匹配。
+    # token 恰为「根因」时，下面的 replace 会把模板残句 `X 是根因，因为 Y`
+    # 里的「根因」一并抹掉，替换后的占位正则永远匹配不上 → 假绿。
+    raw_m = re.match(r"^[^：:\n]{1,40}[：:]\s*(.*)$", raw)
+    raw_value = _ANGLE_PLACEHOLDER_RE.sub(
+        " ", (raw_m.group(1) if raw_m else raw).strip()).strip()
+    if (_BUG_TEMPLATE_PLACEHOLDER_RE.match(raw_value)
+            or _BUG_TEMPLATE_PLACEHOLDER_RE.match(
+                _BUG_COMPACT_RE.sub("", raw_value))):
+        return False
+    s = raw.replace(token, " ").strip()
+    if not s:
+        return False
+    m = re.match(r"^[^：:\n]{1,40}[：:]\s*(.*)$", s)
+    value = (m.group(1) if m else s).strip()
+    value = _ANGLE_PLACEHOLDER_RE.sub(" ", value).strip()
+    if not value:
+        return False
+    compact = _BUG_COMPACT_RE.sub("", value)
+    if not compact:
+        return False
+    if BUG_PLACEHOLDER_RE.match(compact):
+        return False
+    # P0-5 第三轮：`X 是根因，因为 Y` 这类模板残句（尖括号被抄丢后）不是证据。
+    if (_BUG_TEMPLATE_PLACEHOLDER_RE.match(value.strip())
+            or _BUG_TEMPLATE_PLACEHOLDER_RE.match(compact)):
+        return False
+    if _BUG_CONNECTIVE_RE.match(compact):
+        return False
+    # 纯 emoji/符号行（如分级图例）不是证据：至少要有字母/数字/汉字。
+    if not _BUG_WORD_RE.search(compact):
+        return False
+    if "`" in value:
+        return True
+    if _BUG_CMD_RE.search(value):
+        return True
+    if re.search(r"\d", value):
+        return True
+    return len(compact) >= BUG_EVIDENCE_MIN_CHARS
+
+
+def _bug_evidence_ok(block, token):
+    """证据块是否有最小信息量（D4 契约，P0-5 返工为**逐行**判定）。
+
+    拒绝：占位语（略/同上/见上/待补/N/A/TODO/TBD）、尖括号占位（<...>）、
+    空内容（纯标题）、代码围栏行、纯 emoji 图例、纯连接词残渣。
     最小信息量：反引号片段 / 命令行 / 数字 / ≥3 个非占位字符，四者其一。
     （修复轮 2 / P1-2：门槛从 ≥6 降为 ≥3——「根因：缓存未命中」5 字、
     「双确认：已完成」3 字都是真实证据，「短」不等于「空」。）
     """
-    rest = block.replace(token, " ")
-    rest = re.sub(r"^\s{0,3}#{1,6}\s*", "", rest, flags=re.M)
-    rest = re.sub(r"^\s*[-*+]\s+", "", rest, flags=re.M).strip()
-    if not rest:
-        return False
-    segments = [s.strip() for s in
-                re.split(r"[\s，,；;。:：、/|（）()\[\]{}]+", rest) if s.strip()]
-    if segments and all(BUG_PLACEHOLDER_RE.match(s) for s in segments):
-        return False
-    if "`" in rest:
-        return True
-    if _BUG_CMD_RE.search(rest):
-        return True
-    if re.search(r"\d", rest):
-        return True
-    meaningful = "".join(
-        s for s in segments if not BUG_PLACEHOLDER_RE.match(s))
-    return len(meaningful) >= BUG_EVIDENCE_MIN_CHARS
+    return any(_bug_line_is_evidence(line, token)
+               for line in (block or "").splitlines())
 
 
 def _bug_evidence_fingerprint(block, token):
@@ -1401,6 +1480,18 @@ def check_S4(ctx, rep, wf):
         return
     first = ltext.splitlines()[0] if ltext else ""
     if first.startswith("# SDD ledger — plan:"):
+        # P1-2：只校验前缀会让占位/错误计划账本通过；有 --plan 时比对身份。
+        owner = first.split("plan:", 1)[1].strip() if "plan:" in first else ""
+        plan_path = ctx.get("plan")
+        if plan_path:
+            identity = _plan_identity(ctx["root"], plan_path)
+            plan_abs = os.path.abspath(plan_path)
+            if not _same_plan_identity(owner, identity, plan_abs):
+                rep.add(label, "账本首行为身份行（INV4）", FAIL,
+                        "[malformed:ledger_identity_mismatch] 账本身份行路径与计划不符："
+                        "账本=%s 计划=%s" % (owner[:80], plan_path[:80]),
+                        id="S4.LEDGER_ID", reason="malformed:ledger_identity_mismatch")
+                return
         rep.add(label, "账本首行为身份行（INV4）", OK, first[:80], id="S4.LEDGER_ID")
     else:
         rep.add(label, "账本首行为身份行（INV4）", FAIL,
@@ -1644,7 +1735,7 @@ def _check_s5_dispatches(ctx, rep, label):
         return
     hard, soft = [], []
     for r in impl_rows:
-        agent = (r.get("agent") or "").strip()
+        agent = _normalize_agent(r.get("agent"))
         category = (r.get("category") or "").strip()
         if agent.lower() in ORCHESTRATOR_LABELS:
             hard.append("「%s」是主控自称，不是可派发的专家" % agent)
@@ -1713,17 +1804,27 @@ def check_S5(ctx, rep, wf):
     files = os.listdir(ctx["workspace"]) if os.path.isdir(ctx["workspace"]) else []
     briefs = [f for f in files if re.match(r"task-\d+-brief\.md$", f)]
     reports = [f for f in files if re.match(r"task-\d+-report\.md$", f)]
-    if briefs:
-        rep.add(label, "任务 brief 已生成", OK, "%d 份" % len(briefs), id="S5.BRIEF")
+    # P1-8（中等严格度）：brief/report 数量 ≥ tasks.md 已完成任务数（不强制任务号
+    # 一一对应，避免命名歧义误伤）；无已完成项时保持"至少一份"语义。
+    ttext = (read(os.path.join(ctx["change_dir"], "tasks.md"))
+             if ctx["change_dir"] and os.path.isdir(ctx["change_dir"]) else None)
+    done_count = count_checkboxes(ttext)["done"] if ttext is not None else 0
+    need = max(done_count, 1)
+    if len(briefs) >= need:
+        rep.add(label, "任务 brief 已生成", OK,
+                "%d 份（已完成 %d 项）" % (len(briefs), done_count), id="S5.BRIEF")
     else:
         rep.add(label, "任务 brief 已生成", FAIL,
-                "[missing:brief] workspace 存在但一份 task-N-brief.md 都没有",
+                "[missing:brief] brief %d 份 < 需要 %d 份（已完成 %d 项，workspace 存在但产物不足）"
+                % (len(briefs), need, done_count),
                 id="S5.BRIEF", reason="missing:brief")
-    if reports:
-        rep.add(label, "实施报告已生成", OK, "%d 份" % len(reports), id="S5.REPORT")
+    if len(reports) >= need:
+        rep.add(label, "实施报告已生成", OK,
+                "%d 份（已完成 %d 项）" % (len(reports), done_count), id="S5.REPORT")
     else:
         rep.add(label, "实施报告已生成", FAIL,
-                "[missing:report] workspace 存在但一份 task-N-report.md 都没有",
+                "[missing:report] report %d 份 < 需要 %d 份（已完成 %d 项，workspace 存在但产物不足）"
+                % (len(reports), need, done_count),
                 id="S5.REPORT", reason="missing:report")
 
     if ctx["change_dir"] and os.path.isdir(ctx["change_dir"]):
@@ -1822,7 +1923,7 @@ def _check_review_identities(ctx, rep, label, ptext, rows):
         for r in (rows or []):
             if r.get("role") != role:
                 continue
-            agent = (r.get("agent") or "").strip()
+            agent = _normalize_agent(r.get("agent"))
             if agent and agent not in seen:
                 seen.append(agent)
         return seen
@@ -1933,12 +2034,12 @@ def _check_s6_dispatches(ctx, rep, label, ltext, ptext, worst):
     # 注册表一致——否则「改一个 category」就能把自审说成异域审查。
     rev_cat = {}
     for r in rev_rows:
-        agent = (r.get("agent") or "").strip()
+        agent = _normalize_agent(r.get("agent"))
         if agent:
             rev_cat.setdefault(agent, (r.get("category") or "").strip())
     impl_cat = {}
     for r in impl_rows:
-        agent = (r.get("agent") or "").strip()
+        agent = _normalize_agent(r.get("agent"))
         if agent:
             impl_cat.setdefault(agent, (r.get("category") or "").strip())
 
@@ -2076,14 +2177,14 @@ def _check_s6_dispatches(ctx, rep, label, ltext, ptext, worst):
     else:
         independent = []
         for r in rev_rows:
-            agent = (r.get("agent") or "").strip()
+            agent = _normalize_agent(r.get("agent"))
             if agent and agent.lower() not in ORCHESTRATOR_LABELS:
                 independent.append(agent)
         if not independent:
             rep.add(label, "L0 必须有独立审查派发", FAIL,
                     "[forbidden:l0_self_review] reviewer 派发行的 agent 是主控自称"
                     "（%s）——主控自己审查不得标 L0"
-                    % ",".join(sorted({(r.get("agent") or "").strip()
+                    % ",".join(sorted({_normalize_agent(r.get("agent"))
                                        for r in rev_rows})[:3]),
                     id="S6.L0_REQUIRES_DISPATCH", reason="forbidden:l0_self_review")
         elif experts is None:
@@ -2106,6 +2207,67 @@ def _check_s6_dispatches(ctx, rep, label, ltext, ptext, worst):
 
     # --- S6.REVIEW_IDENTITIES（含与账本派发行的对照）---
     _check_review_identities(ctx, rep, label, ptext, rows)
+
+
+_RULING_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?Ruling[ \t]*[:：][ \t]*(.*)$", re.M)
+
+
+def _ruling_is_meaningful(rest):
+    """Ruling 是否满足固定三段格式（决断 — 理由 — 错了的代价），P0-5。
+
+    旧实现只校验 `Ruling:` 前缀，模板里的示例占位行（甚至是三行示例）
+    都会被当成「降级已留痕」。现在要求至少三段、每段剥掉 `<...>` 占位后
+    仍有非占位内容。
+
+    P0-5 第三轮：①中文双破折号（`——`）先归一为单 `—`，再按「两侧带空格」
+    的 `—`/`-` 切分——`a-b-c` 这类无空格 slug 不会被误切成三段；
+    ②编号式模板占位（`决断 1`/`理由 1`/`若错了的代价 1`）判非真实内容。
+
+    P0-5 第四轮：上一轮只把 `——` 归一成单 `—`，但切分要求两侧带空格，
+    中文标准排版恰恰不带空格 → 整段切不开判 False。改为归一化阶段就把
+    多字符破折号替换成**带空格的单 em dash**，再走既有切分：
+      ① `—{2,}`（中文 `——` / 连续 em dash，带不带空格都收）；
+      ② 单个无空格 `—`（`用Redis—多实例共享—成本`）——中文单破折号同样常不带
+         空格，一并归一；单个 `—` 无空格在日常文本里没有别的语义；
+      ③ ASCII `-{2,}`（`--`）——`-` 与 `—` 字符不同，与 ①② 互不干扰，
+         顺序无依赖，但按「先 em dash 家族、后 ASCII」书写便于阅读。
+    **不归一**单个 ASCII `-`：`a-b-c` 这类 slug 必须保持 False。
+
+    P2 遗留修复 4：任一段是**纯连接词**（因为/所以/因此/…/同上/同前，压紧
+    标点后整段相等）→ False。上一轮只查「非空 / 非占位词 / 非编号模板占位」，
+    `x — 因为 — y` 的三段都有内容、长度够 → 假绿；`_bug_line_is_evidence`
+    早已用 `_BUG_CONNECTIVE_RE` 拒绝这类残渣，Ruling 侧补同一条规则。
+    （正则与判定顺序均不变，只是在逐段循环里多一条拒绝项。）
+    """
+    text = rest or ""
+    # ① em dash 连续（`——` / `—-`…）
+    text = re.sub(r"\s*—{2,}\s*", " — ", text)
+    # ② 单个 em dash（含已带空格的幂等归一）
+    text = re.sub(r"\s*—\s*", " — ", text)
+    # ③ ASCII 双连字符（单个 `-` 不动，保护 slug）
+    text = re.sub(r"\s*-{2,}\s*", " — ", text)
+    parts = [p.strip() for p in re.split(r"\s+(?:—+|-)\s+", text)]
+    if len(parts) < 3:
+        return False
+    for part in parts:
+        part = _ANGLE_PLACEHOLDER_RE.sub(" ", part)
+        part = re.sub(r"^[\s\-–—:：，,]+|[\s\-–—:：，,]+$", "", part)
+        if not part or BUG_PLACEHOLDER_RE.match(part):
+            return False
+        if _BUG_TEMPLATE_PLACEHOLDER_RE.match(part):
+            return False
+        # P2 遗留修复 4：纯连接词段（`x — 因为 — y`）不是决断/理由/代价。
+        # 按压紧标点后的形态比对，`因为。` 这类带尾标点的残渣同样拒绝。
+        if _BUG_CONNECTIVE_RE.match(_BUG_COMPACT_RE.sub("", part)):
+            return False
+    return True
+
+
+def _has_meaningful_ruling(body):
+    """段内是否存在至少一条合规 Ruling 行。"""
+    return any(_ruling_is_meaningful(m.group(1))
+               for m in _RULING_LINE_RE.finditer(body or ""))
 
 
 def check_S6(ctx, rep, wf):
@@ -2205,8 +2367,10 @@ def check_S6(ctx, rep, wf):
             has_rulings = has_section(ptext, "Rulings")
             rulings_body = (section_body(ptext, "Rulings", keep_fences=True)
                             if has_rulings else None)
-            has_ruling = bool(rulings_body) and bool(re.search(
-                r"^[ \t]*(?:[-*+][ \t]+)?Ruling[ \t]*[:：]", rulings_body, re.M))
+            has_ruling_lines = bool(rulings_body) and bool(
+                _RULING_LINE_RE.search(rulings_body))
+            has_ruling = bool(rulings_body) and _has_meaningful_ruling(
+                rulings_body)
             if rulings_body is None:
                 # L1 = 主控自审降级。降级本身允许，但**必须留裁决**——
                 # 没有 Ruling 行就没有任何痕迹说明「为什么不是独立审查」。
@@ -2220,11 +2384,28 @@ def check_S6(ctx, rep, wf):
                             "[soft:missing_rulings] 计划文档缺 `## Rulings` 段——"
                             "删 workspace 后决策永久丢失",
                             id="S6.RULINGS", reason="soft:missing_rulings")
-            elif worst == "L1" and not has_ruling:
+            elif has_ruling_lines and not has_ruling:
+                # P0-5 返工：只要写了 `Ruling:` 行，就必须是真实三段。
+                # 旧实现只在 L1 下校验 meaningful——L0 + 模板占位
+                # （<决断 1> — <理由 1> — <若错了的代价 1>）直接 OK。
+                rep.add(label, "Rulings 已持久化到计划文档", FAIL,
+                        "[malformed:rulings_template] `## Rulings` 段含 "
+                        "`Ruling:` 行，但没有任何一条是真实三段"
+                        "（`决断 — 理由 — 若错了的代价`）——尖括号占位或"
+                        "不足三段不算留痕",
+                        id="S6.RULINGS", reason="malformed:rulings_template")
+            elif not has_ruling_lines and worst == "L1":
                 rep.add(label, "Rulings 已持久化到计划文档", FAIL,
                         "[missing:rulings_l1] independence: L1（主控自审降级）"
                         "但 `## Rulings` 段没有任何 `Ruling:` 行——降级无留痕",
                         id="S6.RULINGS", reason="missing:rulings_l1")
+            elif not has_ruling_lines:
+                rep.add(label, "Rulings 已持久化到计划文档", WARN,
+                        "[soft:empty_rulings] `## Rulings` 段存在但没有 "
+                        "`Ruling:` 行——决策未落纸（删 workspace 后不可追）。"
+                        "若本次有降级裁决，请补"
+                        "`Ruling: 决断 — 理由 — 错了的代价`",
+                        id="S6.RULINGS", reason="soft:empty_rulings")
             else:
                 rep.add(label, "Rulings 已持久化到计划文档", OK, "", id="S6.RULINGS")
 
@@ -2243,10 +2424,17 @@ def check_S6(ctx, rep, wf):
                     "（注意 `## Review Focus` 不算）",
                     id="S6.REVIEW", reason="soft:missing_review_section")
         else:
+            # P0-5：结论载体必须有真实取值。官方模板把取值写成
+            # `<✅ SPEC-OK | ❌ SPEC-FAIL>` / `quality: <APPROVED | ...>`；
+            # 旧实现只认 `quality:` 前缀、裸词又命中占位枚举，整份模板被
+            # 判「有结论」。先剥尖括号占位，再要求 quality 后跟具体结论值。
+            carrier_text = _ANGLE_PLACEHOLDER_RE.sub(
+                " ", strip_quoted_markers(body))
             carriers = re.findall(
-                r"spec\s*[:：]\s*(?:✅|❌)|quality\s*[:：]"
-                r"|APPROVED|NEEDS_FIX|BLOCKED"
-                r"|independence\s*[:：]\s*L[012]", body, re.I)
+                r"spec\s*[:：]\s*(?:✅|❌)"
+                r"|quality\s*[:：]\s*(?:APPROVED|NEEDS_FIX|BLOCKED)\b"
+                r"|(?<![A-Za-z_])(?:APPROVED|NEEDS_FIX|BLOCKED)\b"
+                r"|independence\s*[:：]\s*L[012]\b", carrier_text, re.I)
             if carriers:
                 rep.add(label, "审查结论已持久化", OK,
                         "%d 处结论载体" % len(carriers), id="S6.REVIEW")
@@ -2281,6 +2469,24 @@ def check_S7(ctx, rep, wf):
                 "[missing:integration_verification] 计划文档缺 "
                 "`## Integration Verification`——不得沿用集成前结果",
                 id="S7.INTEGRATION", reason="missing:integration_verification")
+
+
+def _line_is_parked(line):
+    """单行是否构成 PARKED 残留证据（复核修正：表格行也要认）。
+
+    排除：引用说明行（`>` 开头）、粗体说明行、模板文案「尤其不能省」。
+    表格行按单元格判定——`| 2 | … | PARKED | - |` 的 Status 单元格命中即算；
+    非表格行保留原判定（`|` 少于 2 个且含 PARKED）。
+    """
+    s = line.strip()
+    if "PARKED" not in s.upper():
+        return False
+    if s.startswith(">") or "**" in s or "尤其不能省" in s:
+        return False
+    if s.startswith("|"):
+        cells = [c.strip().strip("`*_ ") for c in s.strip("|").split("|")]
+        return any(re.match(r"^PARKED\b", c, re.I) for c in cells)
+    return s.count("|") < 2
 
 
 def check_S8(ctx, rep, wf):
@@ -2378,7 +2584,10 @@ def check_S8(ctx, rep, wf):
                     "[soft:ledger_empty] 账本存在但为空（无身份行），证明力不完整",
                     id="S8.PARKED", reason="soft:ledger_empty")
         else:
-            parked = len(re.findall(r"\bPARKED\b|:\s*parked", ltext, re.I))
+            # 复核修正：表格行按单元格判定（Tasks 表 Status=PARKED 必须抓到），
+            # 非表格行保留原判定；模板说明行/引用行仍排除。
+            parked = sum(1 for line in ltext.splitlines()
+                         if _line_is_parked(line))
             if parked == 0:
                 rep.add(label, "无 PARKED 残留（W8）", OK, "", id="S8.PARKED")
             else:
@@ -2812,6 +3021,9 @@ def self_check(wf):
                     # 技能文件在 <技能根>/skills/zes-*/<文件>；取父目录 + internal
                     # 倒数第二段目录名 + 文件名作为备用候选，存在则不报 DRIFT。
                     parts = internal.split("/")
+                    if len(parts) < 2:
+                        errors.append("组件 %r 的 internal 路径畸形（段数不足）：%s" % (comp, internal))
+                        continue
                     backup = os.path.join(os.path.dirname(_root), parts[-2], parts[-1])
                     if not os.path.exists(backup):
                         errors.append("组件 %r 声明的 internal 路径不存在：%s" % (comp, internal))

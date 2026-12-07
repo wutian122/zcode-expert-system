@@ -837,3 +837,54 @@ def test_readonly_roles_are_dispatchable_in_config():
         entry = wf_cfg["roles"].get(role) or {}
         assert entry.get("dispatchable") is True, "%s 必须 dispatchable" % role
         assert entry.get("read_only") is True, "%s 必须 read_only" % role
+
+
+# ===========================================================================
+# P2：手工副本 self_check —— CATEGORIES / TASK_CATEGORIES / reviewer 映射
+# ===========================================================================
+#
+# 三处手工副本与 config/categories.json 漂移时无 self_check 覆盖，本族测试
+# 钉住「副本一致」与「自检能抓漂移」两个契约（先红后绿）。
+
+def test_self_check_category_copies_ok_on_shipped_config():
+    """随包配置下 self_check_category_copies() 必须返回空列表（副本一致）。"""
+    import zcode_expert_system as zes
+    errors = zes.self_check_category_copies()
+    assert errors == [], "副本漂移：%s" % errors
+
+
+def test_self_check_category_copies_detects_categories_drift(monkeypatch):
+    """monkeypatch CATEGORIES 删一项 → 自检必须报 CATEGORIES 不一致。"""
+    import zcode_expert_system as zes
+    monkeypatch.setattr(zes, "CATEGORIES", zes.CATEGORIES[:-1])
+    errors = zes.self_check_category_copies()
+    assert any("CATEGORIES" in e and "不一致" in e for e in errors), errors
+
+
+def test_self_check_category_copies_detects_llm_client_drift(monkeypatch):
+    """monkeypatch llm_client.TASK_CATEGORIES 删一项 → 自检必须报 TASK_CATEGORIES 不一致。"""
+    import zcode_expert_system as zes
+    from scripts import llm_client
+    monkeypatch.setattr(llm_client, "TASK_CATEGORIES", llm_client.TASK_CATEGORIES[:-1])
+    errors = zes.self_check_category_copies()
+    assert any("TASK_CATEGORIES" in e and "不一致" in e for e in errors), errors
+
+
+def test_reviewer_alternates_categories_subset_of_config(monkeypatch):
+    """_pick_reviewer 的 alternates category 必须是 categories.json 的 key 子集。
+
+    reviewer 副本是 (name, category) 元组列表；category 漂移会让异域判定
+    永远失败（候选 category 不在 32 类内 → different_domain 恒 True 或恒 False）。
+    本测试钉住「reviewer 副本 category ⊆ config keys」。
+    """
+    import zcode_dev_workflow as wfd
+    cat_keys = set(load_json("config/categories.json").keys())
+    # 直接读源码里的 alternates 字面量，避免触发 _pick_reviewer 的 git 探测
+    src = read("zcode_dev_workflow.py")
+    # 抽取 alternates = [...] 块内的 ("...", "...") 元组
+    import re as _re
+    m = _re.search(r"alternates\s*=\s*\[(.*?)\]", src, _re.S)
+    assert m, "找不到 _pick_reviewer 的 alternates 定义"
+    cats = _re.findall(r'\(\s*"[^"]*"\s*,\s*"([^"]+)"\s*\)', m.group(1))
+    bad = [c for c in cats if c not in cat_keys]
+    assert not bad, "reviewer alternates 含非 categories.json 的 category：%s" % bad
