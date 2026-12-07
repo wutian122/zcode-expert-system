@@ -55,6 +55,30 @@ def _pkg_files():
     return json.loads(PKG.read_text(encoding="utf-8")).get("files", [])
 
 
+def test_bin_entries_have_node_shebang():
+    """bin 入口首行必须是 `#!/usr/bin/env node`（v3.4.1 实测事故）。
+
+    背景：npm 在 Windows 上生成 .cmd shim 时靠 shebang 判断「这是 node 脚本」。
+    缺 shebang 时 shim 写成 `"cli.js" %*`（无 node 前缀），Windows 改用
+    WSH(Windows Script Host) 跑 ES5 —— 遇到模板字符串/const 等 ES6 语法
+    直接弹「800A03EA 语法错误」，用户装完就跑不起来。
+
+    这条测试锁死「有 bin 声明 = 对应文件有 shebang」，防止以后重构
+    bin/cli.js 时把首行注释换回去。
+    """
+    pkg = json.loads(PKG.read_text(encoding="utf-8"))
+    bin_field = pkg.get("bin") or {}
+    entries = [bin_field] if isinstance(bin_field, str) else list(bin_field.values())
+    assert entries, "package.json 未声明 bin——用户无法通过命令行调用"
+    for rel in entries:
+        path = PROJECT_ROOT / rel
+        assert path.is_file(), "bin 声明的文件不存在：%s" % rel
+        first = path.read_text(encoding="utf-8").splitlines()[0]
+        assert first.strip() == "#!/usr/bin/env node", (
+            "%s 首行缺 node shebang（实际：%r）——Windows 上 npm 生成的 .cmd "
+            "shim 会不带 node 前缀，被 WSH 当 ES5 执行而报 800A03EA" % (rel, first))
+
+
 def _npm_pack_listing():
     """跑 npm pack --dry-run --json，返回产物文件列表（相对路径）。"""
     npm_cmd = "npm.cmd" if sys.platform == "win32" else "npm"

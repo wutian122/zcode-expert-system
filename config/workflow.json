@@ -1,6 +1,6 @@
 {
   "$comment": "唯一声明源：九阶段的产物、门禁、证据级别只在此声明一次。SKILL.md / commands / workflow_check.py 三处消费，禁止各自手写。修改本文件即修改工作流定义。",
-  "version": "3.4.1",
+  "version": "3.4.2",
   "workflow_domains": {
     "$comment": "工作流适用域唯一声明源（P1=A）。6 域适配九阶段；其余 26 域走只读 analyst 主门。'已安装' ≠ '适配'：注册表全量兼容时 applies_to 仍只 6 域。",
     "applies_to": ["frontend-client", "backend-architecture", "data-testing", "engineering-quality", "design-creative", "game-dev"],

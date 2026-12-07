@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * ZCode Expert System - CLI 入口
  *
@@ -6,6 +7,11 @@
  *   zcode-expert-system uninstall
  *
  * 仅适配 ZCode 宿主。
+ *
+ * 首行 shebang **不可删**：npm 在 Windows 上生成 .cmd shim 时靠它判断
+ * 「这是 node 脚本」→ 才会写 `node "cli.js" %*`。缺 shebang 时 shim 直接
+ * 执行 cli.js，Windows 用 WSH 跑 ES5 → 本文件的模板字符串触发
+ * 「800A03EA 语法错误」（v3.4.1 实测事故）。
  */
 
 const HELP = `
