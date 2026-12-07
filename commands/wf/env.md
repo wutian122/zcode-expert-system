@@ -25,7 +25,7 @@ git rev-parse --is-inside-work-tree
 ## 2. 账本初始化
 
 ```bash
-bash "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/zcode-expert-system/scripts/sdd/sdd-workspace" <plan.md>
+bash "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/sdd/sdd-workspace" <plan.md>
 ```
 
 生成 `.superpowers/sdd/<plan-basename>/`。**路径以脚本为准**。

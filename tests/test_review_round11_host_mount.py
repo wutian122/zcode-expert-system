@@ -1,29 +1,21 @@
 # -*- coding: utf-8 -*-
-"""终审轮 11 · 混合宿主（P0-1）+ 挂载证据（P1-2/P1-3）+ 探针（P2-4）。
+"""终审轮 11 · 宿主判定与挂载证据（P0-1 / P1-2 / P1-3 / P2-4）；v3.4.0 起仅 ZCode 宿主。
 
 **这个文件要抓的破坏**
 
-1. **P0-1(a) 串宿主**：`~/.qoder`（空目录）存在就判 HOST=qoder，于是
-   `~/.zcode/expert-system/guard/mode.default=enforce` 被静默忽略，doctor 报
-   `MODE=shadow`——安装器承诺的保护根本不存在。
-2. **P0-1(b) 借证据**：两宿主并存时，用 Qoder settings 里注册的 hook 替 ZCode
-   报 `MOUNTED=true`，而 `~/.zcode/cli/config.json` 根本没有 `hooks.enabled`，
-   ZCode 实际零防护。
-3. **P0-1 之三**：`mode.default` 只读「当前宿主」目录，另一宿主写入的更严默认
-   被忽略。默认值只能收紧 → 取**所有存在宿主**的最严一档（off<shadow<enforce）。
-4. **P1-2**：`enabled:false` 的 basis 必须如实写 `hooks_enabled_false`；同宿主
-   多候选配置文件不得由任一 `true` 覆盖另一 `false`（取最保守）。—— 轮 12 窄化后
+1. **别的宿主目录干扰判定（P0-1 的现状版）**：`~/.qoder`、`~/.claude`、`~/.qoder-cn`
+   存在（哪怕是带 hooks 配置、守卫副本、`mode.default=enforce` 的「完整安装」）
+   也不得改变 ZCode 的宿主判定、挂载结论、有效模式、审计落点——插件只适配
+   ZCode，这些目录一概不读。
+2. **P1-2**：`enabled:false` 的 basis 必须如实写 `hooks_enabled_false`；轮 12 窄化后
    同宿主只剩**一份**权威候选（`~/.zcode/cli/config.json`），保守性由「权威文件
    读不到/非 true 即 false」承担，非权威文件两个方向都不参与判定。
-5. **P1-3**：安装器指引写「末行 MOUNTED」，而 MOUNTED 是 doctor 的**首行**；
-   且没告诉用户 `--host=` 可显式指定宿主。
-6. **P2-4**：`PROBE=ok` 曾只看 hook 配置「声明了 SessionStart」，声明 ≠ 实证。
-   改为以 `guard-probe.jsonl` 的 `guard_version` 为准，另出 `PROBE_SUPPORTED`
-   不夸大语义。
+3. **P1-3**：安装器指引写「首行 MOUNTED」（doctor 的首行），并给出 `--host=zcode`。
+4. **P2-4**：`PROBE=ok` 以 `guard-probe.jsonl` 的 `guard_version` 为准（声明 ≠ 实证），
+   另出 `PROBE_SUPPORTED` 不夸大语义。
 
-**安全闸**（同 test_m5_mount）：HOME/USERPROFILE 重定向到 tmp_path，并断言
-`expanduser('~')` 与 node `os.homedir()` 都落在沙箱；本文件绝不触碰真实
-`~/.zcode`、`~/.claude`、`~/.qoder*`。
+**安全闸**：HOME/USERPROFILE 重定向到 tmp_path，并断言 `expanduser('~')` 与 node
+`os.homedir()` 都落在沙箱；本文件绝不触碰真实 `~/.zcode`。
 """
 
 import json
@@ -45,22 +37,22 @@ def _guard_version() -> str:
     assert m, "守卫源码缺 GUARD_VERSION 常量"
     return m.group(1)
 INSTALL_ZCODE = PROJECT_ROOT / "scripts" / "install.js"
-INSTALL_CLAUDE = PROJECT_ROOT / "scripts" / "install-claude-code.js"
-INSTALL_QODER = PROJECT_ROOT / "scripts" / "install-qoder.js"
 
 pytestmark = pytest.mark.skipif(
-    shutil.which("node") is None, reason="环境无 node，跳过混合宿主挂载测试")
+    shutil.which("node") is None, reason="环境无 node，跳过宿主挂载测试")
 
 # 宿主判定/模式默认值必须由本文件自己控制：宿主 env 会掩盖「隐式判定」的断言。
+# ZCode 会话会注入 CLAUDE_PROJECT_DIR 等兼容变量，一并清掉以保证隔离。
 _LEAK_VARS = (
     "ZES_GUARD_HOST", "ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR",
-    "QODER_HOME", "QODER_PRODUCT_ID", "CLAUDE_PLUGIN_ROOT",
+    "CLAUDE_PLUGIN_ROOT",
     "CLAUDE_PROJECT_DIR", "ZCODE_PLUGIN_ROOT", "ZCODE_HOME",
     "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
     "ZES_GUARD_KEY_FILE",
 )
 
-QODER_HOOK_SETTINGS = {"hooks": {"PreToolUse": [{
+# 「别的宿主」的一份完整安装素材：用户配置里注册了 hook + 守卫部署副本在位。
+OTHER_HOST_HOOK_SETTINGS = {"hooks": {"PreToolUse": [{
     "matcher": "Agent|Task|Workflow",
     "hooks": [{"type": "command",
                "command": 'node "<SKILL_DIR>/hooks/guard-dispatch.mjs"'}],
@@ -148,17 +140,39 @@ def write_mode_default(home, value, host=".zcode"):
     (d / "mode.default").write_text(value + "\n", encoding="utf-8")
 
 
-def deploy_qoder_guard(home, host_dir):
-    """轮 14：Qoder 的部署副本 = `<host>/skills/<name>/hooks/guard-dispatch.mjs`。"""
-    p = home / host_dir / "skills" / "zcode-expert-system" / "hooks" / "guard-dispatch.mjs"
+def plant_other_host_install(home, host_dir):
+    """在别的宿主家目录里放一份「看起来装好了」的素材：注册了 hook 的用户配置
+    + 守卫部署副本。若守卫仍读这些路径，就会把别的宿主误报成已挂载。"""
+    base = home / host_dir
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "settings.json").write_text(
+        json.dumps(OTHER_HOST_HOOK_SETTINGS, ensure_ascii=False), encoding="utf-8")
+    p = base / "skills" / "zcode-expert-system" / "hooks" / "guard-dispatch.mjs"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text("// deployed\n", encoding="utf-8")
-    return p
+    return base
 
 
-def last_audit(home, host=".zcode"):
-    f = home / host / "expert-system" / "guard" / "guard-audit.jsonl"
-    assert f.is_file(), "审计未落到 %s（%s）" % (f, host)
+def zcode_config(home, enabled):
+    cfg = home / ".zcode" / "cli" / "config.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"hooks": {"enabled": enabled}}), encoding="utf-8")
+    return cfg
+
+
+def deploy_zcode_guard(home):
+    """ZCode 的部署副本：插件缓存根 hooks/guard-dispatch.mjs。"""
+    plugin = (home / ".zcode" / "cli" / "plugins" / "cache"
+              / "zcode-plugins-official" / "zcode-expert-system" / "hooks"
+              / "guard-dispatch.mjs")
+    plugin.parent.mkdir(parents=True)
+    plugin.write_text("// deployed\n", encoding="utf-8")
+    return plugin
+
+
+def last_audit(home):
+    f = home / ".zcode" / "expert-system" / "guard" / "guard-audit.jsonl"
+    assert f.is_file(), "审计未落到 ~/.zcode（%s）" % f
     return json.loads(f.read_text(encoding="utf-8").splitlines()[-1])
 
 
@@ -168,7 +182,7 @@ def unregistered_dispatch():
 
 
 # ---------------------------------------------------------------------------
-# P0-1(a)：空 ~/.qoder 不得抢走宿主判定
+# 宿主判定：只认 ZCode 自己的证据
 # ---------------------------------------------------------------------------
 
 def test_doctor_zcode_ignores_stray_empty_qoder_dir(sandbox):
@@ -178,7 +192,7 @@ def test_doctor_zcode_ignores_stray_empty_qoder_dir(sandbox):
     write_mode_default(home, "enforce", ".zcode")
     info, _p = doctor(env, host="zcode")
     assert info["HOST"] == "zcode"
-    assert info["MODE"] == "enforce", "空 ~/.qoder 让 enforce 默认值被静默忽略（P0-1a）"
+    assert info["MODE"] == "enforce", "空 ~/.qoder 让 enforce 默认值被静默忽略"
     assert info["MODE_SOURCE"] == "installer_default"
     assert ".zcode" + os.sep + "expert-system" in info["MODE_DEFAULT_PATH"]
     # 无 hooks.enabled → 未挂载；不得因 ~/.qoder 存在而 true
@@ -187,7 +201,7 @@ def test_doctor_zcode_ignores_stray_empty_qoder_dir(sandbox):
 
 
 def test_doctor_default_host_prefers_zcode_evidence(sandbox):
-    """无显式宿主 env：`~/.zcode` 有守卫目录证据 → 目标宿主 zcode（旧实现判 qoder）。"""
+    """无显式宿主 env：`~/.zcode` 有守卫目录证据 → 目标宿主 zcode。"""
     env, home = sandbox
     (home / ".qoder").mkdir()
     write_mode_default(home, "shadow", ".zcode")
@@ -205,79 +219,78 @@ def test_doctor_unknown_host_reports_unmounted(sandbox):
     assert info["_detail"]["MOUNTED"].get("host") == "unknown"
 
 
-# ---------------------------------------------------------------------------
-# P0-1(b)：两宿主并存不得借用对方的挂载证据
-# ---------------------------------------------------------------------------
-
-def test_doctor_does_not_borrow_qoder_mount_for_zcode(sandbox):
-    """Qoder 注册了 hook、ZCode 无 hooks.enabled → 目标 zcode 必须 false。"""
+def test_doctor_does_not_borrow_other_host_mount(sandbox):
+    """别的宿主「装好了」、ZCode 无 hooks.enabled → ZCode 必须 false。"""
     env, home = sandbox
-    qoder = home / ".qoder"
-    qoder.mkdir()
-    (qoder / "settings.json").write_text(
-        json.dumps(QODER_HOOK_SETTINGS, ensure_ascii=False), encoding="utf-8")
-    # 轮 14：settings 只是声明，挂载还要求部署副本在位
-    deploy_qoder_guard(home, ".qoder")
+    plant_other_host_install(home, ".qoder")
     cfg = home / ".zcode" / "cli" / "config.json"
     cfg.parent.mkdir(parents=True)
     cfg.write_text(json.dumps({"hooks": {}}), encoding="utf-8")
 
     info, _p = doctor(env)
     assert info["TARGET_HOST"] == "zcode"
-    assert info["MOUNTED"] == "false", "用 Qoder settings 替 ZCode 作证（P0-1b）"
+    assert info["MOUNTED"] == "false", "用别的宿主的配置替 ZCode 作证"
     assert info["MOUNTED[ZCODE]"] == "false"
-    assert info["MOUNTED[QODER]"] == "true", "Qoder 自身证据仍须如实报告"
-    assert info["MOUNTED[CLAUDE]"] == "false"
+    # doctor 不再为别的宿主出挂载行
+    assert "MOUNTED[QODER]" not in info and "MOUNTED[CLAUDE]" not in info
 
 
-def test_doctor_qoder_cn_alone_behaviour_unchanged(sandbox):
-    """只有 `~/.qoder-cn`：仍判 qoder、已挂载、探针不支持 → degraded。"""
+def test_other_host_full_install_alone_is_not_mounted(sandbox):
+    """只有别的宿主的「完整安装」→ 判定不出宿主、未挂载（不借证据报 true）。"""
     env, home = sandbox
-    cn = home / ".qoder-cn"
-    cn.mkdir()
-    (cn / "settings.json").write_text(
-        json.dumps(QODER_HOOK_SETTINGS, ensure_ascii=False), encoding="utf-8")
-    # 轮 14：settings 只是声明，挂载还要求部署副本在位
-    deploy_qoder_guard(home, ".qoder-cn")
+    plant_other_host_install(home, ".qoder-cn")
     info, _p = doctor(env)
-    assert info["HOST"] == "qoder"
-    assert info["TARGET_HOST"] == "qoder"
-    assert info["MOUNTED"] == "true"
-    assert "MOUNTED_BASIS=host_settings_hook" in info["_raw"]
-    assert info["MOUNTED[QODER]"] == "true"
-    assert info["PROBE"] == "degraded"
-    assert info["PROBE_SUPPORTED"] == "false"
+    assert info["TARGET_HOST"] == "unknown"
+    assert info["MOUNTED"] == "false"
+    assert info["MOUNTED_BASIS"] == "host_unknown"
 
 
-# ---------------------------------------------------------------------------
-# P0-1 之三：mode.default 全宿主取最严
-# ---------------------------------------------------------------------------
-
-def test_env_off_cannot_downgrade_other_host_default_enforce(sandbox):
-    """env=off + `~/.qoder` 的 default=enforce → enforce（默认值只允许收紧）。"""
+def test_explicit_zcode_host_ignores_other_host_install(sandbox):
+    """`--host=zcode` 显式指定时，别的宿主素材同样不构成挂载证据。"""
     env, home = sandbox
-    (home / ".qoder").mkdir()
+    plant_other_host_install(home, ".claude")
+    info, _p = doctor(env, host="zcode")
+    assert info["HOST"] == "zcode" and info["HOST_SOURCE"] == "arg"
+    assert info["MOUNTED"] == "false"
+    assert info["MOUNTED_BASIS"] == "hooks_enabled_missing"
+
+
+# ---------------------------------------------------------------------------
+# 模式默认值：只读 ~/.zcode（别的宿主目录的默认值不参与）
+# ---------------------------------------------------------------------------
+
+def test_other_host_default_enforce_is_not_read(sandbox):
+    """`~/.qoder` 的 default=enforce 不参与 ZCode 的有效模式判定。"""
+    env, home = sandbox
     write_mode_default(home, "enforce", ".qoder")
+
+    # 无 env：别的宿主目录里的默认值若被读进来，会被抬成 enforce
+    info, _p = doctor(env)
+    assert info["MODE"] == "shadow"
+    assert info["MODE_SOURCE"] == "builtin_shadow"
+    assert info["MODE_DEFAULT_PATH"] == "none"
+
+    # env=off：off 不拦截（off 模式不记账，故以 rc 与 doctor 双重确认）
     p = run_guard(unregistered_dispatch(), env, mode="off")
-    assert p.returncode == 2, "另一宿主的 enforce 默认值被忽略（P0-1 之三）"
-    rec = last_audit(home, ".qoder")
-    assert rec["mode"] == "enforce"
-    assert rec["mode_source"] == "installer_default"
-    assert rec["mode_default_path"].endswith(
-        os.path.join(".qoder", "expert-system", "guard", "mode.default"))
+    assert p.returncode == 0, "别的宿主目录里的 enforce 默认值被读了进来"
+    p = run_guard(b"", env, mode="off", args=("--doctor",))
+    info = parse_doctor(p.stdout.decode("utf-8", "replace"))
+    assert info["MODE"] == "off" and info["MODE_SOURCE"] == "host_env"
 
 
-def test_other_host_enforce_wins_over_shadow(sandbox):
-    """`.zcode=shadow` + `.claude=enforce` → enforce，且来源指向更严的那个文件。"""
+def test_other_host_enforce_does_not_raise_zcode_shadow(sandbox):
+    """`.zcode=shadow` + `.claude=enforce` → shadow，来源仍指向 .zcode 的文件。"""
     env, home = sandbox
     write_mode_default(home, "shadow", ".zcode")
     write_mode_default(home, "enforce", ".claude")
     p = run_guard(unregistered_dispatch(), env)
-    assert p.returncode == 2
-    rec = last_audit(home, ".zcode")
-    assert rec["mode"] == "enforce"
+    assert p.returncode == 0
+    rec = last_audit(home)
+    assert rec["mode"] == "shadow"
     assert rec["mode_source"] == "installer_default"
-    assert ".claude" in rec["mode_default_path"]
+    assert ".claude" not in rec["mode_default_path"]
+    assert os.path.join(".zcode", "expert-system", "guard", "mode.default") \
+        in rec["mode_default_path"]
 
 
 # ---------------------------------------------------------------------------
@@ -286,9 +299,7 @@ def test_other_host_enforce_wins_over_shadow(sandbox):
 
 def test_hooks_enabled_false_basis_is_truthful(sandbox):
     env, home = sandbox
-    cfg = home / ".zcode" / "cli" / "config.json"
-    cfg.parent.mkdir(parents=True)
-    cfg.write_text(json.dumps({"hooks": {"enabled": False}}), encoding="utf-8")
+    zcode_config(home, False)
     info, _p = doctor(env, host="zcode")
     assert info["MOUNTED"] == "false"
     assert info["MOUNTED_BASIS"] == "hooks_enabled_false"
@@ -305,18 +316,11 @@ def test_authoritative_true_not_overridden_by_non_authoritative_false(sandbox):
     均判 false），不靠把别人的文件也读进来。
     """
     env, home = sandbox
-    primary = home / ".zcode" / "cli" / "config.json"
-    primary.parent.mkdir(parents=True)
-    primary.write_text(json.dumps({"hooks": {"enabled": True}}), encoding="utf-8")
+    primary = zcode_config(home, True)
     secondary = home / ".zcode" / "config.json"
     secondary.write_text(json.dumps({"hooks": {"enabled": False}}), encoding="utf-8")
-    # v3.2.8：配置 true **且** 部署副本在位才算挂载（卸载后 hooks.enabled 仍在
-    # 不得假 true），所以这里补一个部署副本里的守卫文件。
-    plugin = (home / ".zcode" / "cli" / "plugins" / "cache"
-              / "zcode-plugins-official" / "zcode-expert-system" / "hooks"
-              / "guard-dispatch.mjs")
-    plugin.parent.mkdir(parents=True)
-    plugin.write_text("// deployed\n", encoding="utf-8")
+    # 配置 true **且** 部署副本在位才算挂载（卸载后 hooks.enabled 仍在不得假 true）
+    deploy_zcode_guard(home)
     info, _p = doctor(env, host="zcode")
     assert info["MOUNTED[ZCODE]"] == "true", "非权威 false 不得压掉权威 true"
     assert info["MOUNTED_BASIS"] == "hooks_enabled_true:" + str(primary)
@@ -324,14 +328,8 @@ def test_authoritative_true_not_overridden_by_non_authoritative_false(sandbox):
 
 def test_mounted_true_when_hooks_enabled_and_host_forced(sandbox):
     env, home = sandbox
-    cfg = home / ".zcode" / "cli" / "config.json"
-    cfg.parent.mkdir(parents=True)
-    cfg.write_text(json.dumps({"hooks": {"enabled": True}}), encoding="utf-8")
-    plugin = (home / ".zcode" / "cli" / "plugins" / "cache"
-              / "zcode-plugins-official" / "zcode-expert-system" / "hooks"
-              / "guard-dispatch.mjs")
-    plugin.parent.mkdir(parents=True)
-    plugin.write_text("// deployed\n", encoding="utf-8")
+    cfg = zcode_config(home, True)
+    deploy_zcode_guard(home)
     info, _p = doctor(env, host="zcode")
     assert info["MOUNTED"] == "true"
     assert info["MOUNTED[ZCODE]"] == "true"
@@ -353,18 +351,6 @@ def test_zcode_installer_guide_says_first_line_mounted(sandbox):
     assert "--doctor --host=zcode" in out, "指引未给 --host 显式宿主"
     assert "首行" in out, "指引仍写错 MOUNTED 的行位置（P1-3）"
     assert "末行" not in out, "指引仍写「末行 MOUNTED」（MOUNTED 是首行）"
-
-
-@pytest.mark.parametrize("script,host", [
-    (INSTALL_CLAUDE, "claude-code"),
-    (INSTALL_QODER, "qoder"),
-])
-def test_other_installers_guide_uses_host_flag(script, host):
-    """Claude/Qoder 的指引同样按宿主给 `--doctor --host=`，且写「首行」。"""
-    text = Path(script).read_text(encoding="utf-8")
-    assert "--doctor --host=" + host in text
-    assert "末行应为 MOUNTED" not in text
-    assert "首行" in text
 
 
 # ---------------------------------------------------------------------------
@@ -404,14 +390,27 @@ def test_probe_degraded_when_version_mismatch(sandbox):
 # ---------------------------------------------------------------------------
 
 def test_audit_marks_explicit_host_source(sandbox):
-    """`ZES_GUARD_HOST` 显式声明 → 审计 host 用它，`host_source=explicit`。"""
+    """`ZES_GUARD_HOST=zcode` 显式声明 → 审计 host=zcode，`host_source=explicit`。"""
     env, home = sandbox
-    p = run_guard(unregistered_dispatch(), dict(env, ZES_GUARD_HOST="claude-code"))
+    p = run_guard(unregistered_dispatch(), dict(env, ZES_GUARD_HOST="zcode"))
     assert p.returncode == 0
-    rec = last_audit(home, ".claude")
-    assert rec["host"] == "claude-code"
+    rec = last_audit(home)
+    assert rec["host"] == "zcode"
     assert rec["host_source"] == "explicit"
     assert rec["mode"] == "shadow"
+
+
+@pytest.mark.parametrize("removed", ["claude-code", "qoder"])
+def test_audit_ignores_removed_host_force(sandbox, removed):
+    """`ZES_GUARD_HOST=<已移除宿主>` 不生效：审计仍记 zcode、落 ~/.zcode。"""
+    env, home = sandbox
+    p = run_guard(unregistered_dispatch(), dict(env, ZES_GUARD_HOST=removed))
+    assert p.returncode == 0
+    rec = last_audit(home)
+    assert rec["host"] == "zcode"
+    assert rec["host_source"] == "legacy"
+    assert not (home / ".claude" / "expert-system").exists()
+    assert not (home / ".qoder" / "expert-system").exists()
 
 
 def test_audit_marks_legacy_source_when_inferred(sandbox):
@@ -419,6 +418,6 @@ def test_audit_marks_legacy_source_when_inferred(sandbox):
     env, home = sandbox
     write_mode_default(home, "shadow", ".zcode")
     run_guard(unregistered_dispatch(), env)
-    rec = last_audit(home, ".zcode")
+    rec = last_audit(home)
     assert rec["host"] == "zcode"
     assert rec["host_source"] == "legacy"

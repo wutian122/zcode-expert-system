@@ -10,7 +10,7 @@
          verifyDeployment 部署侧 agents 数按领域动态（子集 = 1+expert_count，全量 = 363）；
          部署 categories.json 仍全量 32 类（T4）。
 
-全部写盘落在 tmp_path 沙箱，绝不触碰真实 ~/.zcode / ~/.claude / ~/.qoder。
+全部写盘落在 tmp_path 沙箱，绝不触碰真实 ~/.zcode。
 """
 
 import json
@@ -50,15 +50,13 @@ FRONTEND_EXPERT = next(f for f in FRONTEND if f.startswith("expert-"))
 
 
 def _sandbox(tmp_path, monkeypatch, extra_env=None):
-    """把 HOME / QODER_HOME 重定向到 tmp_path，绝不写真实用户目录。
+    """把 HOME / USERPROFILE 重定向到 tmp_path，绝不写真实用户目录。
 
-    ZES_GUARD_HOST=zcode 强制 installed-domains 读 zcode 注册表（沙箱里
-    ~/.qoder 存在会让 detectHost 误判 qoder，这里钉死为 zcode 保证确定性）。
+    ZES_GUARD_HOST=zcode 强制 installed-domains 读 zcode 注册表（沙箱里无
+    注册表时 detectHost 可能返回 unknown，这里钉死为 zcode 保证确定性）。
     """
     home = (tmp_path / "home").resolve()
     home.mkdir()
-    qoder = home / ".qoder"
-    qoder.mkdir(parents=True, exist_ok=True)
 
     drive = home.drive or "C:"
     env = dict(os.environ)
@@ -67,8 +65,6 @@ def _sandbox(tmp_path, monkeypatch, extra_env=None):
         "USERPROFILE": str(home),
         "HOMEDRIVE": drive,
         "HOMEPATH": str(home)[len(drive):] if drive else str(home),
-        "QODER_HOME": str(qoder),
-        "ZES_CLAUDE_INSTALL": "legacy",  # 不依赖真实 claude CLI
         "ZES_GUARD_HOST": "zcode",
     })
     if extra_env:
@@ -300,8 +296,7 @@ def _make_source(tmp_path):
     shutil.copy2(PROJECT_ROOT / ".zcode-plugin" / "plugin.json",
                  src / ".zcode-plugin" / "plugin.json")
     (src / ".claude-plugin").mkdir(exist_ok=True)
-    shutil.copy2(PROJECT_ROOT / ".claude-plugin" / "plugin.json",
-                 src / ".claude-plugin" / "plugin.json")
+    # marketplace.json 是安装器图标修复的运行时输入，必须随源树提供。
     shutil.copy2(PROJECT_ROOT / ".claude-plugin" / "marketplace.json",
                  src / ".claude-plugin" / "marketplace.json")
     shutil.copytree(PROJECT_ROOT / "agents", src / "agents")

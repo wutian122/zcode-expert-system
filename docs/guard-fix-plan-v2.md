@@ -5,6 +5,10 @@
 > → M6（版本与文档同步）全部落地。验收证据见交付报告；实现细节以源码与
 > `tests/test_m5_mount.py`、`tests/test_guard_anchor.py`、`tests/test_dispatch_guard_hook.py`
 > 为准。本文件保留为实施依据与决策轨迹（含 D1–D8 拍板记录）。
+>
+> **宿主范围注记（2026-12-04，v3.4.0 起）**：项目已收窄为**仅适配 ZCode**。本文中「三宿主回归」、
+> Claude Code / Qoder 挂载与 doctor 等描述的是 v3.2.8 实施当时的范围；相应部署入口其后已移除。
+> 正文保留原貌作为决策轨迹，现状以 `README_CN.md` 与源码为准。
 
 - 仓库：`E:/zcode-expert-system - qcoder`
 - 基线：v3.2.7 @ `b9bdb57`，干净环境全量回归 861 passed；**本机复测 859 passed / 2 failed / 1 skipped**，失败归因为 `%TEMP%` 残留锚点跨目录借用，见 §0.3

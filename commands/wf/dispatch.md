@@ -10,7 +10,7 @@ name: wf-dispatch
 ## 执行
 
 ```bash
-python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/zcode-expert-system/zcode_dev_workflow.py" plan "<任务描述>" --files N
+python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/zcode_dev_workflow.py" plan "<任务描述>" --files N
 ```
 
 ## 输出结构

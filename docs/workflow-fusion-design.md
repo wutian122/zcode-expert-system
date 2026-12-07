@@ -9,9 +9,13 @@
 > `installed-domains.json` 注册表（缺失=全量兼容）、未安装领域硬阻断（策略乙，
 > `domain_not_installed` + `installed_fallback` 封顶 0.45 + `routing_warning` 中文名 +
 > `build_dispatch_for_expert` 未装专家 `ValueError` + 守卫白名单收窄 + 审计 reason_code）、
-> `workflow_domains.applies_to` 仅 6 域适配九阶段（W11/W12）。详见第十二节。
-> 适用范围：ZCode / Claude Code / Qoder Desktop。安装目录、命令命名与子代理派发名由宿主适配层处理；
-> 本文只描述三平台共用的两轴路由、九阶段门禁与证据体系。
+> `workflow_domains.applies_to` 仅 6 域适配九阶段（W11/W12）。详见第 8.5 节。
+> v3.4.0 注记（2026-12-04）：项目收窄为**仅适配 ZCode**——安装/卸载入口只剩 ZCode（菜单第一层
+> 不再选宿主），Claude Code / Qoder 部署分支、专用脚本与 hooks 清单已移除；
+> `hooks/guard-dispatch.mjs` 等运行时脚本内部的多宿主判定分支**已同步清理为单宿主**
+> （HOST_IDS/HOST_ENV_SIGNALS/KEY_HOSTS 收窄为 zcode，签名/锚点/审计逻辑不变）。
+> 下文及否决表中涉及三宿主的描述为 v3.3.2 及更早的事实，现状以 `README_CN.md` 为准。
+> 适用范围：ZCode。本文只描述与宿主无关的两轴路由、九阶段门禁与证据体系。
 > 本文是九阶段工作流与门禁体系的**书面依据**（`SKILL.md` 与 `config/workflow.json` 引用它）。
 >
 > **权威顺序**：`config/workflow.json`（机器可读声明）> 本文（设计意图与取舍理由）> `SKILL.md`（操作说明）。
@@ -204,13 +208,12 @@ v3.3.2 将原「一次性全量安装全部专家 / 全量领域」改造为「�
 并让四条链路感知「某领域是否已安装」：
 
 ### 1. 安装侧：两层菜单 + 注册表
-第一层选宿主（ZCode / Claude Code / Qoder）；第二层按 `config/categories.json` 的
+第一层选宿主（v3.4.0 起仅 ZCode 一项）；第二层按 `config/categories.json` 的
 32 领域中文多选，`a` 全选/反选，Enter 至少选一个；非 TTY 回退全选 32 域，
-内部 `--domains=slug1,slug2` 参数驱动脚本化安装。每宿主独立维护
-`<hostHome>/expert-system/installed-domains.json`，缺失/损坏视为全量兼容（向后兼容
+内部 `--domains=slug1,slug2` 参数驱动脚本化安装。注册表维护在
+`~/.zcode/expert-system/installed-domains.json`，缺失/损坏视为全量兼容（向后兼容
 老全量用户）。安装时按领域过滤部署 agent（ZCode 插件缓存 + 用户级 `agents/` 双侧过滤、
-Claude 市场目录过滤、Qoder agents + `agent_profiles` sqlite 过滤、`copyDir` 跳过
-技能目录 `agents/` 副本）；`categories.json` 本身仍全量 32 类（不裁剪）。
+`copyDir` 跳过技能目录 `agents/` 副本）；`categories.json` 本身仍全量 32 类（不裁剪）。
 
 ### 2. 路由侧：策略乙（未装领域硬阻断）
 分类层不动 `KEYWORD_MAP`（仍按 32 类全量计算），汇总层新增
@@ -301,7 +304,7 @@ expert_ids，审计记录 `reason_code=domain_not_installed`；禁止 `business-
 | 方案 | 否决理由 |
 |---|---|
 | `PreToolUse` 钩子拦截写盘工具 | 钩子只看得到「某个工具调用」，看不到**调用者身份**。子代理与主控在宿主里是同一种执行体，钩子无法区分「主控自己写」与「implementer 子代理写」——拦截只能变成「一律禁止写盘」 |
-| 同上，改为按会话/进程区分 | 钩子 schema 三宿主各异（Claude `type:command` / ZCode `type:process` / Qoder `settings.json`），同一门禁要写三份实现，任何一份缺失即静默放行（假绿）。**注（v3.2.6 后）**：W2 已新增 `hooks/guard-dispatch.mjs`，在 `PreToolUse` 拦截「非注册专家派发」并三宿主注册；但它拦的是**派发入口的子代理名**，不是「写盘工具」，与本表否决的「按调用者身份拦写盘」不是同一层——证据门禁（本节 S5/S6 七项）仍是完成态可信的权威判定，守卫仅作纵深防御 |
+| 同上，改为按会话/进程区分 | 钩子 schema 三宿主各异（Claude `type:command` / ZCode `type:process` / Qoder `settings.json`），同一门禁要写三份实现，任何一份缺失即静默放行（假绿）。**注（v3.2.6 后）**：W2 已新增 `hooks/guard-dispatch.mjs`，在 `PreToolUse` 拦截「非注册专家派发」并三宿主注册；但它拦的是**派发入口的子代理名**，不是「写盘工具」，与本表否决的「按调用者身份拦写盘」不是同一层——证据门禁（本节 S5/S6 七项）仍是完成态可信的权威判定，守卫仅作纵深防御。**注（v3.4.0 后）**：宿主范围已收窄为仅 ZCode，上表「三宿主 schema 各异」的否决理由只作为当时的取舍记录保留，现状以 ZCode `type:process` 单一实现为准 |
 | 同上，改为阻断工具调用 | 阻断发生在**实施中途**，此时半成品已落盘；而证据门禁要回答的是「完成态是否可信」，属事后判定。中途阻断既救不回已写的内容，又会误伤只读调查 |
 | **落盘证据 + 事后机械核对（采用）** | 证据在产物里（账本派发行、brief、report、计划身份行），宿主无关、可离线复核、可 `--self-check` 自证。缺证据 = FAIL，而不是「拦不住就算了」 |
 

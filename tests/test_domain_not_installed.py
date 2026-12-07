@@ -206,18 +206,12 @@ pytestmark_node = pytest.mark.skipif(
     shutil.which("node") is None, reason="环境无 node，跳过 guard 白名单收窄用例")
 
 
-def _write_registry(home: Path, host: str, domains):
-    """在沙箱 HOME 下写某宿主注册表（只装给定领域）。"""
-    if host == "zcode":
-        base = home / ".zcode"
-    elif host == "claude-code":
-        base = home / ".claude"
-    else:
-        base = home / ".qoder"
-    d = base / "expert-system"
+def _write_registry(home: Path, domains):
+    """在沙箱 HOME 下写 ZCode 注册表（只装给定领域；v3.4.0 起仅 ZCode）。"""
+    d = home / ".zcode" / "expert-system"
     d.mkdir(parents=True, exist_ok=True)
     (d / "installed-domains.json").write_text(
-        json.dumps({"version": "3.3.1", "host": host, "domains": list(domains),
+        json.dumps({"version": "3.3.1", "host": "zcode", "domains": list(domains),
                     "updatedAt": "2026-12-02T10:00:00.000Z"}, ensure_ascii=False),
         encoding="utf-8")
 
@@ -254,8 +248,7 @@ def test_guard_whitelist_narrows_uninstalled_expert(tmp_path):
     """注册表只装 frontend-client → data-database 专家 deny + reason_code=domain_not_installed。"""
     home = tmp_path / "home"
     home.mkdir()
-    for host in ("zcode", "claude-code", "qoder"):
-        _write_registry(home, host, ["frontend-client"])
+    _write_registry(home, ["frontend-client"])
     log_dir = tmp_path / "audit"
     log_dir.mkdir()
 
@@ -271,8 +264,7 @@ def test_guard_whitelist_allows_installed_expert(tmp_path):
     """注册表只装 frontend-client → frontend-client 专家 allow（rc=0、stdout 为空）。"""
     home = tmp_path / "home"
     home.mkdir()
-    for host in ("zcode", "claude-code", "qoder"):
-        _write_registry(home, host, ["frontend-client"])
+    _write_registry(home, ["frontend-client"])
     log_dir = tmp_path / "audit"
     log_dir.mkdir()
 

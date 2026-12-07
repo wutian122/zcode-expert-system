@@ -1,19 +1,18 @@
 # -*- coding: utf-8 -*-
-"""v3.2.8 · 三宿主「安装 → 卸载」口径矩阵 + doctor 一致性 + 文档对齐。
+"""v3.2.8 · ZCode「安装 → 卸载」口径矩阵 + doctor 一致性 + 文档对齐。
 
 **这个文件要抓的破坏**
 
 1. 卸载默认把老板的守卫密钥/模式默认值/审计日志一起删掉（重装换密钥 →
    存量锚点全部验签失败），或者相反：默认什么都不清，卸载后 `--doctor`
    继续报 `PROBE=ok`（假象）。
-2. `--purge` 只清一部分（ZCode 清了、Claude 照旧忽略、Qoder 忘了 guard 目录）。
-3. 卸载后 `--doctor --host=<宿主>` 仍报 `MOUNTED=true`：ZCode 的
-   `hooks.enabled` 是宿主级设置、Claude/Qoder 的审计行卸载后仍在，
-   两者都能造出「已防护」的错觉。
+2. `--purge` 只清一部分。
+3. 卸载后 `--doctor --host=zcode` 仍报 `MOUNTED=true`：ZCode 的
+   `hooks.enabled` 是宿主级设置，卸载器不碰它，能造出「已防护」的错觉。
 4. 文档与实现背离（帮助文本说「仅移除本插件内容」而实际行为不同）。
-5. 安装器输出不再提示 `--doctor --host=<本宿主>` 与「首行 MOUNTED」。
+5. 安装器输出不再提示 `--doctor --host=zcode` 与「首行 MOUNTED」。
 
-**口径矩阵**（默认 / --purge × 三宿主 × key/mode/audit/probe）
+**口径矩阵**（默认 / --purge × key/mode/audit/probe）
 
 | 项 | 默认卸载 | --purge |
 |---|---|---|
@@ -24,9 +23,11 @@
 | `guard-probe.jsonl` / `guard-audit-failures.json` | 删除 | 删除 |
 | `context/` 运行时数据 | 保留 | 删除 |
 
-**安全闸**：HOME / USERPROFILE / QODER_HOME 全部指向 `tmp_path`，且用例前后
-比对**真实**宿主目录（`~/.zcode`、`~/.claude`、`~/.qoder*`）的 mtime 与存在性，
-不一致即失败——本文件绝不写真实宿主目录。
+v3.4.0 起仅适配 ZCode：Claude Code / Qoder 的矩阵用例随适配代码一并移除。
+
+**安全闸**：HOME / USERPROFILE 指向 `tmp_path`，且用例前后比对**真实**宿主目录
+的 mtime 与存在性，不一致即失败——本文件绝不写真实宿主目录。监控名单保留
+`.claude` / `.qoder*`：本机可能装有别的工具，测试不得触碰它们。
 """
 
 import json
@@ -39,8 +40,6 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 INSTALL = PROJECT_ROOT / "scripts" / "install.js"
-CC_INSTALL = PROJECT_ROOT / "scripts" / "install-claude-code.js"
-QODER_INSTALL = PROJECT_ROOT / "scripts" / "install-qoder.js"
 GUARD = PROJECT_ROOT / "hooks" / "guard-dispatch.mjs"
 README_CN = PROJECT_ROOT / "README_CN.md"
 README = PROJECT_ROOT / "README.md"
@@ -49,7 +48,10 @@ SKILL = PROJECT_ROOT / "SKILL.md"
 pytestmark = pytest.mark.skipif(
     shutil.which("node") is None, reason="环境无 node，跳过安装/卸载矩阵测试")
 
+# 安全闸监控的真实目录（只读比对，不写）
 _REAL_DIRS = (".zcode", ".claude", ".qoder", ".qoder-cn")
+# 父进程 env 里的宿主信号必须剔除，否则本机 ZCode 会话注入的变量会污染判定
+# （ZCode 会注入 CLAUDE_PROJECT_DIR / CLAUDE_SESSION_ID 等，一并清掉以保证隔离）。
 _LEAK_VARS = (
     "ZES_GUARD_HOST", "ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR",
     "QODER_HOME", "QODER_PRODUCT_ID", "CLAUDE_PLUGIN_ROOT",
@@ -72,7 +74,7 @@ def _stat_dirs(home, names):
 
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
-    """HOME + QODER_HOME 双闸沙箱；用例结束后断言真实宿主目录未被触碰。"""
+    """HOME 双闸沙箱；用例结束后断言真实宿主目录未被触碰。"""
     real_home = Path(os.path.expanduser("~")).resolve()
     before = _stat_dirs(real_home, _REAL_DIRS)
 
@@ -87,10 +89,8 @@ def sandbox(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     for key in _LEAK_VARS:
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("QODER_HOME", str(home / ".qoder"))
 
     env = dict(os.environ)
-    env["ZES_CLAUDE_INSTALL"] = "legacy"   # 不启动真实 claude CLI
 
     if Path(os.path.expanduser("~")).resolve() != home:
         pytest.skip("无法把 HOME 重定向到沙箱，整批跳过")
@@ -115,7 +115,7 @@ def run(script, env, *args, timeout=600):
         encoding="utf-8", errors="replace")
 
 
-def doctor(env, host):
+def doctor(env, host="zcode"):
     r = run(GUARD, env, "--doctor", "--host=" + host)
     assert r.returncode == 0, r.stderr
     lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
@@ -169,6 +169,9 @@ def test_zcode_install_uninstall_default_matrix(sandbox):
     env, home = sandbox
     r = run(INSTALL, env, "--targets", "zcode")
     assert r.returncode == 0, r.stdout + r.stderr
+    assert "执行失败" not in (r.stdout + r.stderr), (
+        "安装器不得以「执行失败」收尾：%s" % (r.stdout + r.stderr)[-800:])
+    assert "--doctor --host=zcode" in r.stdout, "安装完成提示必须给出 doctor 自检命令"
     guard = home / ".zcode" / "expert-system" / "guard"
     assert (guard / "guard.key").exists() and (guard / "mode.default").exists()
     key_before = (guard / "guard.key").read_text(encoding="utf-8")
@@ -186,6 +189,7 @@ def test_zcode_install_uninstall_default_matrix(sandbox):
     r = run(INSTALL, env, "--uninstall", "--zcode")
     out = r.stdout + r.stderr
     assert r.returncode == 0, out
+    assert "执行失败" not in out, "卸载器不得以「执行失败」收尾：%s" % out[-800:]
 
     assert not (home / ".zcode" / "cli" / "plugins" / "cache"
                 / "zcode-plugins-official" / "zcode-expert-system").exists()
@@ -193,7 +197,7 @@ def test_zcode_install_uninstall_default_matrix(sandbox):
     assert_ephemeral_gone(guard)
     assert "保留" in out and "--purge" in out, "卸载提示必须写明数据保留口径与 --purge"
 
-    first, basis, _ = doctor(env, "zcode")
+    first, basis, _ = doctor(env)
     assert first == "MOUNTED=false", first
     assert basis.startswith("hooks_enabled_true_plugin_missing:"), basis
 
@@ -208,86 +212,9 @@ def test_zcode_install_uninstall_purge(sandbox):
     assert r.returncode == 0, out
     assert not guard.exists(), "--purge 必须删除 expert-system/guard 全目录"
     assert not (home / ".zcode" / "expert-system").exists()
-    first, basis, _ = doctor(env, "zcode")
+    first, basis, _ = doctor(env)
     assert first == "MOUNTED=false"
     assert basis == "hooks_enabled_missing"
-
-
-# ---------------------------------------------------------------------------
-# Claude Code
-# ---------------------------------------------------------------------------
-
-def test_claude_install_uninstall_default_matrix(sandbox):
-    env, home = sandbox
-    r = run(INSTALL, env, "--targets", "claude-code")
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "MOUNTED" in r.stdout and "--doctor --host=claude-code" in r.stdout
-
-    guard = seed_runtime(home, ".claude")
-    r = run(INSTALL, env, "--uninstall", "--claude-code")
-    out = r.stdout + r.stderr
-    assert r.returncode == 0, out
-    assert_kept(guard)
-    assert_ephemeral_gone(guard)
-    assert "--purge" in out and "保留" in out
-
-    first, basis, _ = doctor(env, "claude-code")
-    assert first == "MOUNTED=false", first
-    assert basis in ("audit_stale_plugin_missing", "no_mount_evidence"), basis
-
-
-def test_claude_uninstall_purge_removes_whole_expert_system(sandbox):
-    env, home = sandbox
-    assert run(INSTALL, env, "--targets", "claude-code").returncode == 0
-    seed_runtime(home, ".claude")
-    r = run(INSTALL, env, "--uninstall", "--claude-code", "--purge")
-    out = r.stdout + r.stderr
-    assert r.returncode == 0, out
-    assert not (home / ".claude" / "expert-system").exists(), \
-        "Claude --purge 必须删除整个 expert-system（含审计与密钥）"
-
-
-def test_claude_install_script_forwards_purge(sandbox):
-    """独立脚本 `install-claude-code.js --uninstall --purge` 也必须透传。"""
-    env, home = sandbox
-    seed_runtime(home, ".claude")
-    r = run(CC_INSTALL, env, "--uninstall", "--purge")
-    out = r.stdout + r.stderr
-    assert r.returncode == 0, out
-    assert not (home / ".claude" / "expert-system").exists()
-
-
-# ---------------------------------------------------------------------------
-# Qoder
-# ---------------------------------------------------------------------------
-
-def test_qoder_install_uninstall_default_matrix(sandbox):
-    env, home = sandbox
-    r = run(QODER_INSTALL, env)
-    assert r.returncode == 0, r.stdout + r.stderr
-
-    guard = seed_runtime(home, ".qoder")
-    r = run(QODER_INSTALL, env, "--uninstall")
-    out = r.stdout + r.stderr
-    assert r.returncode == 0, out
-    assert_kept(guard)
-    assert_ephemeral_gone(guard)
-    assert not (home / ".qoder" / "skills" / "zcode-expert-system").exists()
-    assert "--purge" in out and "保留" in out
-
-    first, basis, _ = doctor(env, "qoder")
-    assert first == "MOUNTED=false", first
-    assert basis in ("audit_stale_plugin_missing", "no_mount_evidence"), basis
-
-
-def test_qoder_uninstall_purge_removes_guard(sandbox):
-    env, home = sandbox
-    assert run(QODER_INSTALL, env).returncode == 0
-    guard = seed_runtime(home, ".qoder")
-    r = run(QODER_INSTALL, env, "--uninstall", "--purge")
-    out = r.stdout + r.stderr
-    assert r.returncode == 0, out
-    assert not guard.exists(), "Qoder --purge 必须删除 expert-system/guard 全目录"
 
 
 # ---------------------------------------------------------------------------
@@ -306,15 +233,18 @@ def test_uninstall_dry_run_writes_nothing(sandbox):
         assert "卸载完成" not in (r.stdout + r.stderr), "dry-run 不得声称卸载完成"
         assert tree(home) == before, "dry-run 不得改动磁盘（extra=%r）" % (extra,)
 
-    # Qoder 侧同一契约：dry-run 零写盘且不打印完成语
-    assert run(QODER_INSTALL, env).returncode == 0
-    qguard = seed_runtime(home, ".qoder")
-    before = tree(home)
-    r = run(QODER_INSTALL, env, "--uninstall", "--dry-run")
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "卸载完成" not in (r.stdout + r.stderr)
-    assert tree(home) == before
-    assert (qguard / "guard.key").exists()
+
+def test_install_dry_run_writes_nothing(sandbox):
+    """安装 dry-run 同一契约：零写盘、不打印完成语、收尾不崩溃。"""
+    env, home = sandbox
+    r = run(INSTALL, env, "--targets", "zcode", "--dry-run")
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert "执行失败" not in out, "安装 dry-run 不得以「执行失败」收尾：%s" % out[-800:]
+    assert "部署完成" not in out, "dry-run 不得声称部署完成"
+    assert "磁盘未改动" in out
+    assert not (home / ".zcode").exists() or tree(home / ".zcode") == [], (
+        "安装 dry-run 不得在沙箱 HOME 写任何文件")
 
 
 # ---------------------------------------------------------------------------
@@ -326,12 +256,6 @@ def test_help_texts_document_purge_and_retention(sandbox):
     out = run(INSTALL, env, "--help").stdout
     for token in ("--purge", "guard.key", "mode.default", "审计"):
         assert token in out, "install.js --help 缺 %s" % token
-
-    out = run(CC_INSTALL, env, "--help").stdout
-    assert "--uninstall" in out and "--purge" in out
-
-    out = run(QODER_INSTALL, env, "--help").stdout
-    assert "--uninstall" in out and "--purge" in out and "guard.key" in out
 
 
 def test_docs_describe_uninstall_matrix():

@@ -5,7 +5,7 @@
 
 ### System Overview
 
-ZCode Expert System v3.4.0 is an expert-routing system for ZCode, Claude Code, and Qoder Desktop. It ships the full persona prompts of specialists (installed per domain) from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
+ZCode Expert System v3.4.0 is an expert-routing system for ZCode. It ships the full persona prompts of specialists (installed per domain) from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
 
 | Axis | Question | Implementation |
 |---|---|---|
@@ -257,21 +257,18 @@ npm install -g zcode-expert-system
 zcode-expert-system install
 ```
 
-A multi-select menu appears:
+An install confirmation menu appears:
 
 ```text
 ZCode
-Claude Code
-Qoder
 ```
 
-Use `Space` to select one or more targets, then `Enter`. Non-interactive
-terminals default to ZCode + Claude Code; select Qoder in the menu.
+Use `Space` to select, then `Enter`. Non-interactive terminals default to ZCode.
 
 A second menu then lets you pick **which domains to install** (per-domain
 install, v3.4.0). The full registry ships all 32 categories; the menu
-pre-checks the domains already recorded in the per-host registry
-(`<hostHome>/expert-system/installed-domains.json`), so upgrades are
+pre-checks the domains already recorded in the installed-domains registry
+(`~/.zcode/expert-system/installed-domains.json`), so upgrades are
 incremental — add or remove domains without a silent full overwrite.
 `Space` toggles, `a` selects/clears all, `Enter` confirms (at least one
 domain required). A missing/corrupt registry is treated as "full install"
@@ -293,12 +290,6 @@ public CLI surface) drives scripted installs.
 > blocking, but do not enter the nine stages (readonly tasks go to the
 > analyst allow-list, never downgraded to general-purpose).
 
-> **Qoder international vs. Qoder CN.** The installer auto-detects `~/.qoder`
-> (international) and `~/.qoder-cn` (CN). `QODER_HOME` takes precedence when the
-> host injects it. If **both** directories exist and `QODER_HOME` is unset, the
-> installer prefers international `~/.qoder`; to target CN, set
-> `QODER_HOME=~/.qoder-cn` (install and uninstall both honor this).
-
 ```bash
 zcode-expert-system install      # interactive target selection
 zcode-expert-system uninstall    # interactive target selection
@@ -319,26 +310,19 @@ node bin/cli.js uninstall   # same as `npx . uninstall`
 ```
 
 > **Breaking change:** the CLI is now exactly two commands — `install` and
-> `uninstall`. The per-platform subcommands (`cc-install`, `cc-uninstall`,
-> `qoder-install`, `qoder-uninstall`, `qoder-status`, `version`, `help`) and the
-> `npm run cc:install` / `qoder:install` script aliases have been removed.
-> Platform selection happens inside the `install` / `uninstall` interactive menu.
+> `uninstall` — and targets the ZCode host only (Claude Code / Qoder support has been removed).
 
 Host deployment:
 
 | Host | What is installed |
 |---|---|
 | ZCode | plugin cache + skill (`~/.zcode/skills/zcode-expert-system`) + commands + hooks + domain-filtered agents (per installed domain) + plugin registration + icon marketplace |
-| Claude Code | local marketplace `zcode-local` → `claude plugin install` + domain-filtered agents (plugin root `agents/`) |
-| Qoder Desktop | user-level `~/.qoder/skills`, `~/.qoder/commands/wf`, `~/.qoder/agents`, merged `UserPromptSubmit` + `PreToolUse` hooks in `~/.qoder/settings.json` |
 
-Each host deployment carries the full runtime set — `scripts/workflow_check.py`
+The deployment carries the full runtime set — `scripts/workflow_check.py`
 (mechanical gate checker, including the dispatch-evidence gate),
 `config/categories.json` (32 category profiles with descriptions),
 `config/experts.json`, `config/workflow.json`, `templates/`, `references/`,
-`hooks/`, `SKILL.md` and the three root Python entry points. Claude Code
-additionally ships `context/` and `bin/`; Qoder additionally merges the
-`UserPromptSubmit` hook and the `PreToolUse` dispatch guard into `settings.json`.
+`hooks/`, `SKILL.md` and the three root Python entry points.
 
 Every installer **verifies the deployed copy** and exits non-zero if a runtime
 component is missing — a partial copy never reports success:
@@ -347,39 +331,22 @@ component is missing — a partial copy never reports success:
 ✅ ZCode 技能部署校验通过：workflow_check / categories(32 类) / templates / references 均在位
 ```
 
-> Claude Code registration requires the `claude` CLI. The installer builds a local
-> marketplace and runs `claude plugin marketplace add` / `claude plugin install`;
-> copying files without registration will not make the plugin appear in `/plugin`.
-> If the CLI is missing, files are copied to the legacy cache but a warning is printed —
-> that copy is **not** loaded by Claude Code. After a successful install, run
-> `/reload-plugins` or restart Claude Code.
-
 `--dry-run` runs the same source-tree preflight (missing `templates/`,
 `references/`, `scripts/workflow_check.py` or category descriptions fail with a
 non-zero exit) but only prints planned actions — it never claims an install
-completed. The Claude Code path also fails closed when the plugin is registered
-but absent from `settings.json.enabledPlugins`: you get a non-zero exit with the
-hint to enable it via `/plugin` (or `/reload-plugins`) instead of a success banner.
-The preflight also rejects `.claude-plugin/plugin.json` when it declares an
-`agents` field: Claude Code requires that field to be a single `.md` path, and a
-directory declaration makes the whole plugin fail to load; the domain-filtered
-agents are registered by convention-based scanning of `agents/`.
+completed.
 
 Restart the selected host after installation (the Agent list is loaded at session start).
 
-Then verify the guard on every host (same command shape; the **first line** is the verdict):
+Then verify the guard (the **first line** is the verdict):
 
 ```bash
 node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
-node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=claude-code
-node "<Qoder skill dir>/hooks/guard-dispatch.mjs" --doctor --host=qoder
 ```
 
 Only `MOUNTED=true` means the guard actually runs; `MOUNTED=false` is zero protection
-(the reason is in `MOUNTED_BASIS`, and each `MOUNTED[zcode|claude|qoder]` line reads only
-its own evidence). On ZCode you must additionally enable hooks in Settings → Plugins,
-grant trust to the plugin root, and restart the session; on Claude Code run
-`/reload-plugins` or restart; on Qoder restart or start a new task.
+(the reason is in `MOUNTED_BASIS`). You must additionally enable hooks in Settings → Plugins,
+grant trust to the plugin root, and restart the session.
 
 ### uninstall
 
@@ -387,37 +354,15 @@ grant trust to the plugin root, and restart the session; on Claude Code run
 zcode-expert-system uninstall
 ```
 
-The same multi-select menu appears:
+An uninstall confirmation menu appears:
 
 ```text
 ZCode
-Claude Code
-Qoder
 ```
 
-Detected hosts are pre-selected. Press `Enter` to remove the selected plugin
+Detected hosts are pre-selected. Press `Enter` to remove the plugin
 files, commands, Agents and Hook/registration entries.
 
-- **Claude Code**: unregisters the plugin, removes the `zcode-local` marketplace
-  registration and directory, then deletes this plugin's two cache
-  subdirectories (`cache/zcode-local/zcode-expert-system` and the legacy
-  `cache/claude-plugins-official/zcode-expert-system`). Other plugins' caches
-  are never touched. If the `claude` CLI is unavailable or the uninstall command
-  fails, the installer falls back to editing `installed_plugins.json`,
-  `settings.json.enabledPlugins` and `known_marketplaces.json` directly (this
-  plugin's keys only); if any registration entry survives, it exits non-zero and
-  does **not** claim completion.
-- **Qoder**: removes only files this plugin owns (deployment manifest, or the
-  `<!-- zcode-expert-system:qoder-adapter -->` ownership marker when the
-  manifest is lost). User commands/agents with the same name are preserved, and
-  only this plugin's `UserPromptSubmit` and `PreToolUse` guard entries are removed
-  from `~/.qoder/settings.json`. Skill directories are judged at **content
-  level** (baseline = the install source reproduced for that skill): notes you
-  added or in-place edits get the directory **renamed** to `.bak-<ts>` and the
-  path is printed; `--purge` is the only path that deletes it. Commands/agents
-  you edited (content differs from the install source) are archived to
-  `expert-system/backups/qoder-<kind>-<ts>/` before removal. Backups and the
-  runtime context store are kept by default; `--purge` deletes them.
 - **ZCode**: manifest-driven deletion only (never prefix sweeps), with the old
   skill directory backed up before overwrite. User data is judged at
   **content-level**: every file in a skill directory or backup is compared
@@ -439,14 +384,13 @@ files, commands, Agents and Hook/registration entries.
   pure plugin copies. `--purge` is the only path that removes those backups, the
   backup area and `~/.zcode/expert-system/context/`.
 
-In a non-interactive terminal the historical default remains Claude Code + ZCode.
+Non-interactive terminals default to ZCode.
 
-All three hosts share the same retention rules (the unified `install.js` entry;
-`--purge` is the only exception):
+Retention rules (the unified `install.js` entry; `--purge` is the only exception):
 
 | Item | Default uninstall | `--purge` |
 |---|---|---|
-| Plugin files / registration / hooks / marketplace dir | removed | removed |
+| Plugin files / registration / hooks | removed | removed |
 | `expert-system/guard/guard.key` | **kept** (reinstall keeps the key; existing anchors stay valid) | removed |
 | `expert-system/guard/mode.default` | **kept** (your manual mode choice survives reinstall) | removed |
 | `expert-system/guard/guard-audit.jsonl`, `audit-sidecar-*.jsonl` | **kept** (audit evidence) | removed |
@@ -454,25 +398,12 @@ All three hosts share the same retention rules (the unified `install.js` entry;
 | `expert-system/context/` runtime data | kept | removed |
 | Live skill dir `skills/zcode-expert-system` | removed when it is a pure plugin copy; holds your data (extra file / in-place edit) → renamed to `.bak-<ts>` and kept, path printed | removed |
 | Skill backups `skills/*.bak-*` | pure plugin copies removed; backups holding user data (extra file / changed content) kept and printed | all removed |
-| Commands and agents (`commands/**`, `agents/*.md`) | bytes compared with the install source before overwrite/delete; edited files move to `expert-system/backups/<host>-<kind>-<ts>/` and are printed, unchanged files produce no backup | backup area removed too |
-| **Qoder agent records** (`main.sqlite.agent_profiles`) | archived by exact display name on uninstall (`archived_at` + `enabled=0` + `revision+1`), so the UI list drops them; a consistent `VACUUM INTO` snapshot is written to `expert-system/backups/qoder-db-<ts>/` first and archived row IDs go to `qoder-agent-records.json`; **reinstall restores only those rows** (`archived_at=NULL`, `enabled=1`) | records stay archived; the DB snapshot is removed with the backup area, while the row-ID restore state is kept (reinstall still restores) |
-
-> Qoder's agent list reads database records, not `agents/*.md`; deleting only the
-> files leaves "deleted externally" ghosts in the UI. Record archiving runs
-> **before any file deletion**; a locked DB, schema mismatch, affected-row count
-> mismatch, or **zero matching rows** aborts the uninstall (`--skip-agent-records`
-> opts out explicitly). Only rows with `definition_source_kind='user'`, owner
-> `qoder`/`qoder-cn`, and an exactly matching name are touched. Reinstall restores
-> by the **row IDs** archived at uninstall, so experts you archived manually stay
-> archived. Restart Qoder after uninstall to refresh the list. Quit Qoder before
-> install/uninstall: a running Qoder may overwrite the DB, and detection aborts
-> the operation (`--skip-agent-records` bypasses the record layer).
+| Commands and agents (`commands/**`, `agents/*.md`) | bytes compared with the install source before overwrite/delete; edited files move to `expert-system/backups/zcode-<kind>-<ts>/` and are printed, unchanged files produce no backup | backup area removed too |
 
 ```bash
-node scripts/install.js --uninstall --zcode        # one host
-node scripts/install.js --uninstall --all          # all hosts
+node scripts/install.js --uninstall --zcode
 node scripts/install.js --uninstall --zcode --purge
-node scripts/install.js --uninstall --all --dry-run  # zero writes
+node scripts/install.js --uninstall --zcode --dry-run  # zero writes
 ```
 
 After uninstalling, verify: the **first line must be `MOUNTED=false`**, and
@@ -486,25 +417,13 @@ node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
 - `hooks_enabled_true_plugin_missing:<path>` — `hooks.enabled` is still true but
   the plugin is gone. Turn hooks off in Settings → Plugins, or reinstall; do not
   read this as "still protected".
-- `settings_registered_plugin_missing` (Claude / Qoder) — `settings.json` still
-  registers `guard-dispatch.mjs`, but the deployed guard file is gone (neither the
-  skills copy nor the plugin cache holds it). Registration is a *declaration*, not
-  proof it runs; reinstalling clears this basis.
-- `audit_stale_plugin_missing` (Claude / Qoder) — the audit log is retained by
-  design while the plugin files are deleted; this is the normal post-uninstall state.
 
 ### Guard key / mode retention scope
 
 The installer writes `guard.key` and `mode.default` into
-`<hostHome>/expert-system/guard/` once and **never overwrites them on reinstall**
+`~/.zcode/expert-system/guard/` once and **never overwrites them on reinstall**
 (so a regenerated key does not invalidate existing anchors, and your manual mode
-choice survives reinstalling). This holds for the **standard** install only
-(Claude Code via local marketplace registration, plus the ZCode/Qoder installers).
-
-The `ZES_CLAUDE_INSTALL=legacy` fallback, or a run without the `claude` CLI, only
-copies files into the old cache directory. In that case the legacy fallback install does not write guard.key/mode.default,
-so "reinstall keeps the key" has nothing to keep there — the guard key and mode
-must be placed manually.
+choice survives reinstalling).
 
 ## 📄 License
 

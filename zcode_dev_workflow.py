@@ -64,13 +64,13 @@ GUARD_SIG_VERSION_V3 = "v3"
 GUARD_DEGRADE_SCOPE_GP = "general-purpose"
 GUARD_KEY_ENV = "ZES_GUARD_KEY_FILE"
 GUARD_AGENT_PREFIX = "zcode-expert-system:"
-# 与守卫目录探测同序（M5 再统一 C7；此处只读不写）
-GUARD_KEY_HOSTS = (".zcode", ".claude", ".qoder", ".qoder-cn")
+# 与守卫目录探测同序（Node 侧 KEY_HOSTS 同源；此处只读不写）。v3.4.0 起仅适配 ZCode。
+GUARD_KEY_HOSTS = (".zcode",)
 GUARD_KEY_REL = ("expert-system", "guard", "guard.key")
 
 
 def guard_key_candidates():
-    """密钥候选路径：ZES_GUARD_KEY_FILE（测试注入）→ 四个宿主用户目录。"""
+    """密钥候选路径：ZES_GUARD_KEY_FILE（测试注入）→ ZCode 用户目录。"""
     out = []
     env = os.environ.get(GUARD_KEY_ENV)
     if env:
@@ -170,7 +170,7 @@ def guard_project_hash(path):
 
 
 def normalize_agent_name(value):
-    """派发名归一：去首尾空白 + 去 Claude 插件前缀（与 Node `normalizeAgent` 同规则）。"""
+    """派发名归一：去首尾空白 + 去插件前缀（与 Node `normalizeAgent` 同规则）。"""
     name = str(value or "").strip()
     if name.startswith(GUARD_AGENT_PREFIX):
         name = name[len(GUARD_AGENT_PREFIX):]
@@ -236,23 +236,14 @@ def _plan_id_for(plan):
 
 
 def _qualified_subagent_type(expert_name):
-    """按运行平台决定子代理派发名。
-
-    Claude Code 要求 <插件名>:<frontmatter.name> 的限定形式；
-    ZCode 使用中文裸名。用 CLAUDE_PLUGIN_ROOT 是否注入作判据。
+    """子代理派发名（仅 ZCode 宿主）：专家中文裸名。
 
     与 zcode_expert_system.py 的同名函数保持同构（两处各自独立定义，
-    测试互不依赖；改口径时须同步两处，tests/test_semantic_selection.py
-    的 test_qualified_subagent_type_by_platform 会锁住 zcode_expert_system
-    侧的行为）。
+    测试互不依赖；改口径时须同步两处）。
 
     expert_name 为 None/空（域路由降级）时原样返回，由调用方的降级分支
     处理（general-purpose 等内置类型不带插件前缀）。
     """
-    if not expert_name:
-        return expert_name
-    if os.environ.get("CLAUDE_PLUGIN_ROOT"):
-        return "zcode-expert-system:%s" % expert_name
     return expert_name
 
 
@@ -2395,10 +2386,9 @@ def _main(argv):
             print("环境无 node，无法运行守卫诊断（doctor 需要 node）", file=sys.stderr)
             return 2
         args = [node, hook, "--doctor"]
-        # 终审轮 11：混合宿主需要显式指定目标宿主。**白名单**匹配后再透传，
-        # 绝不把 argv 原样拼进命令（防 `--host=x; ...` 这类注入）。
+        # **白名单**匹配后再透传，绝不把 argv 原样拼进命令（防 `--host=x; ...` 这类注入）。
         for extra in argv[2:]:
-            if extra in ("--host=zcode", "--host=claude-code", "--host=qoder"):
+            if extra == "--host=zcode":
                 args.append(extra)
         proc = subprocess.run(args, env=os.environ.copy(),
                               stdin=subprocess.DEVNULL)

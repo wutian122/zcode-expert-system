@@ -15,13 +15,11 @@ MAX_RESULT_FILES = 200
 
 
 def _default_store_dir():
-    """按宿主隔离运行时上下文，避免三平台共用同一个 200 文件 LRU。
+    """运行时上下文目录（仅 ZCode 宿主）。
 
     优先级：
       1. ZCODE_EXPERT_CONTEXT_DIR（显式覆盖；测试与自定义部署使用）
-      2. Qoder Desktop：QODER_HOME/expert-system/context
-      3. Claude Code：~/.claude/expert-system/context
-      4. ZCode / 默认：~/.zcode/expert-system/context（保持历史行为）
+      2. ~/.zcode/expert-system/context
 
     仍然放在用户目录，避免写入可能只读的插件安装目录。
     """
@@ -29,18 +27,7 @@ def _default_store_dir():
     if override:
         return os.path.abspath(os.path.expanduser(override))
 
-    home = os.path.expanduser("~")
-    qoder_home = os.environ.get("QODER_HOME")
-    if qoder_home:
-        base = os.path.abspath(os.path.expanduser(qoder_home))
-    elif os.environ.get("CLAUDE_PLUGIN_ROOT"):
-        base = os.path.join(home, ".claude")
-    elif os.path.isdir(os.path.join(home, ".qoder-cn")):
-        # Qoder 国内版：宿主未必注入 QODER_HOME，按安装同款口径兜底探测
-        base = os.path.join(home, ".qoder-cn")
-    else:
-        base = os.path.join(home, ".zcode")
-    return os.path.join(base, "expert-system", "context")
+    return os.path.join(os.path.expanduser("~"), ".zcode", "expert-system", "context")
 
 
 def _sanitize_component(value):

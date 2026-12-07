@@ -44,8 +44,8 @@ S0 分诊（规模+域双轴） → S1 设计 →[老板批准]→ S2 规格 →
 | # | 读什么 | 为什么这个位置 |
 |---|---|---|
 | 1 | 项目 `AGENTS.md` + 本地偏离登记 | 偏离项改变后续一切解释 |
-| 2 | `python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/zcode-expert-system/scripts/openspec_engine.py" status --change <n>` | **唯一合法路径来源**，禁自己拼 |
-| 3 | `python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/zcode-expert-system/scripts/openspec_engine.py" instructions apply --change <n> --json` | 拿 contextFiles + progress + sourcePath |
+| 2 | `python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/openspec_engine.py" status --change <n>` | **唯一合法路径来源**，禁自己拼 |
+| 3 | `python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/openspec_engine.py" instructions apply --change <n> --json` | 拿 contextFiles + progress + sourcePath |
 | 4 | `tasks.md` | 只做勾选快照，**不作结论** |
 | 5 | `progress.md` **首行** | 归属确认；不同 → 不是你的账本，另建 |
 | 6 | `progress.md` 全文 | 阶段/任务表/Blockers/最后修复轮/全部 Ruling |

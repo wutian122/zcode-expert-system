@@ -83,6 +83,22 @@ def gp(cwd):
     return tool("Task", {"subagent_type": "general-purpose"}, cwd)
 
 
+def installed_home(root, *domains):
+    """构造「领域已安装」的沙箱 HOME（守卫白名单只认已安装领域）。
+
+    真实 `~/.zcode` 注册表可能被清空（domains: []），未装领域会在锚点
+    校验之前被前置 deny——锚点用例需要确定性的「已安装」环境。
+    """
+    home = Path(root) / "installed-home"
+    reg = home / ".zcode" / "expert-system" / "installed-domains.json"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text(json.dumps({
+        "version": "3.4.0", "host": "zcode",
+        "domains": list(domains), "updatedAt": "2026-12-04T00:00:00",
+    }), encoding="utf-8")
+    return home
+
+
 def write_ledger(root, scale_cn, plan_id=None, name="p"):
     d = Path(root) / ".superpowers" / "sdd" / name
     d.mkdir(parents=True, exist_ok=True)
@@ -471,8 +487,9 @@ def test_artifact_basis_requires_valid_signature(tmp_path, guard_key):
     data = anchor_scale(anchor)
     expert = data["subagent_type"]
     assert expert
+    home = installed_home(tmp_path, "backend-architecture")
     rc, decision, out = run_guard(tool("Task", {"subagent_type": expert}, tmp_path),
-                                  cwd=tmp_path, log_dir=tmp_path / "log")
+                                  cwd=tmp_path, log_dir=tmp_path / "log", home=home)
     assert rc == 0 and decision is None, out
     rec = audit_rows(tmp_path / "log")[-1]
     assert rec["basis"] == "artifact", rec
@@ -482,7 +499,7 @@ def test_artifact_basis_requires_valid_signature(tmp_path, guard_key):
               if k not in ("signature", "sig_version", "key_id", "issued_at", "nonce")}
     anchor.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
     rc2, decision2, out2 = run_guard(tool("Task", {"subagent_type": expert}, tmp_path),
-                                     cwd=tmp_path, log_dir=tmp_path / "log")
+                                     cwd=tmp_path, log_dir=tmp_path / "log", home=home)
     assert rc2 == 0 and decision2 is None, out2
     rec2 = audit_rows(tmp_path / "log")[-1]
     assert rec2["basis"] == "whitelist", rec2
@@ -636,9 +653,10 @@ def test_v1_signed_anchor_denies(tmp_path, guard_key):
 def test_artifact_requires_matching_agent(tmp_path, guard_key):
     """审计增强链：锚点 agent 与请求 agent 不符 → 不算「有 artifact」。"""
     make_anchor(tmp_path, "light", subagent="软件架构师")
+    home = installed_home(tmp_path, "backend-architecture", "engineering-quality")
     rc, decision, out = run_guard(
         tool("Task", {"subagent_type": "代码审查员"}, tmp_path),
-        cwd=tmp_path, log_dir=tmp_path / "log")
+        cwd=tmp_path, log_dir=tmp_path / "log", home=home)
     assert rc == 0 and decision is None, out
     rec = audit_rows(tmp_path / "log")[-1]
     assert rec["basis"] == "whitelist", rec
@@ -658,9 +676,10 @@ def test_empty_agent_anchor_matches_no_expert(tmp_path, guard_key):
     data["agent"] = ""
     wf.sign_anchor_payload(data, key)
     anchor.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    home = installed_home(tmp_path, "backend-architecture")
     rc, decision, out = run_guard(
         tool("Task", {"subagent_type": "软件架构师"}, tmp_path),
-        cwd=tmp_path, log_dir=tmp_path / "log")
+        cwd=tmp_path, log_dir=tmp_path / "log", home=home)
     assert rc == 0 and decision is None, out
     rec = audit_rows(tmp_path / "log")[-1]
     assert rec["basis"] == "whitelist", rec
@@ -700,12 +719,20 @@ def test_project_root_anchor_visible_to_its_descendant(tmp_path, guard_key):
 
 # --- ⑨ plan 输出 marker ↔ 守卫校验 / 模板（P2-5） ---------------------------
 
-def test_plan_marker_is_accepted_by_guard(tmp_path, guard_key):
+def test_plan_marker_is_accepted_by_guard(tmp_path, guard_key, monkeypatch):
     """plan 输出的 ledger.marker 抄进账本首 60 行 → 守卫按同一 plan_id 放行。
 
     锁「plan 产出」与「守卫校验」同一来源：任何一侧改格式（比如多一个空格、
     换成大写 hex）这条用例都会红。
     """
+    # 真实注册表可能被清空（domains: [] → 未装领域封顶 0.45 → 低置信只读
+    # 不产锚点）；给路由一个确定性的「已安装」HOME。load_installed_domains
+    # 带 lru_cache，改 HOME 后必须清缓存（否则命中会话早期的空集缓存）。
+    home = installed_home(tmp_path, "backend-architecture")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    from installed_domains import invalidate_installed_domains
+    invalidate_installed_domains()
     plan = wf.build_dispatch_plan("分析一下这个模块的架构", root=str(tmp_path))
     marker = plan["ledger"]["marker"]
     assert plan["domain"].get("dispatch_artifact"), plan["domain"]

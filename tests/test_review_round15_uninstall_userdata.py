@@ -42,7 +42,7 @@ pytestmark = pytest.mark.skipif(
 _REAL_DIRS = (".zcode", ".claude", ".qoder", ".qoder-cn")
 _LEAK_VARS = (
     "ZES_GUARD_HOST", "ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR",
-    "QODER_HOME", "QODER_PRODUCT_ID", "CLAUDE_PLUGIN_ROOT",
+    "CLAUDE_PLUGIN_ROOT",
     "CLAUDE_PROJECT_DIR", "ZCODE_PLUGIN_ROOT", "ZCODE_HOME",
     "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
     "ZES_GUARD_KEY_FILE",
@@ -80,7 +80,6 @@ def sandbox(tmp_path, monkeypatch):
     for key in _LEAK_VARS:
         monkeypatch.delenv(key, raising=False)
     env = dict(os.environ)
-    env["ZES_CLAUDE_INSTALL"] = "legacy"   # 不启动真实 claude CLI
 
     if Path(os.path.expanduser("~")).resolve() != home:
         pytest.skip("无法把 HOME 重定向到沙箱，整批跳过")

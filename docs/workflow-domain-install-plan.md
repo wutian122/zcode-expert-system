@@ -9,6 +9,10 @@
 > 内容作为任务依据；实施结果以代码与测试（`tests/test_installed_domains*.py`、
 > `tests/test_domain_not_installed.py`、`tests/test_workflow_applicable.py` 等）为准。
 >
+> **宿主范围注记（2026-12-04，v3.4.0 起）**：项目已收窄为**仅适配 ZCode**。本文中涉及 Claude Code /
+> Qoder 的任务、裁决（如 P4=A）与跨宿主清理，描述的是 v3.3.2 实施当时的范围；相应适配代码与部署入口
+> 其后已移除。正文保留原貌作为任务依据，现状以 `README_CN.md` 与源码为准。
+>
 > 阶段：S3 实施计划。本文件是 S3 阶段的**唯一新增交付物**，以规格 `docs/workflow-domain-install-spec.md`（下称「规格」）的章节编号为任务粒度来源，逐条落 Task。
 > 项目：`E:/zcode-expert-system - qcoder`（npm 包 `zcode-expert-system@3.3.1`，见 `package.json:3`）。
 > 硬约束：本阶段只允许新增本文件，不得修改任何现有文件；所有 file:line 引用均以当前仓库实测为准（S2 规格成文后未改动源码，行号一致）。

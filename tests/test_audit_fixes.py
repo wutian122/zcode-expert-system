@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """审计修复批次回归：上下文隔离、派发根目录、workspace 归属、Reviewer 异域、
-专家名称可见性、命令核对参数、Claude 部署组件。"""
+专家名称可见性、命令核对参数、安装器运行时组件校验。"""
 
 import importlib.util
 import json
@@ -26,22 +26,11 @@ def _load_context_manager():
     return mod
 
 
-def test_context_store_is_host_scoped(monkeypatch, tmp_path):
+def test_context_store_is_zcode_scoped(monkeypatch, tmp_path):
+    """运行时上下文目录只认 ZCode：别的宿主变量/目录存在也不得改变落点。"""
     cm = _load_context_manager()
     monkeypatch.delenv("ZCODE_EXPERT_CONTEXT_DIR", raising=False)
 
-    monkeypatch.setenv("QODER_HOME", str(tmp_path / ".qoder"))
-    assert cm._default_store_dir().replace("\\", "/").endswith(
-        ".qoder/expert-system/context")
-
-    monkeypatch.delenv("QODER_HOME", raising=False)
-    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(tmp_path / "plugin"))
-    assert cm._default_store_dir().replace("\\", "/").endswith(
-        ".claude/expert-system/context")
-
-    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
-    # 隔离 HOME：测试机真实存在 ~/.qoder-cn 时，兜底会命中它，故显式指向
-    # 一个不含 .qoder-cn 的临时家目录，验证「无 qoder 痕迹 → .zcode」。
     plain_home = tmp_path / "plain-home"
     plain_home.mkdir()
     monkeypatch.setenv("HOME", str(plain_home))
@@ -49,14 +38,24 @@ def test_context_store_is_host_scoped(monkeypatch, tmp_path):
     assert cm._default_store_dir().replace("\\", "/").endswith(
         ".zcode/expert-system/context")
 
-    # Qoder 国内版：无 QODER_HOME 但存在 ~/.qoder-cn → 兜底到 .qoder-cn。
+    # Qoder/Claude 的变量存在（ZCode 会话也可能注入 CLAUDE_*）→ 落点不变
+    monkeypatch.setenv("QODER_HOME", str(tmp_path / ".qoder"))
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(tmp_path / "plugin"))
+    assert cm._default_store_dir().replace("\\", "/").endswith(
+        ".zcode/expert-system/context")
+    monkeypatch.delenv("QODER_HOME", raising=False)
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
+
+    # 别的宿主家目录存在 → 落点仍不变
     cn_home = tmp_path / "cn-home"
     (cn_home / ".qoder-cn").mkdir(parents=True)
+    (cn_home / ".claude").mkdir()
     monkeypatch.setenv("HOME", str(cn_home))
     monkeypatch.setenv("USERPROFILE", str(cn_home))
     assert cm._default_store_dir().replace("\\", "/").endswith(
-        ".qoder-cn/expert-system/context")
+        ".zcode/expert-system/context")
 
+    # 显式覆盖最高优先
     override = tmp_path / "custom-context"
     monkeypatch.setenv("ZCODE_EXPERT_CONTEXT_DIR", str(override))
     assert cm._default_store_dir() == str(override.resolve())
@@ -306,36 +305,15 @@ def test_cli_exposes_only_install_and_uninstall():
         assert removed not in scripts, f"package.json 仍暴露已删除脚本：{removed}"
 
 
-def test_claude_deploy_includes_context_and_skill():
-    src = (ROOT / "scripts" / "install-claude-code.js").read_text(encoding="utf-8")
-    assert "'context'" in src
-    assert "'SKILL.md'" in src
-    legacy = (ROOT / "scripts" / "install.js").read_text(encoding="utf-8")
-    assert "'bin', 'context'" in legacy
-    assert "'SKILL.md', 'zcode_dev_workflow.py'" in legacy
+def test_installer_verifies_runtime_components():
+    """安装器必须校验 workflow_check / categories / templates / references。
 
-
-def test_installers_verify_runtime_components():
-    """三平台安装器都必须校验 workflow_check / categories / templates / references。
-
-    v3.2.5 缺口：安装器只查 agents 数量，`scripts/workflow_check.py` 或
-    `config/categories.json` 缺失时仍打印「部署完成」——插件装上了但 `/wf:*`
-    命令与类目画像不可用。这里锁定三处校验存在（行为由 tests/test_p5_* 与
-    tests/test_qoder_install.py 覆盖）。
+    v3.2.5 缺口：安装器只查 agents 数量，缺失上述组件时仍打印「部署完成」——
+    插件装上了但 `/wf:*` 命令与类目画像不可用。这里锁定校验存在
+    （行为由 tests/test_p5_* 与 v3.2.8 矩阵覆盖）。
     """
     zcode = (ROOT / "scripts" / "install.js").read_text(encoding="utf-8")
     for needle in ("scripts/workflow_check.py", "config/categories.json",
                    "'templates'", "'references'"):
         assert needle in zcode, "install.js 未校验运行时组件：%s" % needle
     assert "verifyDeployment" in zcode, "install.js 缺部署后校验调用"
-
-    claude = (ROOT / "scripts" / "install-claude-code.js").read_text(encoding="utf-8")
-    for needle in ("scripts/workflow_check.py", "config/categories.json",
-                   "'templates'", "'references'"):
-        assert needle in claude, "install-claude-code.js 未校验运行时组件：%s" % needle
-
-    qoder = (ROOT / "scripts" / "install-qoder.js").read_text(encoding="utf-8")
-    for needle in ("scripts/workflow_check.py", "config/categories.json",
-                   "'templates'", "'references'"):
-        assert needle in qoder, "install-qoder.js 未校验运行时组件：%s" % needle
-    assert "verifyDeployment" in qoder, "install-qoder.js 缺部署后校验调用"

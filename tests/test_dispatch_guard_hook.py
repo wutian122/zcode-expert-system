@@ -29,12 +29,13 @@ def isolate_host_config(tmp_path_factory, monkeypatch):
     """把宿主用户级配置隔离到临时 HOME（修复轮 16 · P3-1）。
 
     守卫的三态解析是「strictest 胜出」：除了 `ZES_GUARD_MODE`，还会读
-    `<hostHome>/expert-system/guard/mode.default`（installer_default）。开发机
-    真实 `~/.qoder-cn/.../mode.default=enforce` 时，所有 `ZES_GUARD_MODE=off`
-    的用例都被抬成 enforce 并写审计——本机 17 failed / 干净 HOME 97 passed。
+    `~/.zcode/expert-system/guard/mode.default`（installer_default）。开发机
+    真实 HOME 里若有 `mode.default=enforce`，所有 `ZES_GUARD_MODE=off` 的用例
+    都会被抬成 enforce 并写审计——本机 17 failed / 干净 HOME 97 passed。
 
-    这里把 HOME/USERPROFILE 指到临时目录，并清掉宿主注入的定位变量，
-    让本文件在任何机器上都读不到真实宿主配置。
+    这里把 HOME/USERPROFILE 指到临时目录，并清掉宿主注入的定位变量
+    （ZCode 会注入 CLAUDE_PROJECT_DIR 等兼容变量，一并清掉），让本文件在
+    任何机器上都读不到真实宿主配置。
     """
     home = tmp_path_factory.mktemp("guard-host-home")
     for key, value in (
@@ -45,7 +46,6 @@ def isolate_host_config(tmp_path_factory, monkeypatch):
     ):
         monkeypatch.setenv(key, value)
     for key in (
-        "QODER_HOME", "QODER_PRODUCT_ID",
         "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR",
         "ZCODE_PLUGIN_ROOT", "ZCODE_HOME",
         "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
@@ -375,24 +375,34 @@ def test_shadow_never_returns_deny(tmp_path):
         assert rc == 0 and decision is None, inp
 
 
-def test_qoder_cn_home_fallback_audits_under_qoder_cn(tmp_path):
-    """无 QODER_HOME 时，存在 ~/.qoder-cn 应判为 qoder，审计落该目录。"""
+def test_audit_goes_to_zcode_dir_without_signals(tmp_path):
+    """无任何宿主信号、无 ZES_GUARD_LOG_DIR 时，审计落 ~/.zcode/expert-system/guard。
+
+    hostIdentity 在判定不出宿主时把审计标签回落为 zcode；别的宿主家目录
+    存在也不得把审计引走。
+    """
     home = tmp_path / "home"
-    (home / ".qoder-cn").mkdir(parents=True)
+    (home / ".zcode").mkdir(parents=True)
+    (home / ".claude").mkdir()
+    (home / ".qoder").mkdir()
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Task",
                "tool_input": {"subagent_type": "幽灵专家"}, "cwd": str(tmp_path)}
     env = dict(os.environ)
-    for k in ("QODER_HOME", "CLAUDE_PLUGIN_ROOT", "ZES_GUARD_LOG_DIR"):
+    for k in ("CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "ZES_GUARD_LOG_DIR",
+              "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
+              "ZES_GUARD_HOST"):
         env.pop(k, None)
     env.update({"ZES_GUARD_MODE": "enforce", "HOME": str(home),
                 "USERPROFILE": str(home)})
     p = subprocess.run(["node", str(GUARD)], input=json.dumps(payload).encode(),
                        capture_output=True, cwd=str(tmp_path), env=env, timeout=60)
     assert p.returncode == 2
-    audit = home / ".qoder-cn" / "expert-system" / "guard" / "guard-audit.jsonl"
-    assert audit.is_file(), "审计未落到 ~/.qoder-cn"
+    audit = home / ".zcode" / "expert-system" / "guard" / "guard-audit.jsonl"
+    assert audit.is_file(), "审计未落到 ~/.zcode"
     rec = json.loads(audit.read_text(encoding="utf-8").splitlines()[-1])
-    assert rec["host"] == "qoder"
+    assert rec["host"] == "zcode"
+    assert not (home / ".claude" / "expert-system").exists(), "审计被引到 ~/.claude"
+    assert not (home / ".qoder" / "expert-system").exists(), "审计被引到 ~/.qoder"
 
 
 def test_audit_record_fields(tmp_path):
@@ -958,27 +968,24 @@ _DATA_EXPERT_GUARD = _expert_name("data-database")
 _FRONTEND_EXPERT_GUARD = _expert_name("frontend-client")
 
 
-def _write_registry_all_hosts(home, domains):
-    """为三宿主各写注册表（只装给定领域）。
+def _write_registry(home, domains):
+    """在沙箱 HOME 下写 ZCode 注册表（只装给定领域）。
 
-    guard 的 loadAllInstalledDomains 遍历 zcode/claude-code/qoder，任一
-    宿主注册表缺失 → 返回 null（全量兼容，不减）。必须三宿主都有注册表。
+    guard 的 loadAllInstalledDomains 只读 `~/.zcode/expert-system/installed-domains.json`；
+    注册表缺失 → 返回 null（全量兼容，不减）。必须先写注册表，白名单收窄才会生效。
     """
-    for host, base in (("zcode", home / ".zcode"),
-                       ("claude-code", home / ".claude"),
-                       ("qoder", home / ".qoder")):
-        d = base / "expert-system"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "installed-domains.json").write_text(
-            json.dumps({"version": "3.3.1", "host": host, "domains": list(domains),
-                        "updatedAt": "2026-12-02T10:00:00.000Z"}, ensure_ascii=False),
-            encoding="utf-8")
+    d = home / ".zcode" / "expert-system"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "installed-domains.json").write_text(
+        json.dumps({"version": "3.3.1", "host": "zcode", "domains": list(domains),
+                    "updatedAt": "2026-12-02T10:00:00.000Z"}, ensure_ascii=False),
+        encoding="utf-8")
 
 
 def test_uninstalled_expert_denies_domain_not_installed(isolate_host_config, tmp_path):
     """未装专家 deny + reason_code=domain_not_installed（M5）。"""
     home = isolate_host_config
-    _write_registry_all_hosts(home, ["frontend-client"])  # data-database 未装
+    _write_registry(home, ["frontend-client"])  # data-database 未装
     log_dir = tmp_path / "log"
     rc, decision, out = run_guard(
         tool("Task", {"subagent_type": _DATA_EXPERT_GUARD}, tmp_path),
@@ -992,7 +999,7 @@ def test_uninstalled_expert_denies_domain_not_installed(isolate_host_config, tmp
 def test_installed_expert_allows(isolate_host_config, tmp_path):
     """已装专家 allow（回归，防收窄过度）。"""
     home = isolate_host_config
-    _write_registry_all_hosts(home, ["frontend-client"])  # frontend-client 已装
+    _write_registry(home, ["frontend-client"])  # frontend-client 已装
     log_dir = tmp_path / "log"
     rc, decision, out = run_guard(
         tool("Task", {"subagent_type": _FRONTEND_EXPERT_GUARD}, tmp_path),

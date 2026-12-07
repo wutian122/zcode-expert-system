@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ZCode Expert System v3.2 - NPM 一键部署脚本
+ * ZCode Expert System - NPM 一键部署脚本（仅 ZCode 宿主）
  *
  * 固化手工验证过的完整部署流程（6 步）：
  *   1. 插件缓存目录：~/.zcode/cli/plugins/cache/zcode-plugins-official/<name>/<version>/
@@ -39,7 +39,7 @@
  *   node scripts/install.js --dry-run    只打印计划，零写入
  *   node scripts/install.js --uninstall  卸载（默认保留 guard.key / mode.default 与审计日志）
  *   node scripts/install.js --uninstall --dry-run  只打印卸载计划
- *   node scripts/install.js --uninstall --zcode|--claude-code|--qoder|--all [--purge]
+ *   node scripts/install.js --uninstall --zcode|--all [--purge]
  *        --purge 连密钥、模式默认值、审计日志、context 运行时数据一并清除
  */
 
@@ -84,13 +84,8 @@ const DRY_RUN = process.argv.includes('--dry-run');
 // 不加此标志时保留上述守卫与运行时数据（重装不换密钥、存量锚点不失效）。
 const PURGE = process.argv.includes('--purge');
 
-// Qoder 记录层应急旁路：透传给 install-qoder.js（安装/卸载一致）。
-const SKIP_AGENT_RECORDS = process.argv.includes('--skip-agent-records');
-
-// P4 逃生开关（T-2.6）：默认技能目录不嵌 agents/ 子树副本（Qoder CN 0.6.1
-// 实测安全）。仅当 Qoder 真机回归异常、确认依赖技能目录内 agents/ 副本时，
-// 显式加 --keep-skill-agents 恢复嵌入。默认跳过。
-const KEEP_SKILL_AGENTS = process.argv.includes('--keep-skill-agents');
+// 子代理部署在插件缓存 agents/（步骤 1g）与用户级 agents/（步骤 3），技能镜像
+// 不嵌 agents/ 副本。
 
 /** 执行一个破坏性动作；dry-run 时只打印不执行。 */
 function act(label, fn) {
@@ -263,7 +258,7 @@ function agentFileDomain(file) {
 }
 
 /**
- * 写已安装领域注册表 <hostHome>/expert-system/installed-domains.json（T-2.7 双清单）。
+ * 写已安装领域注册表 ~/.zcode/expert-system/installed-domains.json（T-2.7 双清单）。
  * 原子写（tmp + rename）；格式与 installed-domains.js / installed_domains.py 同源：
  *   { version, host, domains, updatedAt }
  * dry-run 下只打印不写。
@@ -462,7 +457,10 @@ function buildPluginManifest(version) {
     skills: 'skills',
     commands: 'commands',
     agents: 'agents',
-    hooks: 'hooks/hooks.json',
+    // 不要在清单里声明 hooks：ZCode 会自动发现 <pluginRoot>/hooks/hooks.json，
+    // 清单再显式声明一次等于同一文件登记两遍，插件页报
+    // "Duplicate plugin hooks file ignored: hooks/hooks.json"（两遍）。
+    // hooks.json 只放插件根 hooks/ 即可被自动加载。
     keywords: ['expert-system', 'routing', 'agents', 'workflow', 'openspec', 'superpowers', 'tdd', 'zcode'],
   };
 }
@@ -522,8 +520,7 @@ function injectIconMarketplace(zcodeDir) {
   const manifestSrc = path.join(PROJECT_ROOT, '.claude-plugin', 'marketplace.json');
   if (!fs.existsSync(manifestSrc)) {
     // 注意：这里**故意**保持告警+return——图标注入是装饰层（损失只是图标
-    // 不显示），而 deployClaudeCode 的 manifest 缺失是部署链断裂，必须 exit 1。
-    // 两者语义不同，勿统一。test_p12 只守 deployClaudeCode 那一处。
+    // 不显示），不影响 installed_plugins.json 注册与组件加载，不中断安装。
     log(`⚠️  缺 ${manifestSrc}，跳过图标 marketplace 注入（图标将不显示）`);
     return;
   }
@@ -679,7 +676,6 @@ const RUNTIME_COMPONENTS = [
   'references',
   'agents',
   'commands',
-  'hooks',
   'SKILL.md',
   'zcode_dev_workflow.py',
   'zcode_expert_system.py',
@@ -725,11 +721,8 @@ function checkCategoriesProfile(root) {
  */
 function verifyDeployment(root, label, domains = null) {
   if (DRY_RUN) return;
-  // T-2.6（P4）：默认技能目录不嵌 agents/ 副本，故不校验 agents 组件；
-  // 仅 --keep-skill-agents 启用嵌入时才校验。
-  const components = KEEP_SKILL_AGENTS
-    ? RUNTIME_COMPONENTS
-    : RUNTIME_COMPONENTS.filter((rel) => rel !== 'agents');
+  // 技能镜像不嵌 agents/ 副本，故不校验技能镜像内的 agents 组件。
+  const components = RUNTIME_COMPONENTS.filter((rel) => rel !== 'agents');
   const problems = components
     .filter((rel) => !fs.existsSync(path.join(root, rel)))
     .map((rel) => `缺 ${rel}`);
@@ -1163,7 +1156,7 @@ function writeAgentFile(dest, rendered, opts = {}) {
   // 技能目录有 backupDir，这里对齐「覆盖前备份」契约，并更进一步：
   // 内容未变化时整段跳过（幂等重装不产生 .bak 垃圾）。
   // 修复轮 16 · P2-3：改为「内容比对 + 归档到 backups/zcode-agents-<ts>/」，
-  // 与卸载侧、Qoder 侧同一口径；历史 .bak-* 侧车按内容级判定清理。
+  // 与卸载侧同一口径；历史 .bak-* 侧车按内容级判定清理。
   const base = path.basename(dest);
   if (opts.agentsDir) cleanupAgentSidecars(opts.agentsDir, base);
   if (fs.existsSync(dest)) {
@@ -1182,223 +1175,18 @@ function writeAgentFile(dest, rendered, opts = {}) {
   fs.writeFileSync(dest, rendered, 'utf8');
 }
 
-/** Claude Code CLI 是否可用（Windows 下经 cmd.exe 解析 .cmd shim）。 */
-function claudeCliAvailable() {
-  const res = process.platform === 'win32'
-    ? spawnSync('cmd.exe', ['/c', 'claude', '--version'], { stdio: 'ignore' })
-    : spawnSync('claude', ['--version'], { stdio: 'ignore' });
-  return res.status === 0;
-}
-
-/**
- * 部署 Claude Code 插件。
- *
- * 正常路径：委托 install-claude-code.js，构建本地 marketplace → 官方 CLI
- * 注册并安装 → 验证。**只复制文件不注册，Claude Code 的 /plugin 看不到插件**
- * （v3.2.2 事故根因）。
- *
- * 降级路径：未检测到 Claude CLI 或显式 ZES_CLAUDE_INSTALL=legacy 时，仅复制
- * 到旧缓存目录并明确告警——文件在磁盘上，但不会被 /plugin 加载。
- */
-function deployClaudeCode(homeDir, version, domains, selectedFiles) {
-  const claudePluginRoot = path.join(
-    homeDir, '.claude', 'plugins', 'cache', 'claude-plugins-official', PLUGIN_NAME, version
-  );
-
-  if (DRY_RUN) {
-    log('  [dry-run] 将构建本地 marketplace（zcode-local）并通过 claude CLI 注册安装');
-    return;
-  }
-
-  // I2（2026-11-23）：先校验、后动手——manifestSrc 缺失时直接返回，
-  // 不得先 rmSync 用户已有的 Claude Code 插件缓存（旧实现先删后验，
-  // manifest 缺失时用户得到「旧的已删、新的没装」）。
-  // 2026-11-24 修正：缺失属源树完整性问题（npm 包 files 白名单漏了
-  // .claude-plugin/ 导致），必须**报错退出 rc=1**，不得静默跳过后还
-  // 打印「部署完成」误导用户——npm 3.2.2 的「装上了但 /plugin 没有」
-  // 事故即由此出。
-  const manifestSrc = path.join(PROJECT_ROOT, '.claude-plugin', 'plugin.json');
-  if (!fs.existsSync(manifestSrc)) {
-    log('❌ Claude Code 部署失败：源树缺少 .claude-plugin/plugin.json');
-    log('   这是源树完整性问题（npm 包 files 白名单应含 .claude-plugin/）。');
-    log('   ZCode 侧已部署；Claude Code 侧未部署，请修复源树后重装。');
-    process.exit(1);
-  }
-
-  const mode = process.env.ZES_CLAUDE_INSTALL || 'marketplace';
-  if (mode !== 'legacy' && claudeCliAvailable()) {
-    log('开始注册 Claude Code 插件（本地 marketplace）...');
-    const args = [
-      path.join(__dirname, 'install-claude-code.js'),
-      '--targets', 'claude-code', '--force',
-    ];
-    // T-2.5（§2.4.3）：透传 --domains，使 marketplace 侧 agents 同步按领域过滤。
-    if (domains !== null && domains !== undefined) {
-      args.push('--domains', domains.join(','));
-    }
-    const res = spawnSync(process.execPath, args, {
-      stdio: 'inherit',
-      cwd: PROJECT_ROOT,
-      env: process.env,
-    });
-    if (res.status !== 0) {
-      log('❌ Claude Code 插件注册失败');
-      log('   文件可能已构建，但未出现在 /plugin 中；请检查上方错误后重试。');
-      process.exit(1);
-    }
-    return;
-  }
-
-  if (mode !== 'legacy') {
-    log('⚠️  未检测到 Claude Code CLI（claude）：无法注册插件。');
-    log('   将仅复制文件到旧缓存目录——/plugin 不会加载它。');
-    log('   安装 Claude Code CLI 后请重新运行 zcode-expert-system install。');
-  }
-
-  if (fs.existsSync(claudePluginRoot)) {
-    fs.rmSync(claudePluginRoot, { recursive: true, force: true });
-  }
-  fs.mkdirSync(claudePluginRoot, { recursive: true });
-
-  // 1. 插件清单
-  const manifestDest = path.join(claudePluginRoot, '.claude-plugin', 'plugin.json');
-  fs.mkdirSync(path.dirname(manifestDest), { recursive: true });
-  fs.copyFileSync(manifestSrc, manifestDest);
-
-  // 2. 子代理（Claude Code 要求放在插件内）
-  // T-2.5（§2.4.3）：逐文件复制 selectedAgentFiles（未选领域不写入）。
-  {
-    const agentsSrc = path.join(PROJECT_ROOT, 'agents');
-    const claudeAgentsDest = path.join(claudePluginRoot, 'agents');
-    fs.mkdirSync(claudeAgentsDest, { recursive: true });
-    for (const file of fs.readdirSync(agentsSrc)) {
-      if (!file.endsWith('.md')) continue;
-      if (selectedFiles && !selectedFiles.has(file)) continue;
-      fs.copyFileSync(path.join(agentsSrc, file),
-                      path.join(claudeAgentsDest, file));
-    }
-  }
-
-  // 3. 命令
-  const commandsSrc = path.join(PROJECT_ROOT, 'commands');
-  if (fs.existsSync(commandsSrc)) {
-    copyDir(commandsSrc, path.join(claudePluginRoot, 'commands'));
-  }
-
-  // 4. 技能（源码仓库可能没有，靠自动发现；有则带上）
-  const skillsSrc = path.join(PROJECT_ROOT, 'skills');
-  if (fs.existsSync(skillsSrc)) {
-    copyDir(skillsSrc, path.join(claudePluginRoot, 'skills'));
-  }
-
-  // 5. hooks —— **不复制 hooks.json**：那是 ZCode 格式（type: process），
-  //    Claude Code 会自动扫描 hooks/ 下的 json 并对未知 hook type 报 warning。
-  //    虽然只是忽略、不影响功能，但噪音会让用户以为装错了。
-  const hooksSrc = path.join(PROJECT_ROOT, 'hooks');
-  if (fs.existsSync(hooksSrc)) {
-    const hooksDest = path.join(claudePluginRoot, 'hooks');
-    fs.mkdirSync(hooksDest, { recursive: true });
-    for (const file of fs.readdirSync(hooksSrc)) {
-      // ZCode / Qoder 专用配置：Claude Code 扫描非本宿主格式会报 warning
-      if (file === 'hooks.json' || file === 'qoder-hooks.json') continue;
-      const src = path.join(hooksSrc, file);
-      if (fs.statSync(src).isFile()) {
-        fs.copyFileSync(src, path.join(hooksDest, file));
-      }
-    }
-  }
-
-  // 6. 运行时依赖
-  for (const dir of ['scripts', 'config', 'references', 'templates', 'bin', 'context']) {
-    const src = path.join(PROJECT_ROOT, dir);
-    if (fs.existsSync(src)) {
-      copyDir(src, path.join(claudePluginRoot, dir));
-    }
-  }
-
-  // 6b. 主脚本（仓库根的三个 .py）：zcode_dev_workflow.py 与
-  //    zcode_expert_system.py 是命令直接引用的路由/分诊引擎，
-  //    skill_entry.py 是技能入口。它们不在任何子目录里，
-  //    ZCode 侧靠 skills/<name>/ 整树复制带上，Claude Code 侧须显式复制。
-  for (const f of ['SKILL.md', 'zcode_dev_workflow.py', 'zcode_expert_system.py', 'skill_entry.py']) {
-    const src = path.join(PROJECT_ROOT, f);
-    if (fs.existsSync(src)) {
-      fs.copyFileSync(src, path.join(claudePluginRoot, f));
-    }
-  }
-
-  // 7. 命令路径对齐（布局契约）：
-  //   commands/wf/*.md 里的脚本引用统一写成
-  //   ${ZCODE_PLUGIN_ROOT}/skills/zcode-expert-system/scripts/xxx.py，
-  //   这是 **ZCode 部署布局**（技能本体在 skills/<name>/ 子目录里）。
-  //   Claude Code 部署是扁平的（脚本在插件根 scripts/、主脚本在根），
-  //   直接跑 /wf:* 命令会因路径不存在而全部失败。
-  //
-  //   对齐方式：把插件根本体复制一份到 skills/zcode-expert-system/，
-  //   让命令里的相对路径在两个布局下都成立。代价是一份冗余拷贝
-  //   （~几 MB，Claude Code 插件无分发约束，可接受）。
-  //   必须在步骤 6/6b 之后执行——镜像源是插件根，此时根内容才完整。
-  //   skip 掉 skills/ 自身，防止无限递归。
-  const skillMirror = path.join(claudePluginRoot, 'skills', SKILL_NAME);
-  if (fs.existsSync(skillMirror)) {
-    fs.rmSync(skillMirror, { recursive: true, force: true });
-  }
-  copyDir(claudePluginRoot, skillMirror, { skip: ['skills'] });
-
-  log(`✅ Claude Code 插件已部署: ${claudePluginRoot}`);
-
-  // 部署后校验：agent 数量必须 === 本次 selectedAgentFiles.size
-  // （T-2.5 §2.4.3：363 硬编码改为按领域过滤后的目标数）。
-  const agentDir = path.join(claudePluginRoot, 'agents');
-  const agentFiles = fs.existsSync(agentDir)
-    ? fs.readdirSync(agentDir).filter((f) => f.endsWith('.md')).length
-    : 0;
-  // 全量（domains=null）时目标数 = categories.json 键数 + experts.json 实际专家数，
-  // 运行时动态计数，禁止硬编码 363。
-  const expectAgents = selectedFiles
-    ? selectedFiles.size
-    : Object.keys(CATEGORIES).length + Object.keys(EXPERT_CATEGORY).length;
-  if (agentFiles !== expectAgents) {
-    log(`❌ Claude Code 部署失败：agents/ 只有 ${agentFiles} 个文件，应为 ${expectAgents}`);
-    process.exit(1);
-  }
-  log(`✅ Claude Code 部署校验通过：${agentFiles} 个 agent`);
-}
-
 /**
  * 目标探测：返回本机各平台的安装情况，用于菜单里标注。
  *
  * 只返回「是否检测到该平台目录」，不做任何写入。
  */
 function detectTargets(homeDir) {
-  const stdQoder = path.join(homeDir, '.qoder');
-  const cnQoder = path.join(homeDir, '.qoder-cn');
-  const qoderDir = fs.existsSync(stdQoder)
-    ? stdQoder : (fs.existsSync(cnQoder) ? cnQoder : stdQoder);
   return [
     {
       id: 'zcode',
       label: 'ZCode',
       hint: '~/.zcode',
       detected: fs.existsSync(path.join(homeDir, '.zcode')),
-    },
-    {
-      id: 'claude-code',
-      label: 'Claude Code',
-      hint: '~/.claude',
-      detected: fs.existsSync(path.join(homeDir, '.claude')),
-    },
-    {
-      id: 'qoder',
-      label: 'Qoder',
-      // 如实显示本机实际目录（Qoder 国际版 ~/.qoder / 国内版 ~/.qoder-cn）
-      hint: qoderDir === cnQoder ? '~/.qoder-cn'
-        : (qoderDir === stdQoder && fs.existsSync(stdQoder) ? '~/.qoder' : '~/.qoder | ~/.qoder-cn'),
-      detected: fs.existsSync(stdQoder) || fs.existsSync(cnQoder),
-      // 非交互终端（CI/管道）保持历史行为：只装 ZCode + Claude Code。
-      // Qoder 必须在交互菜单中显式勾选（内部委托时用 --targets 传参，
-      // 该参数不对外文档化）。
-      defaultChecked: false,
     },
   ];
 }
@@ -1414,7 +1202,7 @@ function selectTargets(options, opts = {}) {
   const noun = opts.noun || '安装目标';
   const nonInteractiveDefault = opts.nonInteractiveDefault
     || options.filter((o) => o.defaultChecked !== false).map((o) => o.id);
-  const nonInteractiveText = opts.nonInteractiveText || 'ZCode + Claude Code';
+  const nonInteractiveText = opts.nonInteractiveText || 'ZCode';
 
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     log(`（非交互终端，默认选择 ${nonInteractiveText}）`);
@@ -1422,13 +1210,8 @@ function selectTargets(options, opts = {}) {
   }
 
   return new Promise((resolve) => {
-    // 安装时 Qoder 的 defaultChecked:false 要求显式选择；
-    // 卸载时 opts.precheckAllDetected=true 让已检测到的目标默认勾选。
-    const checked = options.map((o) => (
-      opts.precheckAllDetected
-        ? o.detected
-        : (o.defaultChecked !== false && o.detected)
-    ));
+    // 检测到的目标默认勾选（安装与卸载同口径）。
+    const checked = options.map((o) => o.detected);
     let cursor = 0;
     let rendered = false;
 
@@ -1667,53 +1450,11 @@ async function selectUninstallDomains() {
 }
 
 /**
- * 部署 Qoder 用户级组件（独立脚本，避免与 ZCode/Claude 分支互相影响）。
- * 必须继承 process.env，让 QODER_HOME 在 Qoder Desktop 会话中生效。
- */
-function deployQoder(domains) {
-  const args = [path.join(__dirname, 'install-qoder.js')];
-  if (DRY_RUN) args.push('--dry-run');
-  if (SKIP_AGENT_RECORDS) args.push('--skip-agent-records');
-  // T-2.6：透传 --domains，使 Qoder 侧 agents/sqlite 按领域过滤。
-  if (domains !== null && domains !== undefined) {
-    args.push('--domains', domains.join(','));
-  }
-  // P4 逃生开关：默认技能目录不嵌 agents/ 副本；--keep-skill-agents 时透传。
-  if (KEEP_SKILL_AGENTS) args.push('--keep-skill-agents');
-  log('开始部署 Qoder 侧（用户级 Skill / Commands / Agents / Hook）...');
-  const res = spawnSync(process.execPath, args, {
-    stdio: 'inherit',
-    cwd: PROJECT_ROOT,
-    env: process.env,
-  });
-  if (res.status !== 0) {
-    // Qoder 是新增目标，失败不得阻断同批次 ZCode/Claude 部署。
-    log('❌ Qoder 部署失败（继续部署其他已选目标）');
-    return false;
-  }
-  return true;
-}
-
-/**
- * Claude Code 侧守卫的 doctor 路径：优先 marketplace 部署副本，回退旧缓存副本。
- * 安装完成提示必须给出可复制的 `--doctor --host=claude-code` 自检命令。
- */
-function claudeGuardCommand(homeDir, version) {
-  const candidates = [
-    path.join(homeDir, '.claude', 'plugins', 'marketplaces', 'zcode-local',
-      PLUGIN_NAME, 'hooks', 'guard-dispatch.mjs'),
-    path.join(homeDir, '.claude', 'plugins', 'cache', 'claude-plugins-official',
-      PLUGIN_NAME, version, 'hooks', 'guard-dispatch.mjs'),
-  ];
-  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
-}
-
-/**
  * ZCode 手动挂载指引（D6=(a)，plan v2 §7.2）：插件侧**不写**用户级 settings
  * ——「ZCode 读用户级 hooks 配置」是未验证假设，把未验证假设塞进安装器就是
  * 又造一个「看起来装了其实没装」。所以把可验证的三步交给老板，并给出
- * 一条只读自检命令。**首行**必须是 MOUNTED 提示（`--host=zcode` 显式指定宿主，
- * 避免混装机器上被别的宿主证据串味）：这是唯一能区分真防护与错觉的判据。
+ * 一条只读自检命令。**首行**必须是 MOUNTED 提示（`--host=zcode` 显式指定宿主）：
+ * 这是唯一能区分真防护与错觉的判据。
  */
 function printZcodeMountGuide(pluginRoot) {
   log('');
@@ -1722,14 +1463,14 @@ function printZcodeMountGuide(pluginRoot) {
   log(`  2. 对插件根授予信任（trust grant）：${pluginRoot}`);
   log('  3. 重启 ZCode 会话（hooks 仅在会话启动时加载，热更新不生效）');
   log(`  核对：node "${path.join(pluginRoot, 'hooks', 'guard-dispatch.mjs')}" --doctor --host=zcode`);
-  log('  → 该命令首行应为 MOUNTED=true（另有 MOUNTED[zcode|claude|qoder] 逐宿主行）；');
+  log('  → 该命令首行应为 MOUNTED=true；');
   log('    若 MOUNTED=false，ZCode 侧守卫当前零防护');
 }
 
 /**
  * 部署插件。
  *
- * @param {string[]} targets 要部署的目标，取值 'zcode' / 'claude-code' / 'qoder'。
+ * @param {string[]} targets 要部署的目标，取值 'zcode'。
  *                           为空数组时表示「只跑预检与提示，不部署」。
  * @param {string[]|null} domains 要部署的领域 slug 列表（T-2.3）。
  *                           非 null 时直接使用（--domains 显式指定）；
@@ -1737,10 +1478,8 @@ function printZcodeMountGuide(pluginRoot) {
  *                           本波（T-2.1/T-2.2/T-2.3）仅接收并透传，
  *                           按领域过滤 agent 由 T-2.4/T-2.5/T-2.6 落地。
  */
-function install(targets = ['zcode', 'claude-code'], domains = null) {
+function install(targets = ['zcode'], domains = null) {
   const wantZcode = targets.includes('zcode');
-  const wantClaude = targets.includes('claude-code');
-  const wantQoder = targets.includes('qoder');
   const homeDir = os.homedir();
   const zcodeDir = path.join(homeDir, '.zcode');
 
@@ -1764,41 +1503,11 @@ function install(targets = ['zcode', 'claude-code'], domains = null) {
   log(`目标 HOME: ${homeDir}${DRY_RUN ? '   [dry-run：不改动磁盘]' : ''}`);
   log(`部署目标: ${targets.join(' + ') || '（无）'}`);
 
-  // ---------- 0a. Claude Code 部署（独立于 ZCode，不影响 ZCode 行为） ----------
-  // 走本地 marketplace + 官方 CLI 注册，/plugin 才能看到插件；
-  // 仅复制到旧缓存目录是无效部署（v3.2.2 事故根因）。
-  if (wantClaude) {
-    deployClaudeCode(homeDir, version, domains, selectedFiles);
-  } else {
-    log('⏭️  跳过 Claude Code 部署（未选择）');
-  }
-
-  // ---------- 0b. Qoder 部署（独立用户级目录，不影响 ZCode/Claude） ----------
-  let qoderFailed = false;
-  if (wantQoder) {
-    qoderFailed = !deployQoder(domains);
-  } else {
-    log('⏭️  跳过 Qoder 部署（未选择）');
-  }
-
   if (!wantZcode) {
     log('');
-    log(qoderFailed ? '⚠️  部署完成，但 Qoder 失败' : '🎉 部署完成！');
+    log('🎉 部署完成！');
     log('');
     log('验证方式：');
-    if (wantClaude) {
-      log('  Claude Code: 执行 /plugin，应出现 zcode-expert-system');
-      log('  派发专家：zcode-expert-system:<专家中文名>');
-      log(`  守卫自检：node "${claudeGuardCommand(homeDir, version)}" --doctor --host=claude-code`);
-      log('  → 首行是 MOUNTED（false 即当前零防护，理由见 MOUNTED_BASIS）');
-    }
-    if (wantQoder && !qoderFailed) {
-      log('  Qoder: 重启或新建任务，输入 /wf:triage 验证命令');
-      log('  派发专家：直接使用中文专家名');
-      log('  守卫自检：node "<Qoder 技能目录>/hooks/guard-dispatch.mjs" --doctor --host=qoder');
-      log('  → 首行是 MOUNTED（false 即当前零防护，理由见 MOUNTED_BASIS）');
-    }
-    if (qoderFailed) process.exitCode = 1;
     return;
   }
 
@@ -1826,9 +1535,10 @@ function install(targets = ['zcode', 'claude-code'], domains = null) {
   // 1b. 技能本体 -> <pluginRoot>/skills/<skill>/
   const skillDest = path.join(pluginRoot, 'skills', SKILL_NAME);
   if (!DRY_RUN) copyDir(PROJECT_ROOT, skillDest, {
-    // P4（T-2.6）：默认不嵌 skills/<name>/agents 子树副本。仅
-    // --keep-skill-agents 显式启用时恢复嵌入。
-    skip: KEEP_SKILL_AGENTS ? undefined : ['agents'],
+    // 子代理部署在 <pluginRoot>/agents/（步骤 1g）与用户级 agents/（步骤 3），
+    // 技能镜像不嵌 agents/ 副本；hooks 只放插件根 hooks/（步骤 1e），技能镜像
+    // 内再放一份会被 ZCode 判成重复 hooks 文件。
+    skip: ['agents', 'hooks'],
   });
 
   // 1g. 子代理 -> <pluginRoot>/agents/
@@ -1837,7 +1547,7 @@ function install(targets = ['zcode', 'claude-code'], domains = null) {
   // 插件前缀子代理（zcode-expert-system:XXX）只从这里加载。
   // 另从 ~/.zcode/agents/ 加载用户级裸名子代理（见步骤 3）——两侧都写。
   //
-  // **数量校验**（与 Claude Code 分支同口径）：copyFileSync 在磁盘满/权限
+  // **数量校验**：copyFileSync 在磁盘满/权限
   // 不足时静默失败，会产出空或半量缓存且无人知晓。这里复制后回读计数，
   // 与源文件数不符即 exit(1)，拒绝留下半毁产物。
   {
@@ -1938,15 +1648,26 @@ function install(targets = ['zcode', 'claude-code'], domains = null) {
   }
 
   // 1e. 插件级 hooks -> <pluginRoot>/hooks/
+  //
+  // 只复制 hooks.json（ZCode 唯一识别的 hooks 配置文件）。claude-hooks.json /
+  // qoder-hooks.json 是已移除宿主（Claude Code / Qoder）的废弃标记，留在 hooks/
+  // 目录会被 ZCode 当成同一插件的重复 hooks 文件扫描，触发
+  // "Duplicate plugin hooks file ignored: hooks/hooks.json" 告警（每废弃文件一条）。
   const hooksSrc = path.join(PROJECT_ROOT, 'hooks');
   if (!DRY_RUN && fs.existsSync(hooksSrc)) {
     const hooksDest = path.join(pluginRoot, 'hooks');
     fs.mkdirSync(hooksDest, { recursive: true });
     for (const file of fs.readdirSync(hooksSrc)) {
+      if (file !== 'hooks.json') continue; // 只认 ZCode hooks 配置，废弃宿主文件不部署
       const src = path.join(hooksSrc, file);
       if (fs.statSync(src).isFile()) {
         fs.copyFileSync(src, path.join(hooksDest, file));
       }
+    }
+    // 清理历史残留：旧安装器把废弃文件也复制进了缓存 hooks/，重装不清理会持续告警。
+    for (const stale of ['claude-hooks.json', 'qoder-hooks.json']) {
+      const target = path.join(hooksDest, stale);
+      if (fs.existsSync(target)) fs.rmSync(target, { force: true });
     }
   }
   done('✅ 插件级 hooks 已写入: hooks/');
@@ -2119,12 +1840,29 @@ function install(targets = ['zcode', 'claude-code'], domains = null) {
   const preserveDomains = new Set([...registryDomains, ...selectedSet]);
   const sourceSet = new Set(
     fs.readdirSync(agentsSrc).filter((f) => f.endsWith('.md')));
-  const stale = previousAgents.filter((name) => {
-    if (!sourceSet.has(name)) return true; // 源里已删 → 陈旧（旧行为）
+  // 修复 bug：旧逻辑遍历 previousAgents（旧安装清单），若清单为空/读取失败，
+  // 则 ~/.zcode/agents/ 里的旧残留（上次全量安装的 363 个）从未被清理，
+  // 子集安装时 verifyDeployment 校验失败（153 vs 28）→ 跳过步骤 4 注册 → ZCode 插件不可见。
+  // 改为遍历 agentsDest 目录现有文件，逐个判断是否保留：
+  //   · 在 selectedFiles（本次部署）→ 保留
+  //   · agentFileDomain=null 且不在 selectedFiles → 陈旧（旧残留）
+  //   · domain ∈ preserveDomains（注册表已装∪本次选择）→ 保留（增量 P2=A）
+  //   · 否则 → 陈旧
+  const existingDestFiles = fs.existsSync(agentsDest)
+    ? fs.readdirSync(agentsDest).filter((f) => f.endsWith('.md'))
+    : [];
+  const stale = existingDestFiles.filter((name) => {
+    if (selectedFiles.has(name)) return false; // 本次部署 → 保留
     const dom = agentFileDomain(name);
-    if (dom === null) return false; // 未知归属 → 保守保留
+    if (dom === null) return true; // 未知归属且本次未部署 → 陈旧（旧残留）
     return !preserveDomains.has(dom); // 注册表未装且本次未选 → 陈旧
   });
+  // 同时清理旧清单里但目录已不存在的条目（避免清单残留幽灵）。
+  for (const name of previousAgents) {
+    if (!sourceSet.has(name) && !existingDestFiles.includes(name)) {
+      // 源里已删且目录也没有 → 仅从清单移除（下方 thisPluginAgents 会处理）
+    }
+  }
   for (const name of stale) {
     removePath(path.join(agentsDest, name), `删除陈旧子代理 ${name}`);
   }
@@ -2258,7 +1996,6 @@ function install(targets = ['zcode', 'claude-code'], domains = null) {
     log('ℹ️  dry-run 结束：以上为计划执行的动作，磁盘未改动。');
     log('   去掉 --dry-run 即真正执行。');
     printZcodeMountGuide(pluginRoot);
-    if (qoderFailed) process.exitCode = 1;
     return;
   }
   log('🎉 部署完成！请重启 ZCode 使配置生效。');
@@ -2267,16 +2004,6 @@ function install(targets = ['zcode', 'claude-code'], domains = null) {
   log(`  1. 设置 → 插件：应出现 ${PLUGIN_NAME} v${version}`);
   log(`  2. 设置 → 子智能体：应出现 ${managerCount} 个新增总经理`);
   log('  3. 会话中直接下达专业任务（/wf:triage、/wf:plan、/wf:check 为显式入口）');
-  if (wantClaude) {
-    log('  Claude Code 侧已同时部署（/plugin 中查看）');
-    log(`     自检：node "${claudeGuardCommand(homeDir, version)}" --doctor --host=claude-code`);
-    log('     → 首行是 MOUNTED（false 即当前零防护，理由见 MOUNTED_BASIS）');
-  }
-  if (wantQoder && !qoderFailed) log('  Qoder 侧已同时部署（重启/新建任务后可用 /wf:*）');
-  if (qoderFailed) {
-    log('  ⚠️  Qoder 侧部署失败；ZCode/Claude 已正常完成');
-    process.exitCode = 1;
-  }
   printZcodeMountGuide(pluginRoot);
 }
 
@@ -2658,7 +2385,7 @@ function uninstall(domains = null) {
 
 const arg = process.argv[2];
 
-/** 解析 --targets 参数，如 --targets=zcode 或 --targets zcode,claude-code */
+/** 解析 --targets 参数（仅认 zcode），如 --targets=zcode 或 --targets zcode */
 function parseTargetsArg() {
   const argv = process.argv;
   let raw = null;
@@ -2671,15 +2398,15 @@ function parseTargetsArg() {
     }
   }
   if (raw === null) return null;
-  const valid = new Set(['zcode', 'claude-code', 'qoder']);
+  const valid = new Set(['zcode']);
   const list = raw.split(',').map((s) => s.trim()).filter(Boolean);
   const bad = list.filter((s) => !valid.has(s));
   if (bad.length) {
-    log(`❌ 未知目标：${bad.join(', ')}（可选：zcode, claude-code, qoder）`);
+    log(`❌ 未知目标：${bad.join(', ')}（可选：zcode）`);
     process.exit(1);
   }
   if (list.length === 0) {
-    log('❌ --targets 不能为空（可选：zcode, claude-code, qoder）');
+    log('❌ --targets 不能为空（可选：zcode）');
     process.exit(1);
   }
   return list;
@@ -2721,46 +2448,24 @@ function parseDomainsArg() {
 }
 
 /**
- * 解析卸载目标标志 --zcode / --claude-code / --qoder / --all。
+ * 解析卸载目标标志 --zcode / --all。
  * 未指定任何标志时返回 null，由交互菜单选择；非 TTY 回退历史默认。
  */
 function parseUninstallTarget() {
   const argv = process.argv;
   let hasZcode = false;
-  let hasClaude = false;
-  let hasQoder = false;
+  let hasAll = false;
   for (const a of argv) {
     if (a === '--zcode') hasZcode = true;
-    else if (a === '--claude-code') hasClaude = true;
-    else if (a === '--qoder') hasQoder = true;
     else if (a === '--all') {
       hasZcode = true;
-      hasClaude = true;
-      hasQoder = true;
+      hasAll = true;
     }
   }
-  if (!hasZcode && !hasClaude && !hasQoder) {
+  if (!hasZcode && !hasAll) {
     return null;
   }
-  const targets = [];
-  if (hasClaude) targets.push('claude-code');
-  if (hasQoder) targets.push('qoder');
-  if (hasZcode) targets.push('zcode');
-  return targets;
-}
-
-function uninstallQoder() {
-  const args = [path.join(__dirname, 'install-qoder.js'), '--uninstall'];
-  if (DRY_RUN) args.push('--dry-run');
-  if (PURGE) args.push('--purge');
-  if (SKIP_AGENT_RECORDS) args.push('--skip-agent-records');
-  const res = spawnSync(process.execPath, args, {
-    stdio: 'inherit', cwd: PROJECT_ROOT, env: process.env,
-  });
-  if (res.status !== 0) {
-    log('❌ Qoder 卸载失败');
-    process.exit(1);
-  }
+  return ['zcode'];
 }
 
 async function main() {
@@ -2770,9 +2475,8 @@ async function main() {
       targets = await selectTargets(detectTargets(os.homedir()), {
         action: '从哪些工具卸载',
         noun: '卸载目标',
-        precheckAllDetected: true,
-        nonInteractiveDefault: ['claude-code', 'zcode'],
-        nonInteractiveText: 'Claude Code + ZCode（历史默认）',
+        nonInteractiveDefault: ['zcode'],
+        nonInteractiveText: 'ZCode（默认）',
       });
       log('');
     }
@@ -2792,16 +2496,9 @@ async function main() {
       }
     }
 
-    // 统一卸载入口：按 --zcode / --claude-code / --qoder 标志或菜单选择分发
+    // 统一卸载入口：按 --zcode 标志或菜单选择分发
     for (const target of targets) {
-      if (target === 'claude-code') {
-        const { uninstallClaudeCode } = require('./cc-uninstall');
-        uninstallClaudeCode({
-          homeDir: os.homedir(), dryRun: DRY_RUN, purge: PURGE, logger: log,
-        });
-      } else if (target === 'qoder') {
-        uninstallQoder();
-      } else if (target === 'zcode') {
+      if (target === 'zcode') {
         uninstall(zcodeDomains);
       }
       if (target !== targets[targets.length - 1]) log('');
@@ -2811,15 +2508,14 @@ async function main() {
 
   if (arg === '--help' || arg === '-h') {
     log('用法：');
-    log('  node bin/cli.js install            交互式选择 ZCode / Claude Code / Qoder 安装');
-    log('  node bin/cli.js uninstall          交互式选择 ZCode / Claude Code / Qoder 卸载');
+    log('  node bin/cli.js install            交互式选择 ZCode 安装');
+    log('  node bin/cli.js uninstall          交互式选择 ZCode 卸载');
     log('');
     log('  （npm 安装后等价命令：zcode-expert-system install / uninstall）');
     log('');
     log('  node bin/cli.js install --dry-run  预演，不改动磁盘');
-    log('  node scripts/install.js --skip-agent-records        Qoder 运行中应急：跳过智能体记录层');
     log('');
-    log('卸载口径（三宿主一致，--purge 为唯一例外）：');
+    log('卸载口径（--purge 为唯一例外）：');
     log('  默认：删插件文件/注册/Hook，保留 <hostHome>/expert-system/guard/ 下的');
     log('        guard.key、mode.default 与审计日志（guard-audit.jsonl /');
     log('        audit-sidecar-*.jsonl）——重装不换密钥、存量锚点不失效；');
@@ -2831,7 +2527,7 @@ async function main() {
     log('        · 在用技能目录 skills/zcode-expert-system 含用户数据 → 不删，');
     log('          重命名为 .bak-<ts> 保留并打印路径；--purge 才删除');
     log('        · skills/*.bak-* 含用户数据 → 默认/重装都不自动删，--purge 才删');
-    log('  非交互终端 --uninstall 无标志时回退 Claude Code + ZCode（历史默认）');
+    log('  非交互终端 --uninstall 无标志时回退 ZCode（历史默认）');
     return;
   }
 

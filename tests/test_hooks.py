@@ -602,7 +602,7 @@ def test_reminder_review_own_output_needs_independent_expert():
 # ===========================================================================
 # T-6.4 §6.4.1：守卫四闸门适配（whitelist / fail-open / 已装专家 allow）
 #   subprocess 真跑 hooks/guard-dispatch.mjs，在沙箱 HOME 下写注册表，
-#   绝不接触真实 ~/.zcode / ~/.claude / ~/.qoder。
+#   绝不接触真实 ~/.zcode。
 # ===========================================================================
 
 _GUARD = PROJECT_ROOT / "hooks" / "guard-dispatch.mjs"
@@ -625,15 +625,13 @@ _FRONTEND_EXPERT_HOOKS = _expert_name("frontend-client")
 
 
 def _write_registry_hooks(home: Path, domains):
-    """在沙箱 HOME 下为三宿主各写注册表（只装给定领域）。
+    """在沙箱 HOME 下写 ZCode 注册表（只装给定领域）。
 
-    guard 的 loadAllInstalledDomains 遍历 zcode/claude-code/qoder，任一
-    宿主注册表缺失 → 返回 null（全量兼容，不减）。必须三宿主都有
-    注册表，白名单收窄才会生效。
+    guard 的 loadAllInstalledDomains 只读 ~/.zcode/expert-system/installed-domains.json；
+    注册表缺失 → 返回 null（全量兼容，不减）。必须先写注册表，白名单收窄
+    才会生效。
     """
-    for host, base in (("zcode", home / ".zcode"),
-                       ("claude-code", home / ".claude"),
-                       ("qoder", home / ".qoder")):
+    for host, base in (("zcode", home / ".zcode"),):
         d = base / "expert-system"
         d.mkdir(parents=True, exist_ok=True)
         (d / "installed-domains.json").write_text(

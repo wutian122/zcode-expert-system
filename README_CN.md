@@ -5,7 +5,7 @@
 
 ### 系统概述
 
-ZCode Expert System v3.4.0 是适配 ZCode、Claude Code 与 Qoder Desktop 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的专家完整人格提示词（按领域安装），并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
+ZCode Expert System v3.4.0 是适配 ZCode 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的专家完整人格提示词（按领域安装），并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
 
 | 轴 | 回答问题 | 实现 |
 |---|---|---|
@@ -259,19 +259,16 @@ npm install -g zcode-expert-system
 zcode-expert-system install
 ```
 
-会弹出多选菜单：
+会弹出安装确认菜单：
 
 ```text
 ZCode
-Claude Code
-Qoder
 ```
 
-用 `Space` 选中一个或多个目标，`Enter` 确认。非交互终端默认 ZCode + Claude Code；
-Qoder 需在菜单中显式勾选。
+用 `Space` 选中，`Enter` 确认。非交互终端默认 ZCode。
 
 随后会弹出**第二层「按领域分开安装」菜单**（v3.4.0）：完整注册表随仓库发布 32 个一级大类，
-菜单按各宿主已装注册表（`<hostHome>/expert-system/installed-domains.json`）预勾选已装领域，
+菜单按已装领域注册表（`~/.zcode/expert-system/installed-domains.json`）预勾选已装领域，
 老用户升级即增量安装（可增减，不做静默全量覆盖）。`Space` 切换、`a` 全选/反选、`Enter` 确认
 （至少选一个领域）；注册表缺失/损坏按「全量安装」向后兼容，非交互终端回退全选 32 领域。
 内部 `--domains=slug1,slug2` 参数（不对外文档化）供脚本化安装使用。
@@ -284,11 +281,6 @@ Qoder 需在菜单中显式勾选。
 > `workflow_domains.applies_to` 的 6 个领域生效——前端与客户端 / 后端与架构 / 数据与测试 /
 > 工程效能与质量 / 设计与创意 / 游戏开发。其余 26 域保留域路由、语义精判与低置信阻断，
 > 但不进九阶段（只读任务走 analyst 白名单，绝不降级 general-purpose）。
-
-> **Qoder 国际版 vs 国内版**：安装器自动识别 `~/.qoder`（国际版）与 `~/.qoder-cn`（国内版）；
-> 宿主注入 `QODER_HOME` 时以其为准。若**两个目录并存**且未设 `QODER_HOME`，
-> 默认优先国际版 `~/.qoder`；要操作国内版，请设 `QODER_HOME=~/.qoder-cn`
-> （安装与卸载都遵循此规则）。
 
 ```bash
 zcode-expert-system install      # 交互式选择目标
@@ -308,25 +300,19 @@ node bin/cli.js install     # 等价于 npx . install
 node bin/cli.js uninstall   # 等价于 npx . uninstall
 ```
 
-> **破坏性变更：** CLI 已收敛为只有 `install` / `uninstall` 两个命令。
-> 平台专用子命令（`cc-install`、`cc-uninstall`、`qoder-install`、
-> `qoder-uninstall`、`qoder-status`、`version`、`help`）与
-> `npm run cc:install` / `npm run qoder:install` 别名均已移除；
-> 平台选择统一在 `install` / `uninstall` 的交互菜单里完成。
+> **破坏性变更：** CLI 已收敛为只有 `install` / `uninstall` 两个命令，
+> 且仅适配 ZCode 宿主（Claude Code / Qoder 适配已移除）。
 
 各平台部署内容：
 
 | 宿主 | 安装内容 |
 |---|---|
 | ZCode | 插件缓存 + 技能（`~/.zcode/skills/zcode-expert-system`）+ 命令 + hooks + 按领域安装的 Agent + 插件注册 + 图标 marketplace |
-| Claude Code | 本地 marketplace `zcode-local` → `claude plugin install` + 按领域安装的 Agent（插件根 `agents/`） |
-| Qoder Desktop | 用户级 `~/.qoder/skills`、`~/.qoder/commands/wf`、`~/.qoder/agents`，并合并 `~/.qoder/settings.json` 的 `UserPromptSubmit` 与 `PreToolUse` Hook |
 
-三平台部署都带齐同一套运行时组件：`scripts/workflow_check.py`（机械门禁核对，
+部署都带齐同一套运行时组件：`scripts/workflow_check.py`（机械门禁核对，
 含 dispatch 派发证据门禁）、`config/categories.json`（32 类 description 画像）、
 `config/experts.json`、`config/workflow.json`、`templates/`、`references/`、
-`hooks/`、`SKILL.md` 与三个根级 Python 入口。Claude Code 额外带 `context/`、`bin/`；
-Qoder 额外合并 `UserPromptSubmit` 与 `PreToolUse` 派发守卫 Hook。
+`hooks/`、`SKILL.md` 与三个根级 Python 入口。
 
 安装器在复制后会**校验部署副本**，缺任一运行时组件即非零退出——残件不会报「完成」：
 
@@ -334,34 +320,21 @@ Qoder 额外合并 `UserPromptSubmit` 与 `PreToolUse` 派发守卫 Hook。
 ✅ ZCode 技能部署校验通过：workflow_check / categories(32 类) / templates / references 均在位
 ```
 
-> Claude Code 注册依赖 `claude` CLI：安装器会构建本地 marketplace，并执行
-> `claude plugin marketplace add` / `claude plugin install`。只复制文件而不注册，
-> `/plugin` 不会显示插件。未检测到 CLI 时仅复制到旧缓存并明确告警——那份副本
-> **不会**被 Claude Code 加载。安装成功后执行 `/reload-plugins` 或重启 Claude Code。
-
 `--dry-run` 会执行同一套源树预检（缺 `templates/`、`references/`、
 `scripts/workflow_check.py` 或类目 description 时非零退出），但只打印计划动作，
-不会声称「安装完成」。Claude Code 侧另有一道 fail-closed：插件已注册但
-`settings.json.enabledPlugins` 无本条时非零退出，并提示先用 `/plugin` 启用
-（或 `/reload-plugins` 后重试），而不是打印成功横幅。预检还会拒绝
-`.claude-plugin/plugin.json` 的 `agents` 字段：Claude Code 要求该字段必须是
-单个 `.md` 路径，目录声明会让整个插件加载失败；按领域安装的专家靠 `agents/`
-目录的约定式扫描注册。
+不会声称「安装完成」。
 
 安装后重启所选宿主（Agent 清单在会话启动时加载）。
 
-装完先自检守卫（三宿主同一条命令，**首行**是判据）：
+装完先自检守卫（**首行**是判据）：
 
 ```bash
 node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
-node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=claude-code
-node "<Qoder技能目录>/hooks/guard-dispatch.mjs" --doctor --host=qoder
 ```
 
-`MOUNTED=true` 才算真挂上；`MOUNTED=false` 是零防护（理由见 `MOUNTED_BASIS`，
-逐宿主行 `MOUNTED[zcode|claude|qoder]` 各读自己的证据）。ZCode 还需在
-设置 → 插件里开 hooks 并对插件根授信（trust grant）、重启会话；Claude Code
-装完执行 `/reload-plugins` 或重启；Qoder 重启或新建任务即可。
+`MOUNTED=true` 才算真挂上；`MOUNTED=false` 是零防护（理由见 `MOUNTED_BASIS`；doctor 仍逐宿主
+打印 `MOUNTED[<host>]` 行，只看 `MOUNTED[zcode]`，它只读 ZCode 自己的证据）。ZCode 还需在
+设置 → 插件里开 hooks 并对插件根授信（trust grant）、重启会话。
 
 ### uninstall
 
@@ -369,31 +342,15 @@ node "<Qoder技能目录>/hooks/guard-dispatch.mjs" --doctor --host=qoder
 zcode-expert-system uninstall
 ```
 
-会弹出同样的多选菜单：
+会弹出卸载确认菜单：
 
 ```text
 ZCode
-Claude Code
-Qoder
 ```
 
-已检测到的宿主默认预选。按 `Enter` 删除所选插件文件、命令、Agent 和
+已检测到的宿主默认预选。按 `Enter` 删除插件文件、命令、Agent 和
 Hook/注册信息：
 
-- **Claude Code**：先注销插件、移除 `zcode-local` 市场注册与目录，再删除本插件的
-  两个缓存子目录（`cache/zcode-local/zcode-expert-system` 与旧版
-  `cache/claude-plugins-official/zcode-expert-system`），不会触碰其他插件缓存。
-  若 `claude` CLI 不可用或命令失败，回退为直接编辑 `installed_plugins.json`、
-  `settings.json.enabledPlugins` 与 `known_marketplaces.json`（只删本插件条目）；
-  注册仍有残留时非零退出，且不打印「卸载完成」。
-- **Qoder**：只删本插件拥有的文件（部署清单；清单丢失时按
-  `<!-- zcode-expert-system:qoder-adapter -->` ownership marker 精确回退）。
-  用户同名命令/子代理一律保留，Hook 只删本插件那一条 entry。技能目录按
-  **内容级**判定（基准 = 该技能的安装源复现树）——含你的笔记或原地修改 →
-  **重命名为** `.bak-<ts>` 保留并打印路径；`--purge` 才删。命令/子代理若被
-  你改过（内容与安装源不同），卸载前先归档到
-  `expert-system/backups/qoder-<kind>-<ts>/`。备份与运行时 context 默认保留，
-  `--purge` 才删除。
 - **ZCode**：严格按清单删除（绝不按前缀扫），覆盖前先备份旧技能目录；
   用户数据按**内容级**判定：技能目录/备份里的每个文件都与当前安装源逐文件
   比对（size + sha256；源侧 `SKILL.md` 按安装器同一套规范化生成期望字节，
@@ -410,11 +367,11 @@ Hook/注册信息：
   侧车备份只在确认是纯插件副本时自动清理。`--purge` 是唯一会删掉这些备份、
   备份区与 `~/.zcode/expert-system/context/` 的入口。
 
-三个宿主的卸载口径完全一致（`install.js` 统一入口，`--purge` 是唯一例外）：
+卸载口径（`install.js` 统一入口，`--purge` 是唯一例外）：
 
 | 项 | 默认卸载 | `--purge` |
 |---|---|---|
-| 插件文件 / 注册 / Hook / 市场目录 | 删除 | 删除 |
+| 插件文件 / 注册 / Hook | 删除 | 删除 |
 | `expert-system/guard/guard.key` | **保留**（重装不换密钥，存量锚点不失效） | 删除 |
 | `expert-system/guard/mode.default` | **保留**（重装沿用老板的手工选择） | 删除 |
 | `expert-system/guard/guard-audit.jsonl`、`audit-sidecar-*.jsonl` | **保留**（审计证据，可追溯） | 删除 |
@@ -422,23 +379,13 @@ Hook/注册信息：
 | `expert-system/context/` 运行时数据 | 保留 | 删除 |
 | 在用技能目录 `skills/zcode-expert-system` | 纯插件副本 → 删除；含用户数据（多余文件 / 原地修改）→ **重命名为** `.bak-<ts>` 保留并打印路径 | 删除 |
 | 技能备份 `skills/*.bak-*` | 纯插件副本删除；含用户数据（多余文件 / 内容不同）保留并打印路径 | 全部删除 |
-| 命令与子代理（`commands/**`、`agents/*.md`） | 覆盖/删除前与安装源比字节；改过的移入 `expert-system/backups/<host>-<kind>-<ts>/` 保留并打印，未改不产生备份 | 连备份区一起删除 |
-| **Qoder 智能体记录**（`main.sqlite.agent_profiles`） | 卸载时按显示名精确归档（`archived_at` + `enabled=0` + `revision+1`），界面列表随即移除；改动前用 `VACUUM INTO` 生成一致性快照到 `expert-system/backups/qoder-db-<ts>/`，并把归档行 ID 记入 `qoder-agent-records.json`；**重装只恢复这些行**（`archived_at=NULL`、`enabled=1`） | 记录仍归档；DB 快照随备份区删除，行 ID 恢复状态保留（重装仍可恢复） |
-
-> Qoder 的智能体列表读数据库记录而非 `agents/*.md`，只删文件会留下「外部已删」
-> 幽灵条目。记录层归档在**任何文件删除之前**执行；数据库锁定、schema 不符、
-> 影响行数不符或**一条都没匹配到**都会中止卸载（`--skip-agent-records` 可显式跳过）。
-> 仅匹配 `definition_source_kind='user'`、owner 为 `qoder`/`qoder-cn` 且名称精确相等的
-> 记录；重装按卸载时记录的**行 ID** 恢复，用户手动归档的专家不会被重新启用。
-> 归档后需**重启 Qoder** 让列表刷新。安装/卸载前请先退出 Qoder：运行中的 Qoder
-> 可能回写数据库，检测到进程会中止（`--skip-agent-records` 可跳过记录层）。
+| 命令与子代理（`commands/**`、`agents/*.md`） | 覆盖/删除前与安装源比字节；改过的移入 `expert-system/backups/zcode-<kind>-<ts>/` 保留并打印，未改不产生备份 | 连备份区一起删除 |
 
 ```bash
-# 只卸载一个宿主 / 全部 / 只看计划
+# 卸载 / 只看计划
 node scripts/install.js --uninstall --zcode
-node scripts/install.js --uninstall --all
 node scripts/install.js --uninstall --zcode --purge
-node scripts/install.js --uninstall --all --dry-run     # 零写盘
+node scripts/install.js --uninstall --zcode --dry-run     # 零写盘
 ```
 
 卸载完成后自检：**首行必须是 `MOUNTED=false`**，理由由 `MOUNTED_BASIS` 给出：
@@ -450,31 +397,22 @@ node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
 - `hooks_enabled_missing`：宿主没开 `hooks.enabled`（未挂载属正常）。
 - `hooks_enabled_true_plugin_missing:<path>`：`hooks.enabled` 仍为 true，但插件已卸载。
   请在「设置 → 插件」关闭 hooks，或重装后重新开启——不要把它当成「还在防护」。
-- `settings_registered_plugin_missing`（Claude / Qoder）：settings 里仍注册着
-  `guard-dispatch.mjs`，但部署副本里的守卫文件已删除（skills / 插件缓存都不在）。
-  settings 只是**声明**，声明 ≠ 会跑；重装后该理由消失。
-- `audit_stale_plugin_missing`（Claude / Qoder）：审计日志按口径保留，但插件文件已删除，
-  属于正常卸载后状态。
 
-非交互终端沿用历史默认：Claude Code + ZCode。
+非交互终端默认 ZCode。
 
 ### 常见故障排查（守卫）
 
 | 现象 | 判据 / 处置 |
 |---|---|
-| `--doctor` 首行 `MOUNTED=false` | 守卫**零防护**。ZCode 看 `MOUNTED_BASIS=hooks_enabled_missing`（去设置 → 插件开 hooks 并授信 trust grant 后重启会话）；`hooks_enabled_true_plugin_missing` 见上表；Claude/Qoder 看是否 `no_mount_evidence`（重装并确认 Hook 注册存在）。逐宿主行 `MOUNTED[zcode|claude|qoder]` 各读自己的证据，互不借。 |
-| `anchor_error` / 锚点验签失败 | 密钥缺失或换过：`guard.key` 走 `~/.<host>/expert-system/guard/guard.key`（卸载默认保留，`--purge` 会删）。无密钥时守卫按「无锚点」处理——`general-purpose` 降级被拒，记 `anchor_error`，不会产出半可信证据。重装生成的密钥与存量锚点不匹配时，重新生成锚点即可；`--purge` 后旧锚点必然失效。 |
-| 切 `enforce` 前要观测什么 | 先跑 `shadow` 满 48h，检查审计里 `input_shape` 全为 `ok`（非 `empty`/`unparsable`/`non_object`/`missing_tool_name`）且 `reason_code` 无异常堆积，再把 `mode.default` 改成 `enforce`。模式取「最严」：任一宿主写 `enforce` 都生效，`ZES_GUARD_MODE=off` 不能把它降下来。 |
-| `PROBE=degraded` | 声明了 `SessionStart` 但还没有本版本探针行（装完没开新会话），或宿主不支持（`PROBE_SUPPORTED=false`，Qoder 即如此）。以首个 `PreToolUse` 审计行自报兜底。 |
+| `--doctor` 首行 `MOUNTED=false` | 守卫**零防护**。看 `MOUNTED_BASIS=hooks_enabled_missing`（去设置 → 插件开 hooks 并授信 trust grant 后重启会话）；`hooks_enabled_true_plugin_missing` 见上表。 |
+| `anchor_error` / 锚点验签失败 | 密钥缺失或换过：`guard.key` 走 `~/.zcode/expert-system/guard/guard.key`（卸载默认保留，`--purge` 会删）。无密钥时守卫按「无锚点」处理——`general-purpose` 降级被拒，记 `anchor_error`，不会产出半可信证据。重装生成的密钥与存量锚点不匹配时，重新生成锚点即可；`--purge` 后旧锚点必然失效。 |
+| 切 `enforce` 前要观测什么 | 先跑 `shadow` 满 48h，检查审计里 `input_shape` 全为 `ok`（非 `empty`/`unparsable`/`non_object`/`missing_tool_name`）且 `reason_code` 无异常堆积，再把 `mode.default` 改成 `enforce`。`ZES_GUARD_MODE=off` 不能把 `enforce` 降下来。 |
+| `PROBE=degraded` | 声明了 `SessionStart` 但还没有本版本探针行（装完没开新会话）。以首个 `PreToolUse` 审计行自报兜底。 |
 
 ### 密钥 / 模式的保留范围
 
-安装器把 `guard.key` 与 `mode.default` 写入 `<hostHome>/expert-system/guard/`
+安装器把 `guard.key` 与 `mode.default` 写入 `~/.zcode/expert-system/guard/`
 一次，**重装不覆盖**（换密钥会让存量锚点全部失效，也会抹掉老板的手工模式选择）。
-注意：该承诺只对**标准安装**成立（Claude Code 走本地 marketplace 注册、
-ZCode/Qoder 走各自安装器）；`ZES_CLAUDE_INSTALL=legacy` 或未检测到 `claude` CLI 时的
-**legacy 降级安装不落 guard.key/mode.default**——只把文件拷到旧缓存目录，重装不换 key
-也就无从谈起（此时守卫的密钥/模式需手工落位）。
 
 ## 📄 许可证
 

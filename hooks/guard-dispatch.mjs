@@ -7,17 +7,17 @@
  * artifact_path），**不改变 ALLOW/DENY 判定**，避免「读最新锚点」的绑定竞态。
  *
  * 三态由 ZES_GUARD_MODE 控制：shadow（默认，只记账不拦）/ enforce / off。
- * 有效模式 = strictest(env, 安装器写入的 `~/.<host>/expert-system/guard/mode.default`)
+ * 有效模式 = strictest(env, 安装器写入的 `~/.zcode/expert-system/guard/mode.default`)
  * ——process 型钩子 schema 无 env 字段，`hooks.json` 注入不了 ZES_GUARD_MODE，
  * 所以「装完默认什么模式」只能落用户级文件；**只允许收紧**（off<shadow<enforce），
  * `ZES_GUARD_MODE=off` 不能把安装器写的 enforce 降下来。每行审计记
  * `mode` + `mode_source`（host_env/installer_default/builtin_shadow）。
  * 插件目录内**不新增** guard-config.json：受控方可写处不得看起来像信任根。
  *
- * `--doctor` 只读诊断（M5 · §7.3）：**首行** MOUNTED，逐宿主 MOUNTED[zcode|
- * claude|qoder]（各读自己的证据，互不借证据），HOST/HOST_SOURCE/TARGET_HOST、
- * PLUGIN_ROOT / HOOK_FILE / MODE / MODE_SOURCE / MODE_DEFAULT_PATH（所有存在宿主
- * 的 `mode.default` 取最严）、AUDIT_DIR / KEY / PROBE（以 `guard-probe.jsonl` 的
+ * `--doctor` 只读诊断（M5 · §7.3）：**首行** MOUNTED，另给一行 MOUNTED[zcode]（只读
+ * ZCode 自己的证据），HOST/HOST_SOURCE/TARGET_HOST、
+ * PLUGIN_ROOT / HOOK_FILE / MODE / MODE_SOURCE / MODE_DEFAULT_PATH（安装器写入的
+ * `mode.default`）、AUDIT_DIR / KEY / PROBE（以 `guard-probe.jsonl` 的
  * `guard_version` 为准，声明 ≠ 实证）+ PROBE_SUPPORTED；`--host=` 可显式指定
  * 宿主（argv 白名单，不吃 payload）。不读 stdin、不写审计、rc 恒 0。
  * `--probe` 由 SessionStart 拉起，写 `guard-probe.jsonl`（§7.5），任何异常都
@@ -55,8 +55,8 @@
  * 另加 TTL（`issued_at` 距今 ≤24h，未来 >5min 视为无效）。签名失败、
  * 无 `signature`/`sig_version` 或 `sig_version` 非 v2 的存量锚点（D2 一刀切）
  * 一律按「无锚点」处理，判定绝不放松。签名**提高伪造门槛，不是信任边界**——
- * 同一 OS 账户可读密钥（`ZES_GUARD_KEY_FILE` → `~/.zcode|.claude|.qoder|
- * .qoder-cn/expert-system/guard/guard.key`），真实边界仍是白名单主门。
+ * 同一 OS 账户可读密钥（`ZES_GUARD_KEY_FILE` → `~/.zcode/expert-system/guard/guard.key`），
+ * 真实边界仍是白名单主门。
  *
  * 三条搜索链（账本 / 降级锚点 / 审计增强）统一 `findProjectRoot(cwd)`：
  * 遇 `.git` 停；遇 `.superpowers` 停；到盘符根无边界则按 cwd（空）处理。
@@ -76,7 +76,7 @@
  *     "tool_input":{"subagent_type":"幽灵专家"},"cwd":"."}' \
  *     | ZES_GUARD_MODE=enforce node guard-dispatch.mjs; echo "rc=$?"
  *   node guard-dispatch.mjs --doctor        # 只读诊断（**首行** MOUNTED=…）
- *   node guard-dispatch.mjs --doctor --host=zcode   # 显式指定宿主（混合宿主）
+ *   node guard-dispatch.mjs --doctor --host=zcode   # 显式指定宿主
  */
 
 import { readdirSync, readFileSync, writeFileSync, statSync, existsSync,
@@ -109,43 +109,26 @@ const SCALE_LABEL = {
 // 账本缺失时 general-purpose 的放行规模（audit:414 允许 readonly/light 降级）
 const DEGRADE_OK_SCALES = new Set(['readonly', 'light']);
 
-function qoderHome() {
-  if (process.env.QODER_HOME) return process.env.QODER_HOME;
-  // C7（plan v2 §7.6）：两目录并存时**优先国际版 `~/.qoder`**，与安装器同款
-  // （install-qoder.js:resolveQoderDir 同序）。此前优先 `~/.qoder-cn`，会把
-  // 审计写到安装器根本没碰的目录：doctor 报 KEY 缺失、审计「从未发生」，
-  // 而守卫实际在跑。国内版机器通常只有 `~/.qoder-cn`，兜底即可。
-  const std = join(homedir(), '.qoder');
-  if (existsSync(std)) return std;
-  const cn = join(homedir(), '.qoder-cn');
-  return existsSync(cn) ? cn : null;
-}
-
-/** 宿主 id（与安装器 `--targets` 同词表）。 */
-const HOST_IDS = ['zcode', 'claude-code', 'qoder'];
-/** 宿主用户级目录；qoder 两版（国际/国内）各自独立。 */
-const HOST_HOME_DIRS = ['.zcode', '.claude', '.qoder', '.qoder-cn'];
+/** 宿主 id（与安装器 `--targets` 同词表）。v3.4.0 起仅适配 ZCode。 */
+const HOST_IDS = ['zcode'];
+/** 宿主用户级目录（仅 ZCode）。 */
+const HOST_HOME_DIRS = ['.zcode'];
 /** 宿主自有 env 信号：有其一即视为「显式声明了宿主」。
- *  P0-1（2026-12-01）：ZCode 会话会同时注入 `CLAUDE_PROJECT_DIR` 等 CLAUDE_* 变量，
- *  而 `ZCODE_PLUGIN_ROOT/ZCODE_HOME` 未设置——旧表把 claude-code 排在首位且 zcode
- *  只认 PLUGIN_ROOT/HOME，导致 ZCode 被系统性误判为 claude-code（审计落 ~/.claude、
- *  默认 doctor 报 MOUNTED=false）。修法两件齐做：
- *    ① zcode 信号补 ZCode 实注入变量（SESSION_ID/RUNTIME_ENV/APP_VERSION）；
- *    ② 顺序改为 zcode > qoder > claude-code（Qoder 是 Claude 兼容 fork，也需先于 claude）。
- *  真实 Claude Code 会话不含 ZCODE_ 系 / QODER_ 系变量，仍正确判 claude-code。 */
+ *  P0-1（2026-12-01）：ZCode 会话会同时注入 `CLAUDE_PROJECT_DIR` / `CLAUDE_SESSION_ID` /
+ *  `CLAUDE_CODE_SESSION_ID`（Claude Code 兼容约定），而 `ZCODE_PLUGIN_ROOT/ZCODE_HOME`
+ *  未必设置。CLAUDE_* **不是**宿主信号：插件仅适配 ZCode，不得因这些变量把会话判成
+ *  别的宿主（审计落错目录、默认 doctor 报 MOUNTED=false）。zcode 信号含 ZCode 实注入的
+ *  SESSION_ID/RUNTIME_ENV/APP_VERSION。 */
 const HOST_ENV_SIGNALS = [
   ['zcode', ['ZCODE_PLUGIN_ROOT', 'ZCODE_HOME', 'ZCODE_SESSION_ID',
              'ZCODE_RUNTIME_ENV', 'ZCODE_APP_VERSION']],
-  ['qoder', ['QODER_HOME', 'QODER_PRODUCT_ID']],
-  ['claude-code', ['CLAUDE_PLUGIN_ROOT', 'CLAUDE_PROJECT_DIR']],
 ];
-/** 无任何显式信号时的目录推断顺序（zcode 先于 qoder：旧实现 qoder 优先是 bug 本体）。 */
-const HOST_INFER_ORDER = ['zcode', 'claude-code', 'qoder'];
+/** 无任何显式信号时的目录推断顺序（仅 zcode）。 */
+const HOST_INFER_ORDER = ['zcode'];
 
-function hostHomes(host) {
-  const home = homedir();
-  if (host === 'qoder') return [join(home, '.qoder'), join(home, '.qoder-cn')];
-  return [join(home, host === 'claude-code' ? '.claude' : '.zcode')];
+/** 宿主用户级目录（仅 ZCode）。 */
+function hostHomes() {
+  return [join(homedir(), '.zcode')];
 }
 
 function dirExists(p) {
@@ -154,14 +137,6 @@ function dirExists(p) {
   } catch {
     return false;
   }
-}
-
-/** 旧宿主标签（终审轮 11 之前的判定）。**只**用于 unknown 时的审计标签保留，
- *  绝不参与挂载/模式/审计目录判定。 */
-function legacyHostLabel() {
-  if (qoderHome()) return 'qoder';
-  if (process.env.CLAUDE_PLUGIN_ROOT) return 'claude-code';
-  return 'zcode';
 }
 
 /** 显式宿主信号：`ZES_GUARD_HOST` > 宿主自有 env；无信号返回 null。 */
@@ -174,27 +149,22 @@ function explicitHost() {
   return null;
 }
 
-/** 宿主目录证据：`expert-system/guard` 存在（2）> 家目录存在（1）> 无（0）。 */
-function hostEvidence(host) {
-  let best = 0;
-  for (const h of hostHomes(host)) {
+function hostEvidence() {
+  for (const h of hostHomes()) {
     if (dirExists(join(h, 'expert-system', 'guard'))) return 2;
-    if (dirExists(h)) best = 1;
+    if (dirExists(h)) return 1;
   }
-  return best;
+  return 0;
 }
 
 /**
  * 宿主判定（终审轮 11 · P0-1「宿主判定串宿主」）。
  *
- * 旧 `hostName()` 只要 `~/.qoder`（**哪怕是空目录**）存在就判 qoder，两个后果：
- *  (a) 空 `~/.qoder` + `~/.zcode/.../mode.default=enforce` → doctor 报
- *      `HOST=qoder / MODE=shadow`，安装器承诺被静默忽略；
- *  (b) 两宿主并存、`~/.zcode/cli/config.json` 无 `hooks.enabled` → 用 Qoder 的
- *      settings 谎报 `MOUNTED=true`，ZCode 实际零防护。
- *
- * 新判定只认显式信号（`ZES_GUARD_HOST` / 宿主自有 env），再退到**宿主目录
- * 证据**，都没有才 `unknown`（由 hostIdentity 保留旧标签，仅作审计标签）。
+ * 只认显式信号（`ZES_GUARD_HOST` / 宿主自有 env），再退到**宿主目录证据**，
+ * 都没有才 `unknown`（hostIdentity 回落审计标签 zcode）。目录证据只认
+ * `~/.zcode`，且空目录只算 1、`expert-system/guard` 存在才算 2——旧实现
+ * 「某宿主家目录存在即判该宿主」曾让安装器承诺的模式被静默忽略、doctor
+ * 借别家配置谎报 `MOUNTED=true`。
  * 返回 `{host, source}`，source ∈ explicit | legacy。
  */
 function detectHost() {
@@ -203,7 +173,7 @@ function detectHost() {
   let best = 'unknown';
   let score = 0;
   for (const host of HOST_INFER_ORDER) {
-    const s = hostEvidence(host);
+    const s = hostEvidence();
     if (s > score) {
       best = host;
       score = s;
@@ -212,35 +182,27 @@ function detectHost() {
   return { host: best, source: 'legacy' };
 }
 
-/** 审计/诊断用宿主身份：unknown 时保留旧标签（`host_source=legacy` 标明来源）。 */
+/** 审计/诊断用宿主身份：判定为 unknown 时审计标签仍记 zcode（`host_source=legacy` 标明来源）。 */
 function hostIdentity() {
   const detected = detectHost();
   if (detected.host !== 'unknown') return detected;
-  return { host: legacyHostLabel(), source: 'legacy' };
+  return { host: 'zcode', source: 'legacy' };
 }
 
 const MODE_RANK = { off: 0, shadow: 1, enforce: 2 };
 
-/** 某宿主的用户级守卫目录（**不**随 ZES_GUARD_LOG_DIR 漂移）：模式默认值与密钥。 */
-function guardDirOfHost(host) {
-  if (host === 'qoder') {
-    const qh = qoderHome();
-    if (qh) return join(qh, 'expert-system', 'guard');
-  }
-  const dir = host === 'claude-code' ? '.claude'
-    : (host === 'qoder' ? '.qoder' : '.zcode');
-  return join(homedir(), dir, 'expert-system', 'guard');
+/** 用户级守卫目录（**不**随 ZES_GUARD_LOG_DIR 漂移）：模式默认值与密钥。 */
+function guardDirOfHost() {
+  return join(homedir(), '.zcode', 'expert-system', 'guard');
 }
 
 /**
- * 所有存在的宿主用户级默认模式（plan v2 §7.4 + 终审轮 11 · P0-1 之三）。
+ * 安装器写入的用户级默认模式（plan v2 §7.4）。
  *
  * `ZES_GUARD_MODE` 无法经 `hooks.json` 注入（process 型钩子 schema 无 env
  * 字段），所以「装完默认什么模式」必须落在用户级文件里。插件内**不新增**
  * `guard-config.json` —— 那等于给受控方造一个看起来是信任根的东西。
  *
- * 只读「当前宿主」目录会让**另一宿主**安装器写入的更严默认值被忽略（安装器
- * 承诺失效）。默认值只能收紧，因此默认取**所有存在宿主**的最严一档；每个
  * 候选带 path，供审计 `mode_default_path` 回答「这条默认值是谁写的」。
  *
  * 内容非法（非 off/shadow/enforce）→ 按 enforce：与非法 env 同契约，
@@ -265,7 +227,7 @@ function installerDefaultCandidates() {
 }
 
 /**
- * 有效模式 = strictest(host env, 所有存在宿主的安装器默认值)（plan v2 §7.4）：
+ * 有效模式 = strictest(host env, 安装器默认值)（plan v2 §7.4）：
  * 严格度 `off < shadow < enforce`，取最大 —— **只允许收紧，绝不放松**，
  * 因此 `ZES_GUARD_MODE=off` 也不能把任一宿主写入的 `enforce` 降下来。
  *
@@ -431,8 +393,8 @@ const SIG_VERSION = 'v2';
 const SIG_VERSION_V3 = 'v3';
 const DEGRADE_SCOPE_GP = 'general-purpose';
 const KEY_FILE_NAME = 'guard.key';
-// 按 plan v2 §4.3 的显式顺序（与安装器同源；C7 的 qoder 优先级在 M5 统一）
-const KEY_HOSTS = ['.zcode', '.claude', '.qoder', '.qoder-cn'];
+// 密钥候选顺序：ZES_GUARD_KEY_FILE 之后只看 ZCode 用户目录（与 Python 侧 GUARD_KEY_HOSTS 同源）
+const KEY_HOSTS = ['.zcode'];
 const ANCHOR_MAX_AGE_MS = 24 * 60 * 60 * 1000;    // TTL 24h
 const ANCHOR_FUTURE_SKEW_MS = 5 * 60 * 1000;      // 未来 >5min 视为无效
 
@@ -1005,18 +967,16 @@ function decideWorkflow(input, whitelist, cwd) {
 
 // --- 输出与审计 -------------------------------------------------------------
 
-/** 审计目录 + 来源（env|qoder|claude|zcode），来源写进每行审计便于排障。
+/** 审计目录 + 来源（env|zcode），来源写进每行审计便于排障。
  *
- *  终审轮 11：目录随 `hostIdentity()` 走，不再「`~/.qoder` 存在就写 qoder」。
- *  否则场景 (a)/(b) 里 ZCode 会话的审计会落进别人家的目录，doctor 的
- *  AUDIT_DIR/KEY 一起失真。`ZES_GUARD_LOG_DIR` 优先级不变（测试与排障用）。 */
+ *  终审轮 11：目录随 `hostIdentity()` 走，不再「某目录存在就写某宿主」，
+ *  否则会话的审计会落进别人家的目录，doctor 的 AUDIT_DIR/KEY 一起失真。
+ *  `ZES_GUARD_LOG_DIR` 优先级不变（测试与排障用）。 */
 function auditDirInfo() {
   if (process.env.ZES_GUARD_LOG_DIR) {
     return { dir: process.env.ZES_GUARD_LOG_DIR, source: 'env' };
   }
-  const { host } = hostIdentity();
-  const source = host === 'claude-code' ? 'claude' : (host === 'qoder' ? 'qoder' : 'zcode');
-  return { dir: guardDirOfHost(host), source };
+  return { dir: guardDirOfHost(), source: 'zcode' };
 }
 
 function auditDir() {
@@ -1277,14 +1237,9 @@ function shapeAuditRecord(text, shape, m, started) {
 
 // --- doctor / SessionStart 探针（M5 · plan v2 §7.3、§7.5） -----------------
 
-/** 本宿主的 hook 配置文件：ZCode/Claude 在插件根 `hooks/` 下，Qoder 在 settings。 */
-function hostHookFile(host, pluginRoot) {
-  if (host === 'qoder') {
-    const qh = qoderHome();
-    return qh ? join(qh, 'settings.json') : null;
-  }
-  return join(pluginRoot, 'hooks',
-    host === 'claude-code' ? 'claude-hooks.json' : 'hooks.json');
+/** 本宿主的 hook 配置文件：插件根 `hooks/hooks.json`。 */
+function hostHookFile(pluginRoot) {
+  return join(pluginRoot, 'hooks', 'hooks.json');
 }
 
 function readJsonFile(path) {
@@ -1319,24 +1274,6 @@ function zcodeConfigPath() {
   return join(homedir(), '.zcode', 'cli', 'config.json');
 }
 
-/** 宿主用户配置候选（只读；doctor 绝不写）。Qoder 两版目录各算一个候选。 */
-function hostConfigCandidates(host) {
-  const home = homedir();
-  if (host === 'zcode') {
-    return [zcodeConfigPath()];
-  }
-  if (host === 'claude-code') {
-    return [join(home, '.claude', 'settings.json'),
-      join(home, '.claude', 'settings.local.json')];
-  }
-  const dirs = new Set();
-  const qh = qoderHome();
-  if (qh) dirs.add(qh);
-  dirs.add(join(home, '.qoder'));
-  dirs.add(join(home, '.qoder-cn'));
-  return [...dirs].map((d) => join(d, 'settings.json'));
-}
-
 /** 单候选配置的挂载状态：found_true / found_false / unreadable / absent（P1-2）。 */
 function hooksEnabledState(p) {
   if (!existsSync(p)) return 'absent';
@@ -1347,15 +1284,6 @@ function hooksEnabledState(p) {
     return hk.enabled ? 'found_true' : 'found_false';
   }
   return 'absent';
-}
-
-/** 某宿主自己的审计行数（Qoder 两版目录合计；**不**吃 ZES_GUARD_LOG_DIR）。 */
-function auditLinesOfHost(host) {
-  let lines = 0;
-  for (const h of hostHomes(host)) {
-    lines += auditStats(join(h, 'expert-system', 'guard')).lines;
-  }
-  return lines;
 }
 
 /** 列出一层子目录名；读不到（不存在/无权限）一律 []——doctor 绝不抛错。 */
@@ -1375,8 +1303,7 @@ function listSubdirs(dir) {
  * 两种真实布局并存：市场目录 / 技能副本是**扁平**的
  * `<root>/hooks/guard-dispatch.mjs`；宿主插件缓存按**版本分层**
  * `<root>/<version>/hooks/guard-dispatch.mjs`（轮 14 实测：
- * `~/.zcode/cli/plugins/cache/<marketplace>/<plugin>/<version>/hooks/` 与
- * `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/hooks/`）。
+ * `~/.zcode/cli/plugins/cache/<marketplace>/<plugin>/<version>/hooks/`）。
  * 结论由调用方按 `isFile()` 实测，不预设。
  */
 function guardFilesUnder(root) {
@@ -1392,41 +1319,22 @@ function guardFilesUnder(root) {
  * 是宿主级设置，卸载器不碰它，光看它会让 doctor 在插件已删除后仍报
  * MOUNTED=true —— 那正是「带着假防护上线」。宁可误报未挂载。
  *
- * **只认宿主真实加载路径**（轮 14 · P1-1）：
- * - ZCode 只从插件缓存根加载 hooks（`~/.zcode/cli/plugins/cache/<marketplace>/
- *   zcode-expert-system[/<version>]/hooks/`），`~/.zcode/skills/...` 是技能副本，
- *   宿主从不从那里加载——旧实现把技能副本当部署副本，于是「插件已卸载、技能
- *   残留」也报 MOUNTED=true。marketplace 名随安装来源不同（官方名 / 图标市场
- *   名 / 用户自装），用 readdir 枚举，不写死两个名字。
- * - Claude Code：市场目录（扁平）与缓存（可能带版本段，legacy 安装落在
- *   `cache/claude-plugins-official/<name>/<version>/`）两种布局都实测。
- * - Qoder：技能目录 `<home>/skills/<name>/hooks/` 就是它的加载路径（install-qoder.js
- *   同源），没有插件缓存分层。
+ * **只认宿主真实加载路径**（轮 14 · P1-1）：ZCode 只从插件缓存根加载 hooks
+ * （`~/.zcode/cli/plugins/cache/<marketplace>/zcode-expert-system[/<version>]/hooks/`），
+ * `~/.zcode/skills/...` 是技能副本，宿主从不从那里加载——旧实现把技能副本当
+ * 部署副本，于是「插件已卸载、技能残留」也报 MOUNTED=true。marketplace 名随
+ * 安装来源不同（官方名 / 图标市场名 / 用户自装），用 readdir 枚举，不写死两个名字。
  *
- * 不做全盘扫描：只枚举上面这些固定根的**一层**子目录。
+ * 不做全盘扫描：只枚举固定根的**一层**子目录。
  */
-function hostPluginGuardFiles(host) {
-  const home = homedir();
-  if (host === 'zcode') {
-    const cacheRoot = join(home, '.zcode', 'cli', 'plugins', 'cache');
-    return listSubdirs(cacheRoot).flatMap(
-      (mp) => guardFilesUnder(join(cacheRoot, mp, 'zcode-expert-system')));
-  }
-  if (host === 'claude-code') {
-    const out = guardFilesUnder(join(home, '.claude', 'plugins', 'marketplaces',
-      'zcode-local', 'zcode-expert-system'));
-    const cacheRoot = join(home, '.claude', 'plugins', 'cache');
-    for (const mp of listSubdirs(cacheRoot)) {
-      out.push(...guardFilesUnder(join(cacheRoot, mp, 'zcode-expert-system')));
-    }
-    return out;
-  }
-  return ['.qoder', '.qoder-cn'].map((dir) => join(
-    home, dir, 'skills', 'zcode-expert-system', 'hooks', 'guard-dispatch.mjs'));
+function pluginGuardFiles() {
+  const cacheRoot = join(homedir(), '.zcode', 'cli', 'plugins', 'cache');
+  return listSubdirs(cacheRoot).flatMap(
+    (mp) => guardFilesUnder(join(cacheRoot, mp, 'zcode-expert-system')));
 }
 
-function pluginGuardPresent(host) {
-  return hostPluginGuardFiles(host).some((p) => {
+function pluginGuardPresent() {
+  return pluginGuardFiles().some((p) => {
     try {
       return statSync(p).isFile();
     } catch {
@@ -1435,61 +1343,33 @@ function pluginGuardPresent(host) {
   });
 }
 
-/** 用户 settings 里是否注册了本守卫（JSON 出现 guard-dispatch.mjs 即算）。 */
-function guardRegisteredInSettings(host) {
-  for (const p of hostConfigCandidates(host)) {
-    const data = readJsonFile(p);
-    if (data && JSON.stringify(data).includes('guard-dispatch.mjs')) return true;
-  }
-  return false;
-}
-
 /**
- * 单宿主 MOUNTED 判定（**宁可误报未挂载，不谎报已防护**）。
- * 每个宿主只读**自己的**证据：别的宿主的 settings/审计不得替它作证（P0-1b）。
+ * ZCode 的 MOUNTED 判定（**宁可误报未挂载，不谎报已防护**）。
+ * 只读 ZCode **自己的**证据（P0-1b）：别的配置/审计不得替它作证。
  *
- * - ZCode：宿主的 hookRunner 构造门是 `config.hooks?.enabled`（已在宿主 bundle
+ * 宿主的 hookRunner 构造门是 `config.hooks?.enabled`（已在宿主 bundle
  *   只读核对），而该 config 只有**一份**权威落点 `~/.zcode/cli/config.json`。
  *   轮 12 起不再看非权威同名文件（`~/.zcode/config.json`、`~/.zcode/settings.json`）：
  *   别的工具往那里写 `enabled:true` 不得造出假 true。读不到该字段一律 false ——
  *   不存在「大概开着」这种中间态；把 off 说成 on 是让老板带着假防护上线。
  *   true 时 basis 带上**胜出文件路径**（`hooks_enabled_true:<path>`），排查用。
  *   **但配置开着不等于守卫会跑**：卸载器默认保留 `hooks.enabled`，插件文件却已删。
- *   所以 true 还要求 `pluginGuardPresent('zcode')`（部署副本在位）；缺失时
+ *   所以 true 还要求 `pluginGuardPresent()`（部署副本在位）；缺失时
  *   `MOUNTED=false` + basis `hooks_enabled_true_plugin_missing:<path>`，把
  *   「卸载后配置还开着」如实报成未挂载，而不是假 true。
- * - Claude / Qoder：没有这个总闸字段，退到两条**可证据化**的路：① 用户
- *   settings 里注册了本守卫；② 本宿主审计已有行（真的跑过，比配置更硬）。
- *   ① 与 ② 都额外要求部署副本在位：settings 只是**声明**（删了插件 settings
- *   条目也还在），审计默认保留——光有任何一个会让「已卸载」继续报 true。
- *   ① 缺副本 → `settings_registered_plugin_missing`（轮 14 · P2-2）；
- *   ② 缺副本 → `audit_stale_plugin_missing`。两条都不成立 → false。
  */
-function mountInfo(host) {
-  const present = pluginGuardPresent(host);
-  if (host === 'zcode') {
-    const p = zcodeConfigPath();
-    const state = hooksEnabledState(p);
-    if (state === 'found_true') {
-      return present
-        ? { mounted: true, basis: `hooks_enabled_true:${p}` }
-        : { mounted: false, basis: `hooks_enabled_true_plugin_missing:${p}` };
-    }
-    if (state === 'found_false') return { mounted: false, basis: 'hooks_enabled_false' };
-    if (state === 'unreadable') return { mounted: false, basis: 'hooks_enabled_unreadable' };
-    return { mounted: false, basis: 'hooks_enabled_missing' };
-  }
-  if (guardRegisteredInSettings(host)) {
+function mountInfo() {
+  const present = pluginGuardPresent();
+  const p = zcodeConfigPath();
+  const state = hooksEnabledState(p);
+  if (state === 'found_true') {
     return present
-      ? { mounted: true, basis: 'host_settings_hook' }
-      : { mounted: false, basis: 'settings_registered_plugin_missing' };
+      ? { mounted: true, basis: `hooks_enabled_true:${p}` }
+      : { mounted: false, basis: `hooks_enabled_true_plugin_missing:${p}` };
   }
-  if (auditLinesOfHost(host) > 0) {
-    return present
-      ? { mounted: true, basis: 'audit_observed' }
-      : { mounted: false, basis: 'audit_stale_plugin_missing' };
-  }
-  return { mounted: false, basis: 'no_mount_evidence' };
+  if (state === 'found_false') return { mounted: false, basis: 'hooks_enabled_false' };
+  if (state === 'unreadable') return { mounted: false, basis: 'hooks_enabled_unreadable' };
+  return { mounted: false, basis: 'hooks_enabled_missing' };
 }
 
 /** 目录可写性（不落盘：只对**已存在的最近祖先**做 access 探测）。 */
@@ -1538,10 +1418,10 @@ function probeSupported(hookJson) {
   return blob.includes('guard-dispatch.mjs') && blob.includes('--probe');
 }
 
-/** 某宿主每个用户目录的最后一条探针行（Qoder 两版各看一遍）。 */
-function lastProbeRecords(host) {
+/** ZCode 用户目录的最后一条探针行。 */
+function lastProbeRecords() {
   const out = [];
-  for (const h of hostHomes(host)) {
+  for (const h of hostHomes()) {
     const p = join(h, 'expert-system', 'guard', 'guard-probe.jsonl');
     let text;
     try {
@@ -1574,9 +1454,9 @@ function lastProbeRecords(host) {
  * 并 `PROBE_SUPPORTED=false`（以首个 PreToolUse 审计行自报兜底）。
  * 旧实现只看配置声明，会把「配了但从未跑过」报成 ok，语义夸大。
  */
-function probeStatus(host, hookJson) {
+function probeStatus(hookJson) {
   const supported = probeSupported(hookJson);
-  const recs = lastProbeRecords(host);
+  const recs = lastProbeRecords();
   const hit = recs.find((r) => r.guard_version === GUARD_VERSION) || null;
   const last = recs.length ? recs[recs.length - 1] : null;
   const seen = last && typeof last.guard_version === 'string' ? last.guard_version : null;
@@ -1584,50 +1464,39 @@ function probeStatus(host, hookJson) {
 }
 
 /** doctor 的 `--host=` 白名单（argv 固定，不接受 stdin/payload 注入）。 */
-const DOCTOR_HOST_ARG = /^--host=(zcode|claude-code|qoder)$/;
+const DOCTOR_HOST_ARG = /^--host=zcode$/;
 
 function doctorHostArg(argv) {
   for (const a of argv || []) {
-    const m = DOCTOR_HOST_ARG.exec(String(a == null ? '' : a));
-    if (m) return m[1];
+    if (DOCTOR_HOST_ARG.test(String(a == null ? '' : a))) return 'zcode';
   }
   return null;
 }
 
-/** 逐宿主 MOUNTED 行（`MOUNTED[zcode|claude|qoder]`），各自只读自己的证据。 */
-const HOST_LABEL = { zcode: 'zcode', 'claude-code': 'claude', qoder: 'qoder' };
-
 function printDoctor(argv = []) {
   const detected = detectHost();
   const forced = doctorHostArg(argv);
-  const identity = detected.host === 'unknown' && !forced
-    ? { host: legacyHostLabel(), source: 'legacy' } : detected;
+  // 判定为 unknown 时审计标签回落 zcode（source=legacy）；首行仍如实报 host=unknown。
+  const identity = hostIdentity();
   const host = forced || identity.host;
   const unknown = !forced && detected.host === 'unknown';
   const pluginRoot = resolve(join(HOOK_DIR, '..'));
-  const hookFile = hostHookFile(host, pluginRoot);
+  const hookFile = hostHookFile(pluginRoot);
   const hookJson = hookFile ? readJsonFile(hookFile) : null;
-  const mount = unknown ? { mounted: false, basis: 'host_unknown' } : mountInfo(host);
+  const zcodeMount = mountInfo();
+  const mount = unknown ? { mounted: false, basis: 'host_unknown' } : zcodeMount;
   const m = modeInfo();
-  // AUDIT_DIR 随**目标宿主**走（`--host=` 或判定结果）：显式指定 zcode 时给的是
-  // ZCode 的审计目录，而不是「本机当前会话恰好落在哪」——否则 HOST 与 AUDIT_DIR 打架。
-  // ZES_GUARD_LOG_DIR 仍最高优先（测试/排障用）。
-  const dirInfo = process.env.ZES_GUARD_LOG_DIR
-    ? { dir: process.env.ZES_GUARD_LOG_DIR, source: 'env' }
-    : { dir: guardDirOfHost(host),
-      source: host === 'claude-code' ? 'claude' : (host === 'qoder' ? 'qoder' : 'zcode') };
+  // AUDIT_DIR 与审计写入同源（auditDirInfo）：ZES_GUARD_LOG_DIR 仍最高优先（测试/排障用）。
+  const dirInfo = auditDirInfo();
   const stats = auditStats(dirInfo.dir);
   const keys = guardKeys();
   const keyPath = keys.length ? keys[0].path : keyCandidates()[0];
-  const probe = probeStatus(host, hookJson);
+  const probe = probeStatus(hookJson);
   const out = [
     // **首行**必须是 MOUNTED：这是唯一能区分真防护与错觉的判据（安装器指引同源）
     unknown ? 'MOUNTED=false (host=unknown)' : `MOUNTED=${mount.mounted}`,
     `MOUNTED_BASIS=${mount.basis}`,
-    ...HOST_IDS.map((h) => {
-      const info = mountInfo(h);
-      return `MOUNTED[${HOST_LABEL[h]}]=${info.mounted} (basis=${info.basis})`;
-    }),
+    `MOUNTED[zcode]=${zcodeMount.mounted} (basis=${zcodeMount.basis})`,
     `HOST=${host}`,
     `HOST_SOURCE=${forced ? 'arg' : identity.source}`,
     `TARGET_HOST=${unknown ? 'unknown' : host}`,

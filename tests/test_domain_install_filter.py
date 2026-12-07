@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
-"""T-2.4 / T-2.5 / T-2.6 按领域过滤部署核心。
+"""T-2.4 / T-2.5 / T-2.6 按领域过滤部署核心（v3.4.0 起仅 ZCode）。
 
 覆盖：
   - ZCode：domains=["frontend-client"] 时，agents 文件集仅含前端领域
     (manager + 该类 expert)，未选领域不写入；插件缓存 + 用户级双侧过滤。
-  - Claude：市场目录 / 旧缓存 agents/ 仅含所选领域。
-  - Qoder：AGENTS_DIR 仅含所选领域；skills 目录不嵌 agents 子树（默认）。
   - 注册表缺失 → 32 域全量（向后兼容）。
-全部写盘均落在 tmp_path 沙箱，不动真实 ~/.zcode / ~/.claude / ~/.qoder。
+全部写盘均落在 tmp_path 沙箱，不动真实 ~/.zcode。
 """
 
 import json
@@ -26,7 +24,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 CATS = json.loads((PROJECT_ROOT / "config" / "categories.json").read_text(encoding="utf-8"))
-VALID_SLUGS = set(CATS.keys())
 
 
 def _frontend_files():
@@ -42,11 +39,9 @@ NON_FRONTEND_MANAGER = "manager-backend-architecture.md"
 
 
 def _sandbox(tmp_path, monkeypatch):
-    """把 HOME / QODER_HOME 都重定向到 tmp_path，绝不写真实用户目录。"""
+    """把 HOME / USERPROFILE 重定向到 tmp_path，绝不写真实用户目录。"""
     home = (tmp_path / "home").resolve()
     home.mkdir()
-    qoder = home / ".qoder"
-    qoder.mkdir(parents=True, exist_ok=True)
 
     drive = home.drive or "C:"
     for key, value in (
@@ -54,10 +49,9 @@ def _sandbox(tmp_path, monkeypatch):
         ("USERPROFILE", str(home)),
         ("HOMEDRIVE", drive),
         ("HOMEPATH", str(home)[len(drive):] if drive else str(home)),
-        ("QODER_HOME", str(qoder)),
     ):
         monkeypatch.setenv(key, value)
-    return dict(os.environ), home, qoder
+    return dict(os.environ), home
 
 
 def _run(env, *args, timeout=300):
@@ -85,38 +79,13 @@ def _plugin_cache_agents(home):
     return out
 
 
-def _claude_cache_agents(home):
-    """Claude agents：marketplace 目录（规格 §2.4.3）+ 旧缓存目录（降级分支）。"""
-    out = set()
-    market = home / ".claude" / "plugins" / "marketplaces" / "zcode-local" / "zcode-expert-system" / "agents"
-    if market.is_dir():
-        out |= {p.name for p in market.glob("*.md")}
-    root = home / ".claude" / "plugins" / "cache" / "claude-plugins-official"
-    if root.exists():
-        for version_dir in root.iterdir():
-            ad = version_dir / "agents"
-            if ad.is_dir():
-                out |= {p.name for p in ad.glob("*.md")}
-    return out
-
-
-def _qoder_agents(qoder):
-    d = qoder / "agents"
-    return {p.name for p in d.glob("*.md")} if d.exists() else set()
-
-
-def _qoder_skill_agents(qoder):
-    d = qoder / "skills" / "zcode-expert-system" / "agents"
-    return d.exists()
-
-
 # ---------------------------------------------------------------------------
 # T-2.4：ZCode 双写双侧过滤（插件缓存 + 用户级 ~/.zcode/agents/）
 # ---------------------------------------------------------------------------
 
 
 def test_zcode_only_frontend_domain(tmp_path, monkeypatch):
-    env, home, _qoder = _sandbox(tmp_path, monkeypatch)
+    env, home = _sandbox(tmp_path, monkeypatch)
     res = _run(env, "--targets", "zcode", "--domains", "frontend-client")
     assert res.returncode == 0, res.stderr
 
@@ -132,7 +101,7 @@ def test_zcode_only_frontend_domain(tmp_path, monkeypatch):
 
 def test_zcode_no_domains_is_full_set(tmp_path, monkeypatch):
     """非 TTY / 未指定 --domains：注册表缺失视为全量，装全部 363 个。"""
-    env, home, _qoder = _sandbox(tmp_path, monkeypatch)
+    env, home = _sandbox(tmp_path, monkeypatch)
     res = _run(env, "--targets", "zcode")
     assert res.returncode == 0, res.stderr
 
@@ -140,46 +109,6 @@ def test_zcode_no_domains_is_full_set(tmp_path, monkeypatch):
     assert len(disk) == 363, f"未指定领域应全量 363，实际 {len(disk)}"
     assert "manager-frontend-client.md" in disk
     assert "manager-backend-architecture.md" in disk
-
-
-# ---------------------------------------------------------------------------
-# T-2.5：Claude 市场目录过滤（旧缓存分支，claude CLI 不可用时走文件复制）
-# ---------------------------------------------------------------------------
-
-
-def test_claude_only_frontend_domain(tmp_path, monkeypatch):
-    env, home, _qoder = _sandbox(tmp_path, monkeypatch)
-    res = _run(env, "--targets", "claude-code", "--domains", "frontend-client")
-    # claude CLI 大概率不可用，走旧缓存分支；该分支仍会复制 agents + 数量校验。
-    assert res.returncode == 0, res.stderr
-
-    disk = _claude_cache_agents(home)
-    assert disk == FRONTEND, f"Claude agents 应只含前端领域，实际：{sorted(disk)}"
-
-
-# ---------------------------------------------------------------------------
-# T-2.6：Qoder agents + skills/agents 副本过滤
-# ---------------------------------------------------------------------------
-
-
-def test_qoder_only_frontend_domain(tmp_path, monkeypatch):
-    env, _home, qoder = _sandbox(tmp_path, monkeypatch)
-    res = _run(env, "--targets", "qoder", "--domains", "frontend-client")
-    assert res.returncode == 0, res.stderr
-
-    disk = _qoder_agents(qoder)
-    assert disk == FRONTEND, f"Qoder agents 应只含前端领域，实际：{sorted(disk)}"
-
-    # P4：默认不嵌 skills/<name>/agents 子树副本。
-    assert not _qoder_skill_agents(qoder), "技能目录不应嵌入 agents/ 副本"
-
-
-def test_qoder_keep_skill_agents_opt_in(tmp_path, monkeypatch):
-    """--keep-skill-agents 时，技能目录嵌入 agents/ 副本（逃生开关）。"""
-    env, _home, qoder = _sandbox(tmp_path, monkeypatch)
-    res = _run(env, "--targets", "qoder", "--domains", "frontend-client", "--keep-skill-agents")
-    assert res.returncode == 0, res.stderr
-    assert _qoder_skill_agents(qoder), "启用 --keep-skill-agents 时应嵌入 agents/ 副本"
 
 
 # ---------------------------------------------------------------------------

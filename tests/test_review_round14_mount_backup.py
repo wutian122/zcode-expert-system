@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""终审轮 14 · 部署副本判定按宿主真实加载路径 + 默认卸载不留整份技能备份。
+"""终审轮 14 · 部署副本判定按 ZCode 真实加载路径 + 默认卸载不留整份技能备份。
 
 **这个文件要抓的破坏**
 
-1. **P1-1 假 true**：`hostPluginGuardFiles('zcode')` 把
+1. **P1-1 假 true**：`pluginGuardFiles()` 把
    `~/.zcode/skills/zcode-expert-system/hooks/guard-dispatch.mjs` 当「部署副本
    在位」。可宿主**只**从插件缓存根加载 hooks（`~/.zcode/cli/plugins/cache/
    <marketplace>/zcode-expert-system[/<version>]/hooks/`），技能副本从不被加载。
@@ -11,13 +11,8 @@
 2. **P1-2 备份堆积**：`PLUGIN_OUTPUTS` 漏登记安装器实际复制的顶层条目
    （至少 `AGENTS.md`、`dispatch.json`），`hasUserFiles` 恒 true →
    「空备份自动清理」永久失效，重装一次堆一份整技能备份。
-3. **P2-1 legacy 路径**：Claude Code 缓存按版本分层
-   （`cache/<marketplace>/zcode-expert-system/<version>/hooks/`），旧探测只认
-   不带版本段的路径 → 真实安装被判「部署副本缺失」。
-4. **P2-2 settings 分支缺前置**：Claude/Qoder 只要 settings 里出现过
-   `guard-dispatch.mjs` 就判 true，即使插件文件已被删除（Qoder 实测：
-   settings 注册 + skills 删除 → `MOUNTED=true`）。settings 是**声明**，不是
-   「会跑」——必须叠加部署副本在位。
+3. **挂载证据只认 ZCode 自己的路径（v3.4.0 起）**：别的宿主家目录
+   （`~/.claude`、`~/.qoder*`）里的 settings 注册与缓存布局一概不参与判定。
 
 **安全闸**（同轮 11/12 与 v3.2.8 矩阵）：HOME 重定向到 tmp_path 并双向断言
 （python expanduser + node os.homedir），用例结束后比对真实宿主目录
@@ -46,7 +41,7 @@ pytestmark = pytest.mark.skipif(
 _REAL_DIRS = (".zcode", ".claude", ".qoder", ".qoder-cn")
 _LEAK_VARS = (
     "ZES_GUARD_HOST", "ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR",
-    "QODER_HOME", "QODER_PRODUCT_ID", "CLAUDE_PLUGIN_ROOT",
+    "CLAUDE_PLUGIN_ROOT",
     "CLAUDE_PROJECT_DIR", "ZCODE_PLUGIN_ROOT", "ZCODE_HOME",
     "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
     "ZES_GUARD_KEY_FILE",
@@ -82,7 +77,6 @@ def sandbox(tmp_path, monkeypatch):
     for key in _LEAK_VARS:
         monkeypatch.delenv(key, raising=False)
     env = dict(os.environ)
-    env["ZES_CLAUDE_INSTALL"] = "legacy"   # 不启动真实 claude CLI
 
     if Path(os.path.expanduser("~")).resolve() != home:
         pytest.skip("无法把 HOME 重定向到沙箱，整批跳过")
@@ -269,86 +263,19 @@ def test_zcode_uninstall_keeps_backup_holding_real_user_file(sandbox):
 
 
 # ---------------------------------------------------------------------------
-# P2-1：Claude 带版本段与不带版本段两种缓存布局
+# P2-3：文档关键句（ZCode 挂载口径 + 卸载保留矩阵）
 # ---------------------------------------------------------------------------
 
-CLAUDE_SETTINGS = {"hooks": {"PreToolUse": [{
-    "matcher": "Agent|Task|Workflow",
-    "hooks": [{"type": "command",
-               "command": 'node "<PLUGIN_ROOT>/hooks/guard-dispatch.mjs"'}],
-}]}}
-
-
-def test_claude_versioned_cache_layout_is_mount_evidence(sandbox):
-    env, home = sandbox
-    write_json(home / ".claude" / "settings.json", CLAUDE_SETTINGS)
-    deploy_guard(home / ".claude" / "plugins" / "cache"
-                 / "claude-plugins-official" / "zcode-expert-system" / "3.2.8"
-                 / "hooks" / "guard-dispatch.mjs")
-    info = doctor(env, "claude-code")
-    assert info["MOUNTED[CLAUDE]"] == "true", (
-        "带版本段的真实缓存布局未被认作部署副本")
-    assert info["MOUNTED_BASIS"] == "host_settings_hook"
-
-
-def test_claude_nonversioned_cache_layout_is_mount_evidence(sandbox):
-    env, home = sandbox
-    write_json(home / ".claude" / "settings.json", CLAUDE_SETTINGS)
-    deploy_guard(home / ".claude" / "plugins" / "cache"
-                 / "claude-plugins-official" / "zcode-expert-system"
-                 / "hooks" / "guard-dispatch.mjs")
-    info = doctor(env, "claude-code")
-    assert info["MOUNTED[CLAUDE]"] == "true"
-
-
-# ---------------------------------------------------------------------------
-# P2-2：settings 注册只是声明，必须叠加部署副本在位
-# ---------------------------------------------------------------------------
-
-def test_claude_settings_registered_but_plugin_missing_is_unmounted(sandbox):
-    env, home = sandbox
-    write_json(home / ".claude" / "settings.json", CLAUDE_SETTINGS)
-    info = doctor(env, "claude-code")
-    assert info["MOUNTED[CLAUDE]"] == "false", (
-        "settings 注册但插件文件已删 → 仍报挂载（假 true）")
-    assert info["first"] == "MOUNTED=false"
-    assert info["MOUNTED_BASIS"] == "settings_registered_plugin_missing", \
-        info["MOUNTED_BASIS"]
-
-
-def test_qoder_settings_registered_but_skills_deleted_is_unmounted(sandbox):
-    """Qoder 实测场景：settings 注册 + `~/.qoder/skills/...` 已删 → 未挂载。"""
-    env, home = sandbox
-    write_json(home / ".qoder" / "settings.json", CLAUDE_SETTINGS)
-    info = doctor(env, "qoder")
-    assert info["MOUNTED[QODER]"] == "false", (
-        "settings 注册 + skills 已删仍报挂载（P2-2 实测假 true）")
-    assert info["MOUNTED_BASIS"] == "settings_registered_plugin_missing", \
-        info["MOUNTED_BASIS"]
-
-
-def test_qoder_settings_registered_and_skills_present_is_mounted(sandbox):
-    """正向对照：settings 注册 + 部署副本在位 → true（语义未被一刀切砍掉）。"""
-    env, home = sandbox
-    write_json(home / ".qoder" / "settings.json", CLAUDE_SETTINGS)
-    deploy_guard(home / ".qoder" / "skills" / "zcode-expert-system"
-                 / "hooks" / "guard-dispatch.mjs")
-    info = doctor(env, "qoder")
-    assert info["MOUNTED[QODER]"] == "true"
-    assert info["MOUNTED_BASIS"] == "host_settings_hook"
-
-
-# ---------------------------------------------------------------------------
-# P2-3：文档关键句（不必全文）
-# ---------------------------------------------------------------------------
-
-def test_docs_name_new_basis_and_legacy_scope():
+def test_docs_name_mount_basis_and_retention():
     cn = README_CN.read_text(encoding="utf-8")
-    assert "settings_registered_plugin_missing" in cn, \
-        "README_CN 未记录 settings_registered_plugin_missing 口径"
-    assert "legacy 降级安装不落 guard.key/mode.default" in cn, \
-        "README_CN 未注明「重装不覆盖 key/mode」仅标准安装成立"
+    assert "hooks_enabled_missing" in cn, \
+        "README_CN 未记录 hooks_enabled_missing 口径"
+    assert "hooks_enabled_true_plugin_missing" in cn, \
+        "README_CN 未记录「hooks 仍开着但插件已卸载」的未挂载口径"
+    assert "重装不换密钥" in cn, \
+        "README_CN 未注明默认卸载保留 guard.key（重装不换密钥）"
 
     en = README.read_text(encoding="utf-8")
-    assert "settings_registered_plugin_missing" in en
-    assert "legacy fallback install does not write guard.key/mode.default" in en
+    assert "hooks_enabled_missing" in en
+    assert "hooks_enabled_true_plugin_missing" in en
+    assert "reinstall keeps the key" in en

@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """全量测试缺陷修复验收测试（RED 阶段先行落笔）。
 
-覆盖 7 条经对抗性复核确认的真缺陷：
+覆盖 6 条经对抗性复核确认的真缺陷：
   H1  安全渗透/SQL注入任务误路由至 data-database（sql 裸词劫持安全语义）
   H2  高置信度分类却无可派专家（conf=1.0 但 selected_expert=None）
   L1  dispatch_manager 无专家时仍返回 status="dispatched"（应为 no_expert）
   M2  openspec_engine cmd_status 不产出 artifactPaths.specs.existingOutputPaths
   M3  workflow_check 对损坏 .status.json 静默置 {}，PARKED 误判 OK
-  M4  install-claude-code.js 非交互运行无 --targets 单选（总全选）
   L2  context-manager _generate_summary 截断原始 JSON 而非语义摘要
 
 TDD 铁律：本文件先红（生产代码未改），实现后转绿。
@@ -254,26 +253,4 @@ def test_l2_summary_contains_key_fields():
     summary = inst._generate_summary(result)
     assert "security-compliance" in summary or "安全" in summary, (
         "摘要未含 category 关键信息：%r" % summary
-    )
-
-
-# ---------------------------------------------------------------------------
-# M4：install-claude-code.js 必须支持 --targets 单选（非交互场景）
-# ---------------------------------------------------------------------------
-
-def test_m4_install_claude_code_targets_flag(tmp_path):
-    """install-claude-code.js --dry-run --targets claude-code 必须只选 claude-code（不全选 zcode）。"""
-    script = PROJECT_ROOT / "scripts" / "install-claude-code.js"
-    env = dict(os.environ)
-    # 非 TTY 环境（subprocess 默认非 TTY）
-    r = subprocess.run(
-        ["node", str(script), "--dry-run", "--targets", "claude-code"],
-        capture_output=True, text=True, shell=False, cwd=str(PROJECT_ROOT),
-        encoding="utf-8", errors="replace", env=env, timeout=60,
-    )
-    out = (r.stdout or "") + (r.stderr or "")
-    # 修复契约：必须只选 claude-code，不得出现「zcode + claude-code」全选
-    assert "claude-code" in out, "未识别 --targets claude-code：%s" % out[:200]
-    assert "zcode + claude-code" not in out, (
-        "--targets claude-code 仍全选两个目标（非交互全选缺陷未修）：%s" % out[:200]
     )

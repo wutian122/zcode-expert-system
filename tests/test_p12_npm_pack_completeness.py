@@ -8,11 +8,9 @@
 npm 的 files 是白名单语义：没列的就不打包，漏一个文件就让部署链断裂，
 而 install.js 静默跳过后仍打印「部署完成」，用户无从发现。
 
-本测试守护两类红线：
-  A. files 白名单覆盖：部署必需组件全部列入 files（或在 always-included
-     名单里），npm pack 产物逐项核对存在。
-  B. 静默跳过禁止：deployClaudeCode 对 manifest 缺失必须 exit 1，
-     不得 return 后继续「部署完成」。
+本测试守护红线：files 白名单覆盖——部署必需组件全部列入 files（或在
+always-included 名单里），npm pack 产物逐项核对存在。v3.4.0 起仅 ZCode
+部署链，Claude Code / Qoder 专用组件已随适配代码一并移除。
 """
 
 import json
@@ -27,9 +25,9 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PKG = PROJECT_ROOT / "package.json"
 
-# 部署链必需的顶层组件（install.js / install-claude-code.js 实际消费）
+# 部署链必需的顶层组件（install.js 实际消费；v3.4.0 起仅 ZCode 部署链，
+# Claude Code / Qoder 专用组件已随适配代码一并移除）
 REQUIRED_PACKED = [
-    ".claude-plugin/plugin.json",
     ".claude-plugin/marketplace.json",
     ".zcode-plugin/plugin.json",
     "SKILL.md",
@@ -43,15 +41,9 @@ REQUIRED_PACKED = [
     "config/experts.json",
     "config/workflow.json",
     "context/context-manager.py",
-    "hooks/claude-hooks.json",
     "hooks/hooks.json",
     "hooks/prepend-global-rules-reminder.mjs",
     "scripts/install.js",
-    "scripts/install-claude-code.js",
-    "scripts/cc-uninstall.js",
-    "scripts/install-qoder.js",
-    "scripts/qoder-agent-records.js",
-    "scripts/target-menu.js",
     "scripts/guard-mode.js",
     "scripts/openspec_engine.py",
     "scripts/workflow_check.py",
@@ -124,28 +116,3 @@ def test_npm_pack_artifact_contains_required_components():
     missing = [r for r in REQUIRED_PACKED if r not in listing and r not in always_included]
     assert not missing, (
         "npm pack 产物缺失：%s（全局安装后将无法完成部署）" % missing)
-
-
-def test_manifest_missing_must_exit_nonzero_not_silent_skip():
-    """deployClaudeCode 对 .claude-plugin/plugin.json 缺失必须 exit 1。
-
-    npm 3.2.2 事故：manifest 缺失时只 log ⚠️ 跳过，主流程继续打印
-    「部署完成」——用户以为装上了，/plugin 里却没有。守卫：源码中该分支
-    不得存在裸 return，必须调用 process.exit(1)。
-    """
-    src = (PROJECT_ROOT / "scripts" / "install.js").read_text(encoding="utf-8")
-    # 定位 deployClaudeCode 内的 manifest 缺失分支（671 行附近，
-    # 用函数名锚定而非行号：先切出 deployClaudeCode 函数体，再找
-    # !fs.existsSync(manifestSrc) 判断）
-    start = src.index("function deployClaudeCode")
-    end = src.index("\nfunction ", start + 10)
-    fn_body = src[start:end]
-    idx = fn_body.find("!fs.existsSync(manifestSrc)")
-    assert idx >= 0, "deployClaudeCode 内未找到 manifestSrc 缺失分支——代码结构变了，请人工核查"
-    # 取该判断行起至其后 15 行作为分支体
-    lines = fn_body[idx:].splitlines()[:15]
-    branch = "\n".join(lines)
-    assert "process.exit(1)" in branch, (
-        "manifest 缺失分支必须 process.exit(1)，当前分支体：\n%s" % branch)
-    assert "return;" not in branch, (
-        "manifest 缺失分支不得裸 return（静默跳过后主流程会打印「部署完成」）：\n%s" % branch)

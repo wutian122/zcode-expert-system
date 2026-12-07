@@ -16,7 +16,7 @@ archive **不依赖** merge 完成，但依赖验证 + 审查 + 同步通过。
 ### delta 唯一来源（硬约束）
 
 ```bash
-python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/zcode-expert-system/scripts/openspec_engine.py" status --change <n>
+python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/openspec_engine.py" status --change <n>
 ```
 
 读取 JSON 输出中的 `artifactPaths.specs.existingOutputPaths` 字段，**只认这个。** 绝不从 `design.md` / `proposal.md` 推断——推断会同步了不该同步的能力。
@@ -39,7 +39,7 @@ python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/z
 ### 校验
 
 ```bash
-python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/zcode-expert-system/scripts/openspec_engine.py" validate-specs
+python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/openspec_engine.py" validate-specs
 ```
 
 幂等。调用方收窄的 delta 子集不得再扩大。
@@ -80,7 +80,7 @@ python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/z
 
 ### 完成度口径
 
-只认 `python "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/zcode-expert-system/scripts/openspec_engine.py" list` 输出的任务完成数（`tasks.md` 的 `- [x]` / `- [X]`），**仅 `x`/`X` 算完成**，空框 `[ ]` 与异形标记（`[~]` 等）一律算未完成。
+只认 `python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/openspec_engine.py" list` 输出的任务完成数（`tasks.md` 的 `- [x]` / `- [X]`），**仅 `x`/`X` 算完成**，空框 `[ ]` 与异形标记（`[~]` 等）一律算未完成。
 
 ### 归档动作
 

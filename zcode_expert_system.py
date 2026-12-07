@@ -1352,13 +1352,7 @@ def dispatch_manager(category, task_description, selected_expert, top_candidates
 
 
 def _qualified_subagent_type(expert_name):
-    """按运行平台决定子代理派发名。
-
-    Claude Code 要求 <插件名>:<frontmatter.name> 的限定形式；
-    ZCode 使用中文裸名。用 CLAUDE_PLUGIN_ROOT 是否注入作判据。
-    """
-    if os.environ.get("CLAUDE_PLUGIN_ROOT"):
-        return "zcode-expert-system:%s" % expert_name
+    """子代理派发名（仅 ZCode 宿主）：专家中文裸名。"""
     return expert_name
 
 

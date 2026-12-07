@@ -181,7 +181,6 @@ def test_version_strings_agree():
         "package-lock.json": load_json("package-lock.json")["version"],
         "package-lock.json(packages[''])": load_json("package-lock.json")["packages"][""]["version"],
         ".zcode-plugin/plugin.json": load_json(".zcode-plugin/plugin.json")["version"],
-        ".claude-plugin/plugin.json": load_json(".claude-plugin/plugin.json")["version"],
         ".claude-plugin/marketplace.json": load_json(
             ".claude-plugin/marketplace.json")["plugins"][0]["version"],
         "config/workflow.json": load_json("config/workflow.json")["version"],

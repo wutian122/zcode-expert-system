@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * ZCode Expert System - CLI 入口
  *
@@ -6,16 +5,15 @@
  *   zcode-expert-system install
  *   zcode-expert-system uninstall
  *
- * 所有平台（ZCode / Claude Code / Qoder）均通过这两个命令的交互菜单选择。
- * 平台专用脚本是内部实现，不再暴露独立 CLI 子命令。
+ * 仅适配 ZCode 宿主。
  */
 
 const HELP = `
 ZCode 专家体系 - CLI 工具
 
 用法:
-  zcode-expert-system install      交互式选择 ZCode / Claude Code / Qoder 安装
-  zcode-expert-system uninstall    交互式选择 ZCode / Claude Code / Qoder 卸载
+  zcode-expert-system install      交互式选择 ZCode 安装
+  zcode-expert-system uninstall    交互式选择 ZCode 卸载
 
 选项:
   --dry-run                        预演，不改动磁盘

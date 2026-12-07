@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """installed_domains — 已安装领域注册表读写 + 宿主识别（T-1.1 / T-1.3）。
 
-注册表格式（`~/.＜host实际目录＞/expert-system/installed-domains.json`）：
+注册表格式（`~/.zcode/expert-system/installed-domains.json`）：
 
     {"version":"3.4.0","host":"zcode",
      "domains":["frontend-client",...],"updatedAt":"..."}
@@ -10,12 +10,12 @@
 设计要点：
 - 向后兼容：注册表不存在 / 不可读 / JSON 损坏 → 视为全量安装（32 类全集）。
   老用户升级（P2=A 之前的历史全量安装）无注册表，不得因缺文件而全量阻断。
-- 按宿主分开：`zcode`→`~/.zcode`、`claude-code`→`~/.claude`、
-  `qoder`→`QODER_HOME` 或探测 `.qoder`/`.qoder-cn`（与 guard `hostHomes` 同源）。
-- `detect_host()` 对齐 Node 侧 `HOST_ENV_SIGNALS`（`hooks/guard-dispatch.mjs:133-140`）：
-  `ZES_GUARD_HOST` 最高，其次 zcode > qoder > claude-code，再退目录推断
-  （zcode > claude-code > qoder），都无 → unknown。
-  **不触碰** `_qualified_subagent_type`（`zcode_expert_system.py:1294-1302`）旧契约。
+- 仅 ZCode 宿主（v3.4.0 起）：Claude Code / Qoder 适配已移除，注册表固定落 `~/.zcode`。
+- `detect_host()` 对齐 Node 侧 `HOST_ENV_SIGNALS`（与 `hooks/guard-dispatch.mjs` 同源）：
+  `ZES_GUARD_HOST` 最高，其次 ZCODE_* 宿主信号，再退目录推断（`~/.zcode` 存在），
+  都无 → unknown。ZCode 会话会同时注入 `CLAUDE_PROJECT_DIR` 等 CLAUDE_* 变量，
+  它们**不是**宿主信号。
+  **不触碰** `_qualified_subagent_type` 旧契约。
 - `load_installed_domains()` 用 `functools.lru_cache(maxsize=4)` 按宿主键缓存；
   安装/卸载写注册表后调 `invalidate_installed_domains()` 失效。
 
@@ -43,19 +43,16 @@ __all__ = [
     "HOST_INFER_ORDER",
 ]
 
-# 显式宿主信号（与 hooks/guard-dispatch.mjs:133-138 的 HOST_ENV_SIGNALS 逐字一致）。
-# 顺序即判定顺序：zcode > qoder > claude-code（Qoder 是 Claude 兼容 fork，须先于 claude）。
+# 显式宿主信号（与 hooks/guard-dispatch.mjs 的 HOST_ENV_SIGNALS 逐字一致）。
 HOST_ENV_SIGNALS = (
     ("zcode", ("ZCODE_PLUGIN_ROOT", "ZCODE_HOME", "ZCODE_SESSION_ID",
                "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION")),
-    ("qoder", ("QODER_HOME", "QODER_PRODUCT_ID")),
-    ("claude-code", ("CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR")),
 )
 
-# 无显式信号时的目录推断顺序（对齐 hooks/guard-dispatch.mjs:140 的 HOST_INFER_ORDER）。
-HOST_INFER_ORDER = ("zcode", "claude-code", "qoder")
+# 无显式信号时的目录推断顺序（对齐 hooks/guard-dispatch.mjs 的 HOST_INFER_ORDER）。
+HOST_INFER_ORDER = ("zcode",)
 
-_HOST_IDS = ("zcode", "claude-code", "qoder")
+_HOST_IDS = ("zcode",)
 
 
 def _home() -> str:
@@ -69,32 +66,12 @@ def _is_dir(path: str) -> bool:
         return False
 
 
-def _qoder_home():
-    """Qoder 用户级目录：QODER_HOME > ~/.qoder（存在）> ~/.qoder-cn（存在）> None。"""
-    env = os.environ.get("QODER_HOME")
-    if env:
-        return env
-    std = os.path.join(_home(), ".qoder")
-    if _is_dir(std):
-        return std
-    cn = os.path.join(_home(), ".qoder-cn")
-    return cn if _is_dir(cn) else None
-
-
-def _host_homes(host: str):
-    """宿主用户级目录候选（qoder 两版各自独立，与 guard hostHomes 同源）。"""
-    if host == "qoder":
-        return [os.path.join(_home(), ".qoder"), os.path.join(_home(), ".qoder-cn")]
-    return [os.path.join(_home(), ".claude" if host == "claude-code" else ".zcode")]
-
-
 def detect_host() -> str:
-    """宿主判定，返回 str ∈ {zcode, claude-code, qoder, unknown}。
+    """宿主判定，返回 str ∈ {zcode, unknown}。
 
     1. ZES_GUARD_HOST（显式强制，须为合法宿主 id）最高优先；
-    2. 显式信号按 HOST_ENV_SIGNALS 顺序，先命中先返回（zcode > qoder > claude-code）；
-    3. 目录证据按 HOST_INFER_ORDER（zcode > claude-code > qoder）：
-       expert-system/guard 存在(2) > 家目录存在(1) > 无(0)；
+    2. 显式信号按 HOST_ENV_SIGNALS，先命中先返回；
+    3. 目录证据：expert-system/guard 存在(2) > 家目录存在(1) > 无(0)；
     4. 都无 → unknown。
 
     **不修改** `_qualified_subagent_type` 旧契约（派发名格式与宿主识别是两件事）。
@@ -107,37 +84,21 @@ def detect_host() -> str:
         if any(os.environ.get(v) for v in vars_):
             return host
 
-    best = "unknown"
-    score = 0
-    for host in HOST_INFER_ORDER:
-        s = 0
-        for h in _host_homes(host):
-            if _is_dir(os.path.join(h, "expert-system", "guard")):
-                s = 2
-                break
-            if _is_dir(h):
-                s = 1
-        if s > score:
-            best = host
-            score = s
-    return best
+    zcode_home = os.path.join(_home(), ".zcode")
+    if _is_dir(os.path.join(zcode_home, "expert-system", "guard")) \
+            or _is_dir(zcode_home):
+        return "zcode"
+    return "unknown"
 
 
 def installed_registry_path(host: str) -> str:
-    """注册表绝对路径 `<hostHome>/expert-system/installed-domains.json`。
+    """注册表绝对路径 `~/.zcode/expert-system/installed-domains.json`。
 
-    host ∈ {zcode, claude-code, qoder}；未知 host 抛 ValueError。
+    host 仅支持 'zcode'；其他值抛 ValueError。
     """
-    if host == "zcode":
-        base = os.path.join(_home(), ".zcode")
-    elif host == "claude-code":
-        base = os.path.join(_home(), ".claude")
-    elif host == "qoder":
-        qh = _qoder_home()
-        base = qh if qh else os.path.join(_home(), ".qoder")
-    else:
+    if host != "zcode":
         raise ValueError("unknown host: %r（应为 %s）" % (host, _HOST_IDS))
-    return os.path.join(base, "expert-system", "installed-domains.json")
+    return os.path.join(_home(), ".zcode", "expert-system", "installed-domains.json")
 
 
 @lru_cache(maxsize=4)

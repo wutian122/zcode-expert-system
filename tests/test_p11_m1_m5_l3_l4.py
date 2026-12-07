@@ -4,10 +4,11 @@
   M1  棘轮（规模只能升不能降）：_apply_ledger_scale_conflict 已有 downgrade 判定，
       但 detail 仅 "（疑似降级）" 提示；本修复让降级时产独立 reason=ratchet_downgrade，
       使门禁报告可机械识别降级，而非混在 scale_conflict 里。
-  M5  claude-hooks.json 与 hooks.json：两份配置各自正确加载，但缺一致性守卫测试，
-      防止未来单侧改动漂移（如 timeout 单位、环境变量名、事件名）。
-  L3  install.js:705 注释：经双平台核查确认注释与实际 hooks.json type:process 一致，
-      无需修复（撤销此条）；本文件仅加守卫注释测试，锁定"注释与实际一致"。
+  M5  hooks.json 契约守卫：合法 JSON、注册三类事件、钩子为 type:process、
+      使用 ZCODE_PLUGIN_ROOT、声明超时（v3.4.0 起仅 ZCode，原「两份配置一致」
+      的对偶断言随 Claude Code 适配移除）。
+  L3  hooks.json 实际 type 与守卫/安装器假设的 process 型一致（process 型钩子
+      schema 无 env 字段，模式默认值才必须落用户级文件）。
   L4  覆盖盲区：为 openspec_engine cmd_status 的 specs/artifacts 分支、
       workflow_check normalize_scale 非字符串分支、_apply_ledger_scale_conflict
       的 recorded is None 且 scale_key != readonly 静默分支补测试。
@@ -16,8 +17,6 @@ TDD 铁律：本文件先红（生产代码未改），实现后转绿。
 """
 
 import json
-import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -31,7 +30,6 @@ from scripts import workflow_check as wc  # noqa: E402
 
 ENGINE = PROJECT_ROOT / "scripts" / "openspec_engine.py"
 INSTALL_JS = PROJECT_ROOT / "scripts" / "install.js"
-CLAUDE_HOOKS = PROJECT_ROOT / "hooks" / "claude-hooks.json"
 ZCODE_HOOKS = PROJECT_ROOT / "hooks" / "hooks.json"
 
 
@@ -97,56 +95,56 @@ def test_m1_upgrade_still_fails_without_downgrade_reason(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# M5：claude-hooks.json 与 hooks.json 关键字段一致性守卫
+# M5：hooks.json 契约守卫（仅 ZCode 一份 hook 配置）
 # ---------------------------------------------------------------------------
 
-def test_m5_both_hooks_json_valid():
-    """两份 hooks 配置均为合法 JSON，且注册同一事件 UserPromptSubmit。"""
-    for p in (CLAUDE_HOOKS, ZCODE_HOOKS):
-        data = json.loads(p.read_text(encoding="utf-8"))
-        assert "UserPromptSubmit" in data.get("hooks", {}), (
-            "%s 未注册 UserPromptSubmit" % p.name
-        )
+def _hook_entries(data, event):
+    """某事件下的全部钩子条目。"""
+    return [h for group in data["hooks"][event] for h in group["hooks"]]
 
 
-def test_m5_timeout_semantically_equivalent():
-    """claude-hooks.json 的 timeout=3（秒）与 hooks.json 的 timeoutMs=3000（毫秒）语义等价。"""
-    c = json.loads(CLAUDE_HOOKS.read_text(encoding="utf-8"))
-    z = json.loads(ZCODE_HOOKS.read_text(encoding="utf-8"))
-    c_timeout = c["hooks"]["UserPromptSubmit"][0]["hooks"][0].get("timeout")
-    z_timeout = z["hooks"]["UserPromptSubmit"][0]["hooks"][0].get("timeoutMs")
-    assert c_timeout is not None and z_timeout is not None, "两份配置均须声明超时"
-    # 3 秒 == 3000 毫秒
-    assert c_timeout * 1000 == z_timeout, (
-        "超时语义不等价：claude timeout=%ss vs zcode timeoutMs=%sms" % (c_timeout, z_timeout)
-    )
+def test_m5_hooks_json_valid_and_registers_three_events():
+    """hooks.json 为合法 JSON，且注册 SessionStart / UserPromptSubmit / PreToolUse。"""
+    data = json.loads(ZCODE_HOOKS.read_text(encoding="utf-8"))
+    for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):
+        assert _hook_entries(data, event), "hooks.json 未注册 %s" % event
 
 
-def test_m5_env_var_names_match_platform():
-    """claude-hooks.json 用 CLAUDE_PLUGIN_ROOT，hooks.json 用 ZCODE_PLUGIN_ROOT。"""
-    c = json.loads(CLAUDE_HOOKS.read_text(encoding="utf-8"))
-    z = json.loads(ZCODE_HOOKS.read_text(encoding="utf-8"))
-    c_cmd = c["hooks"]["UserPromptSubmit"][0]["hooks"][0].get("command", "")
-    z_args = z["hooks"]["UserPromptSubmit"][0]["hooks"][0].get("args", [])
-    assert "CLAUDE_PLUGIN_ROOT" in c_cmd, "claude-hooks.json 须用 CLAUDE_PLUGIN_ROOT"
-    z_cmd_str = " ".join(z_args)
-    assert "ZCODE_PLUGIN_ROOT" in z_cmd_str, "hooks.json 须用 ZCODE_PLUGIN_ROOT"
+def test_m5_hooks_json_uses_zcode_plugin_root_and_timeout():
+    """每个钩子都经 ZCODE_PLUGIN_ROOT 定位脚本，并声明正数 timeoutMs。"""
+    data = json.loads(ZCODE_HOOKS.read_text(encoding="utf-8"))
+    for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):
+        for h in _hook_entries(data, event):
+            args = h.get("args", [])
+            assert any("${ZCODE_PLUGIN_ROOT}/hooks/" in a for a in args), (
+                "%s 的钩子须经 ZCODE_PLUGIN_ROOT 定位：%r" % (event, args))
+            assert isinstance(h.get("timeoutMs"), int) and h["timeoutMs"] > 0, (
+                "%s 的钩子须声明正数 timeoutMs：%r" % (event, h))
 
 
 # ---------------------------------------------------------------------------
-# L3：install.js 注释与 hooks.json 实际 type 一致（守卫，防漂移）
+# L3：hooks.json 实际 type 为 process（守卫与安装器的共同假设）
 # ---------------------------------------------------------------------------
 
-def test_l3_install_js_comment_matches_hooks_json_type():
-    """install.js:705 注释称 hooks.json 为 type:process，hooks.json 实际须为 type:process。"""
+def test_l3_hooks_json_type_is_process():
+    """hooks.json 的全部钩子为 type:process（process 型 schema 无 env 字段，
+    守卫模式默认值因此必须落用户级 mode.default）。"""
+    data = json.loads(ZCODE_HOOKS.read_text(encoding="utf-8"))
+    for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):
+        for h in _hook_entries(data, event):
+            assert h.get("type") == "process", (
+                "hooks.json %s 的钩子 type 应为 process，实际 %r" % (event, h.get("type")))
+    # 插件清单**不得**再显式声明 hooks：ZCode 自动发现 <pluginRoot>/hooks/hooks.json，
+    # 清单再声明一次会被登记两遍 → 插件页报 "Duplicate plugin hooks file ignored"。
+    # hooks.json 放插件根 hooks/ 即可被加载，无需清单声明。
+    manifest = json.loads((PROJECT_ROOT / ".zcode-plugin" / "plugin.json")
+                          .read_text(encoding="utf-8"))
+    assert "hooks" not in manifest, (
+        "插件清单不得声明 hooks 字段（会被 ZCode 登记两遍 → Duplicate 告警）：%r"
+        % manifest.get("hooks"))
     src = INSTALL_JS.read_text(encoding="utf-8")
-    z = json.loads(ZCODE_HOOKS.read_text(encoding="utf-8"))
-    z_type = z["hooks"]["UserPromptSubmit"][0]["hooks"][0].get("type")
-    assert z_type == "process", "hooks.json 实际 type 应为 process，实际 %r" % z_type
-    # 注释必须提到 type: process（大小写不敏感）
-    assert re.search(r"type:\s*process", src, re.I), (
-        "install.js 注释未声明 hooks.json 为 type:process——注释与实际漂移"
-    )
+    assert "hooks: 'hooks/hooks.json'" not in src, (
+        "install.js 生成的插件清单不得再写 hooks 字段（自动发现即可）")
 
 
 # ---------------------------------------------------------------------------

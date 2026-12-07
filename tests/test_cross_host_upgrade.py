@@ -54,8 +54,6 @@ for _s in WORKFLOW_DOMAINS:
 def _sandbox(tmp_path, monkeypatch):
     home = (tmp_path / "home").resolve()
     home.mkdir()
-    qoder = home / ".qoder"
-    qoder.mkdir(parents=True, exist_ok=True)
     drive = home.drive or "C:"
     env = dict(os.environ)
     env.update({
@@ -63,8 +61,6 @@ def _sandbox(tmp_path, monkeypatch):
         "USERPROFILE": str(home),
         "HOMEDRIVE": drive,
         "HOMEPATH": str(home)[len(drive):] if drive else str(home),
-        "QODER_HOME": str(qoder),
-        "ZES_CLAUDE_INSTALL": "legacy",
         "ZES_GUARD_HOST": "zcode",
     })
     return env, home

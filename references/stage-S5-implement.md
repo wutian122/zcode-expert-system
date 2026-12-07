@@ -38,7 +38,7 @@
 ### 2. 任务 brief
 
 ```bash
-bash "${CLAUDE_PLUGIN_ROOT:-${ZCODE_PLUGIN_ROOT:-$QODER_PLUGIN_ROOT}}/skills/zcode-expert-system/scripts/sdd/task-brief" <plan.md> <N>
+bash "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/sdd/task-brief" <plan.md> <N>
 ```
 
 brief 是实施者**唯一**的任务信息来源。不往派发 prompt 灌历史摘要——文件交接。

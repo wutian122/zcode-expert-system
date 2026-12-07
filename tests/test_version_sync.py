@@ -66,7 +66,6 @@ def test_versions_agree_across_json_files():
         "config/workflow.json",
         "config/experts.json",
         ".zcode-plugin/plugin.json",
-        ".claude-plugin/plugin.json",
         ".claude-plugin/marketplace.json",
     ]
     for rel in json_files:

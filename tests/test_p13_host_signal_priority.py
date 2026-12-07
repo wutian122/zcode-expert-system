@@ -1,13 +1,14 @@
-"""P0-1 回归：ZCode 会话会同时注入 CLAUDE_*，宿主判定不得被误判为 claude-code。
+"""宿主信号回归（P0-1）：ZCode 会话会同时注入 CLAUDE_*，宿主判定不得被误判。
 
-背景（2026-12-01 实测）：ZCode 会话 env 含 CLAUDE_PROJECT_DIR / CLAUDE_SESSION_ID，
-而 ZCODE_PLUGIN_ROOT / ZCODE_HOME 未设置；旧 HOST_ENV_SIGNALS 把 claude-code 排在
-首位且 zcode 只认 PLUGIN_ROOT/HOME，导致 HOST=claude-code、审计落 ~/.claude。
+背景（2026-12-01 实测；2026-12-04 于 ZCode 4.1.2 复测）：ZCode 会话 env 含
+CLAUDE_PROJECT_DIR / CLAUDE_SESSION_ID / CLAUDE_CODE_SESSION_ID，
+而 ZCODE_PLUGIN_ROOT / ZCODE_HOME 未设置。旧 HOST_ENV_SIGNALS 曾据此把 ZCode
+判成 claude-code（审计落 ~/.claude、doctor 默认报 MOUNTED=false）。
 
-契约：
-  1. ZES_GUARD_HOST 显式 > zcode 信号 > qoder 信号 > claude 信号；
-  2. 真实 Claude Code 会话（无 ZCODE_*/QODER_*）仍判 claude-code；
-  3. Qoder（Claude 兼容 fork，可能同时注入 CLAUDE_*）判 qoder。
+契约（v3.4.0 起仅适配 ZCode）：
+  1. 宿主信号只认 ZCODE_*：ZES_GUARD_HOST=zcode 显式 > ZCODE_* 信号 > ~/.zcode 目录推断；
+  2. CLAUDE_* 不是宿主信号；Qoder 信号不再被识别；
+  3. 都没有 → 首行 `MOUNTED=false (host=unknown)`、`TARGET_HOST=unknown`，rc 仍为 0。
 """
 
 import os
@@ -23,7 +24,7 @@ GUARD = PROJECT_ROOT / "hooks" / "guard-dispatch.mjs"
 pytestmark = pytest.mark.skipif(
     shutil.which("node") is None, reason="环境无 node，跳过宿主信号优先级测试")
 
-# 父进程真实 env 必须整体剔除，否则本机 ZCode 会话的 CLAUDE_*/ZCODE_* 会污染判定。
+# 父进程真实 env 必须整体剔除，否则本机 ZCode 会话注入的变量会污染判定。
 _LEAK = (
     "ZES_GUARD_HOST", "ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR", "ZES_GUARD_KEY_FILE",
     "QODER_HOME", "QODER_PRODUCT_ID", "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR",
@@ -33,54 +34,115 @@ _LEAK = (
 )
 
 
-def _doctor_host(env_extra):
-    """清空泄漏变量后注入 env_extra，返回 doctor 的 HOST= 值。"""
+def _doctor(env_extra, home, *extra_args):
+    """清空泄漏变量、HOME 指向沙箱后跑只读 doctor，返回 (首行, {KEY: value})。"""
     env = {k: v for k, v in os.environ.items() if k not in _LEAK}
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
     env.update(env_extra)
     p = subprocess.run(
-        ["node", str(GUARD), "--doctor"], input=b"", capture_output=True,
-        cwd=str(PROJECT_ROOT), env=env, timeout=60)
+        ["node", str(GUARD), "--doctor", *extra_args], input=b"",
+        capture_output=True, cwd=str(PROJECT_ROOT), env=env, timeout=60)
     out = p.stdout.decode("utf-8", "replace")
-    assert p.returncode == 0, p.stderr.decode("utf-8", "replace")
-    host = None
-    for line in out.splitlines():
-        if line.startswith("HOST="):
-            host = line.split("=", 1)[1].strip()
-    assert host, out
-    return host
+    assert p.returncode == 0, p.stderr.decode("utf-8", "replace") + out
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    assert lines, out
+    fields = {}
+    for ln in lines[1:]:
+        key, sep, value = ln.partition("=")
+        if sep:
+            fields.setdefault(key.strip(), value.strip())
+    return lines[0], fields
 
 
-def test_zcode_session_with_claude_signals_is_zcode():
+def test_zcode_session_with_claude_signals_is_zcode(tmp_path):
     """ZCode 主症状：CLAUDE_PROJECT_DIR + ZCODE_SESSION_ID → 必须 zcode。"""
-    assert _doctor_host({
+    _, f = _doctor({
         "CLAUDE_PROJECT_DIR": "E:/proj",
         "CLAUDE_SESSION_ID": "sess_x",
         "ZCODE_SESSION_ID": "sess_x",
-    }) == "zcode"
+    }, tmp_path)
+    assert f["HOST"] == "zcode"
+    assert f["HOST_SOURCE"] == "explicit"
+    assert f["TARGET_HOST"] == "zcode"
 
 
-def test_qoder_with_claude_signals_is_qoder():
-    """Qoder 是 Claude 兼容 fork：CLAUDE_PROJECT_DIR + QODER_HOME → 必须 qoder。"""
-    assert _doctor_host({
+def test_claude_only_signals_are_not_a_host(tmp_path):
+    """只有 CLAUDE_*（ZCode 也会注入的兼容变量）不构成宿主信号：空 HOME → unknown。"""
+    first, f = _doctor({
+        "CLAUDE_PROJECT_DIR": "E:/proj",
+        "CLAUDE_SESSION_ID": "sess_x",
+        "CLAUDE_CODE_SESSION_ID": "sess_x",
+    }, tmp_path)
+    assert f["TARGET_HOST"] == "unknown"
+    assert first == "MOUNTED=false (host=unknown)"
+    assert f["MOUNTED_BASIS"] == "host_unknown"
+
+
+def test_qoder_signals_are_not_a_host(tmp_path):
+    """Qoder 信号不再被识别。"""
+    _, f = _doctor({"QODER_HOME": "C:/qoder", "QODER_PRODUCT_ID": "x"}, tmp_path)
+    assert f["TARGET_HOST"] == "unknown"
+
+
+def test_zcode_runtime_env_signal(tmp_path):
+    """ZCODE_RUNTIME_ENV 是 ZCode 实注入变量，应作为 zcode 信号。"""
+    _, f = _doctor({"ZCODE_RUNTIME_ENV": "production"}, tmp_path)
+    assert f["HOST"] == "zcode"
+    assert f["HOST_SOURCE"] == "explicit"
+
+
+def test_explicit_host_still_wins(tmp_path):
+    """ZES_GUARD_HOST 最高优先，不被任何宿主 env 覆盖。"""
+    _, f = _doctor({
+        "ZES_GUARD_HOST": "zcode",
         "CLAUDE_PROJECT_DIR": "E:/proj",
         "QODER_HOME": "C:/qoder",
-    }) == "qoder"
+    }, tmp_path)
+    assert f["HOST"] == "zcode"
+    assert f["HOST_SOURCE"] == "explicit"
+    assert f["TARGET_HOST"] == "zcode"
 
 
-def test_pure_claude_stays_claude():
-    """真实 Claude Code 会话（无 ZCODE_*/QODER_*）→ 仍 claude-code。"""
-    assert _doctor_host({"CLAUDE_PROJECT_DIR": "E:/proj"}) == "claude-code"
+def test_host_arg_forces_zcode_when_undetectable(tmp_path):
+    """`--host=zcode` 显式指定目标宿主：即使判定不出宿主（空 HOME、无信号）也按 zcode 诊断。"""
+    first, f = _doctor({}, tmp_path, "--host=zcode")
+    assert f["HOST"] == "zcode"
+    assert f["HOST_SOURCE"] == "arg"
+    assert f["TARGET_HOST"] == "zcode"
+    assert first.startswith("MOUNTED=") and "host=unknown" not in first
+    assert f["MOUNTED_BASIS"] == "hooks_enabled_missing"
+    assert "/hooks/hooks.json (exists=true" in f["HOOK_FILE"].replace("\\", "/")
+    assert ".zcode" in f["AUDIT_DIR"] and "expert-system" in f["AUDIT_DIR"]
 
 
-def test_zcode_runtime_env_signal():
-    """ZCODE_RUNTIME_ENV 是 ZCode 实注入变量，应作为 zcode 信号。"""
-    assert _doctor_host({"ZCODE_RUNTIME_ENV": "production"}) == "zcode"
+def test_explicit_host_rejects_removed_hosts(tmp_path):
+    """已移除宿主的强制值/`--host=` 参数都不生效：回落到判定结果（空 HOME → unknown）。"""
+    for removed in ("claude-code", "qoder"):
+        _, f = _doctor({"ZES_GUARD_HOST": removed,
+                        "CLAUDE_PROJECT_DIR": "E:/proj"}, tmp_path)
+        assert f["TARGET_HOST"] == "unknown", removed
+        assert f["HOST"] == "zcode", "unknown 时审计标签应回落 zcode：%r" % f
+        assert f["HOST_SOURCE"] == "legacy"
+
+        _, f = _doctor({}, tmp_path, "--host=" + removed)
+        assert f["TARGET_HOST"] == "unknown", removed
+        assert f["HOST_SOURCE"] == "legacy", "--host=%s 不应被当作 arg 接受" % removed
 
 
-def test_explicit_host_still_wins():
-    """ZES_GUARD_HOST 最高优先，不被任何宿主 env 覆盖。"""
-    assert _doctor_host({
-        "ZES_GUARD_HOST": "qoder",
-        "ZCODE_SESSION_ID": "sess_x",
-        "CLAUDE_PROJECT_DIR": "E:/proj",
-    }) == "qoder"
+def test_zcode_dir_infers_zcode(tmp_path):
+    """无任何信号时按 ~/.zcode 目录证据推断为 zcode（source=legacy）。"""
+    (tmp_path / ".zcode").mkdir()
+    _, f = _doctor({}, tmp_path)
+    assert f["HOST"] == "zcode"
+    assert f["HOST_SOURCE"] == "legacy"
+    assert f["TARGET_HOST"] == "zcode"
+
+
+def test_other_host_dirs_do_not_infer(tmp_path):
+    """别的宿主家目录存在不参与推断。"""
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".qoder").mkdir()
+    first, f = _doctor({}, tmp_path)
+    assert f["TARGET_HOST"] == "unknown"
+    assert first == "MOUNTED=false (host=unknown)"

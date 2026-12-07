@@ -30,10 +30,11 @@ import zcode_expert_system as zes  # noqa: E402
 
 
 def _valid_subagent_types():
-    """子代理派发名的合法集合（中文裸名 + Claude Code 限定名）。
+    """子代理派发名的合法集合（中文裸名 + ZCode 插件前缀名）。
 
-    ZCode 环境：中文裸名（如「后端架构师」）
-    Claude Code 环境：插件名:中文名（如「zcode-expert-system:后端架构师」）
+    裸名（如「后端架构师」）来自用户级 agents/；插件前缀名
+    （如「zcode-expert-system:后端架构师」）来自插件缓存 agents/。
+    两者都是 ZCode 注册的子代理；本插件的派发单恒用裸名。
     """
     import json
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "experts.json")
@@ -124,31 +125,29 @@ def test_build_dispatch_for_expert_专家名不存在抛ValueError():
     )
 
 
-def test_qualified_subagent_type_by_platform():
-    """平台探测：Claude Code 环境输出限定名，ZCode 环境保持中文裸名。
+def test_qualified_subagent_type_is_bare_chinese_name():
+    """派发名恒为专家中文裸名（仅 ZCode 宿主），不随环境变量切换格式。
 
-    - CLAUDE_PLUGIN_ROOT 存在（Claude Code）→ zcode-expert-system:<中文名>
-    - CLAUDE_PLUGIN_ROOT 不存在（ZCode / CI）→ 中文裸名
+    ZCode 会话会注入 CLAUDE_PROJECT_DIR 等 CLAUDE_* 兼容变量；即使存在
+    CLAUDE_PLUGIN_ROOT（旧版据此切到「插件名:中文名」限定形式），派发名也
+    不得改变。两处同构函数（zcode_expert_system / zcode_dev_workflow）一并锁定。
     """
     import os as _os
+    import zcode_dev_workflow as wf
     _orig = _os.environ.get("CLAUDE_PLUGIN_ROOT")
 
     try:
-        # Claude Code 环境：设置 CLAUDE_PLUGIN_ROOT
-        _os.environ["CLAUDE_PLUGIN_ROOT"] = "/tmp/fake-plugin-root"
-        out = zes.build_dispatch_for_expert("后端架构师", "测试任务")
-        assert out["dispatch"]["subagent_type"] == "zcode-expert-system:后端架构师", (
-            "Claude Code 环境下 subagent_type 应为 zcode-expert-system:后端架构师，"
-            "实际 %r" % out["dispatch"]["subagent_type"]
-        )
-
-        # ZCode 环境：清除 CLAUDE_PLUGIN_ROOT
-        _os.environ.pop("CLAUDE_PLUGIN_ROOT", None)
-        out = zes.build_dispatch_for_expert("后端架构师", "测试任务")
-        assert out["dispatch"]["subagent_type"] == "后端架构师", (
-            "ZCode 环境下 subagent_type 应为后端架构师，"
-            "实际 %r" % out["dispatch"]["subagent_type"]
-        )
+        for env_value in (None, "/tmp/fake-plugin-root"):
+            if env_value is None:
+                _os.environ.pop("CLAUDE_PLUGIN_ROOT", None)
+            else:
+                _os.environ["CLAUDE_PLUGIN_ROOT"] = env_value
+            assert zes._qualified_subagent_type("后端架构师") == "后端架构师"
+            assert wf._qualified_subagent_type("后端架构师") == "后端架构师", (
+                "CLAUDE_PLUGIN_ROOT=%r 时派发名不得变成限定形式" % env_value)
+        # 降级场景：空名原样返回，由调用方的降级分支处理
+        assert wf._qualified_subagent_type(None) is None
+        assert wf._qualified_subagent_type("") == ""
     finally:
         # 恢复原始环境变量
         if _orig is not None:

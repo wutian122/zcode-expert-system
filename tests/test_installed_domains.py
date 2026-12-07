@@ -1,20 +1,19 @@
 # -*- coding: utf-8 -*-
-"""T-6.1 注册表模块单测（与 T-1.1 / T-1.2 同批落地）。
+"""T-6.1 注册表模块单测（与 T-1.1 / T-1.2 同批落地；v3.4.0 起仅 ZCode 宿主）。
 
 覆盖用例（注册表部分）：
 - test_registry_roundtrip：写后读幂等（tmp + rename），cache_clear 后重读一致
 - test_registry_missing_is_full：无注册表 → 全量 32 类（向后兼容）
 - test_registry_corrupt_is_full：损坏 JSON → 全量 32 类
-- test_registry_per_host_paths：zcode / claude-code / qoder 三路径分离
+- test_registry_path_only_zcode：注册表固定落 ~/.zcode，其他宿主 id 拒绝
 - test_is_domain_installed：成员判断
-- test_detect_host_zcode_signals：ZCODE_* 优先于 CLAUDE_*（并存 → zcode）
-- test_detect_host_claude：仅 CLAUDE_* → claude-code
-- test_detect_host_qoder：仅 QODER_* → qoder
-- test_detect_host_zes_guard_highest：ZES_GUARD_HOST 最高优先
-- test_detect_host_directory_inference：目录推断顺序 zcode > claude-code > qoder
+- test_detect_host_zcode_signals：ZCODE_* 命中 → zcode（CLAUDE_* 并存不影响）
+- test_detect_host_ignores_claude_signals / _qoder_signals：已移除宿主的信号不再被识别
+- test_detect_host_zes_guard_highest：ZES_GUARD_HOST 最高优先；已移除宿主的值不被接受
+- test_detect_host_directory_inference：无信号时按 ~/.zcode 目录推断
 - test_invalidate_lru_cache：失效后重读
 - test_python_node_detect_host_consistency：Python/Node detect_host 行为一致
-  （锁三信号项集合 + 判定顺序 + HOST_INFER_ORDER；legacyHostLabel 仅作审计标签）
+  （锁信号项集合 + 判定顺序）
 
 未包含（依赖 T-3.x 对 zcode_expert_system.py 的路由改动，不在本批范围）：
 - test_domain_not_installed_blocks
@@ -37,23 +36,21 @@ NODE_MODULE = SCRIPTS / "installed-domains.js"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import installed_domains  # noqa: E402  (T-1.1 实现尚未落地时此处先红)
+import installed_domains  # noqa: E402
 
-# 父进程真实 env 中的宿主信号必须整体剔除，否则本机 ZCode 会话的 CLAUDE_*/ZCODE_*
-# 会污染 detect_host 判定。
+# 父进程真实 env 中的宿主信号必须整体剔除，否则本机 ZCode 会话注入的变量会污染
+# detect_host 判定。ZCode 自身会注入 CLAUDE_PROJECT_DIR / CLAUDE_SESSION_ID 等
+# （Claude Code 兼容约定），它们不是宿主信号，但同样清掉以保证隔离。
 _LEAK = (
     "ZES_GUARD_HOST",
-    "QODER_HOME", "QODER_PRODUCT_ID",
     "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR",
     "ZCODE_PLUGIN_ROOT", "ZCODE_HOME", "ZCODE_SESSION_ID",
     "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
 )
 
-_HOSTS = ("zcode", "claude-code", "qoder")
-
 
 # ---------------------------------------------------------------------------
-# 安全闸：沙箱 fixture（绝不接触真实 ~/.zcode / ~/.claude / ~/.qoder）
+# 安全闸：沙箱 fixture（绝不接触真实 ~/.zcode）
 # ---------------------------------------------------------------------------
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
@@ -137,21 +134,16 @@ def test_registry_corrupt_is_full(sandbox):
         installed_domains.CATEGORIES)
 
 
-def test_registry_per_host_paths(sandbox, monkeypatch):
+def test_registry_path_only_zcode(sandbox, monkeypatch):
+    """注册表固定落 ~/.zcode；已移除宿主的 id 一律拒绝（不落别的目录）。"""
     _clean_env(monkeypatch)
-    z = installed_domains.installed_registry_path("zcode")
-    c = installed_domains.installed_registry_path("claude-code")
-    q = installed_domains.installed_registry_path("qoder")
+    z = str(installed_domains.installed_registry_path("zcode"))
+    assert z.endswith(os.path.join(".zcode", "expert-system", "installed-domains.json"))
+    assert z.startswith(str(sandbox))
 
-    assert str(z).endswith(os.path.join(".zcode", "expert-system", "installed-domains.json"))
-    assert str(c).endswith(os.path.join(".claude", "expert-system", "installed-domains.json"))
-    assert str(q).endswith(os.path.join("expert-system", "installed-domains.json"))
-    assert z != c != q
-
-    # qoder 优先 QODER_HOME 环境变量
-    monkeypatch.setenv("QODER_HOME", str(sandbox / "qoder-home"))
-    q2 = installed_domains.installed_registry_path("qoder")
-    assert str(q2).startswith(str(sandbox / "qoder-home"))
+    for removed in ("claude-code", "qoder", "unknown"):
+        with pytest.raises(ValueError):
+            installed_domains.installed_registry_path(removed)
 
 
 def test_is_domain_installed(sandbox):
@@ -166,47 +158,58 @@ def test_is_domain_installed(sandbox):
 # detect_host 信号优先级
 # ---------------------------------------------------------------------------
 def test_detect_host_zcode_signals(sandbox, monkeypatch):
+    """ZCode 会话会同时带 CLAUDE_*：只要 ZCODE_* 命中就是 zcode。"""
     _clean_env(monkeypatch)
     monkeypatch.setenv("ZCODE_SESSION_ID", "sess_x")
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", "E:/proj")
     assert installed_domains.detect_host() == "zcode"
 
 
-def test_detect_host_claude(sandbox, monkeypatch):
+def test_detect_host_ignores_claude_signals(sandbox, monkeypatch):
+    """CLAUDE_* 是 ZCode 也会注入的兼容变量，不是宿主信号：无 ZCODE_*、无 ~/.zcode → unknown。"""
     _clean_env(monkeypatch)
     monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", "E:/claude")
-    assert installed_domains.detect_host() == "claude-code"
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", "E:/proj")
+    assert installed_domains.detect_host() == "unknown"
 
 
-def test_detect_host_qoder(sandbox, monkeypatch):
+def test_detect_host_ignores_qoder_signals(sandbox, monkeypatch):
+    """Qoder 信号不再被识别。"""
     _clean_env(monkeypatch)
     monkeypatch.setenv("QODER_HOME", "C:/qoder")
-    assert installed_domains.detect_host() == "qoder"
+    monkeypatch.setenv("QODER_PRODUCT_ID", "x")
+    assert installed_domains.detect_host() == "unknown"
 
 
 def test_detect_host_zes_guard_highest(sandbox, monkeypatch):
     _clean_env(monkeypatch)
-    monkeypatch.setenv("ZES_GUARD_HOST", "qoder")
-    monkeypatch.setenv("ZCODE_SESSION_ID", "sess_x")
+    monkeypatch.setenv("ZES_GUARD_HOST", "zcode")
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", "E:/proj")
-    assert installed_domains.detect_host() == "qoder"
+    assert installed_domains.detect_host() == "zcode"
+
+
+def test_detect_host_zes_guard_rejects_removed_hosts(sandbox, monkeypatch):
+    """ZES_GUARD_HOST 只接受 zcode；已移除宿主的值不生效，回落到信号/目录推断。"""
+    _clean_env(monkeypatch)
+    monkeypatch.setenv("ZES_GUARD_HOST", "qoder")
+    assert installed_domains.detect_host() == "unknown"
+
+    monkeypatch.setenv("ZES_GUARD_HOST", "claude-code")
+    monkeypatch.setenv("ZCODE_RUNTIME_ENV", "production")
+    assert installed_domains.detect_host() == "zcode"
 
 
 def test_detect_host_directory_inference(sandbox, monkeypatch):
-    """无显式信号时，按 HOST_INFER_ORDER（zcode > claude-code > qoder）推断目录。"""
+    """无显式信号时只看 ~/.zcode；别的宿主目录存在不参与推断。"""
     _clean_env(monkeypatch)
-    (sandbox / ".zcode").mkdir()
     (sandbox / ".claude").mkdir()
+    (sandbox / ".qoder").mkdir()
+    assert installed_domains.detect_host() == "unknown"
+
+    (sandbox / ".zcode").mkdir()
     assert installed_domains.detect_host() == "zcode"
 
     (sandbox / ".zcode").rmdir()
-    (sandbox / ".qoder").mkdir()
-    assert installed_domains.detect_host() == "claude-code"
-
-    (sandbox / ".claude").rmdir()
-    assert installed_domains.detect_host() == "qoder"
-
-    (sandbox / ".qoder").rmdir()
     assert installed_domains.detect_host() == "unknown"
 
 
@@ -261,16 +264,16 @@ def test_write_installed_domains_atomic_no_tmp_remains(sandbox):
 
 
 def test_write_installed_domains_unknown_host_skips(sandbox, capsys):
-    """host=unknown：优雅跳过，返回 False + sync_warning，不写文件。"""
-    ok = installed_domains.write_installed_domains(
-        ["frontend-client"], host="unknown")
-    assert ok is False
-    err = capsys.readouterr().err
-    assert "sync_warning" in err, "unknown host 未发 sync_warning：%r" % err
-    # 不得在任何宿主目录留下注册表
-    for host in _HOSTS:
-        p = Path(installed_domains.installed_registry_path(host))
-        assert not p.exists(), "unknown host 不应写注册表，但存在：%s" % p
+    """host=unknown / 已移除宿主：优雅跳过，返回 False + sync_warning，不写文件。"""
+    for host in ("unknown", "claude-code", "qoder"):
+        ok = installed_domains.write_installed_domains(["frontend-client"], host=host)
+        assert ok is False, host
+        err = capsys.readouterr().err
+        assert "sync_warning" in err, "host=%s 未发 sync_warning：%r" % (host, err)
+
+    # 不得在沙箱里留下任何注册表（含别的宿主目录）
+    written = list(sandbox.rglob("installed-domains.json"))
+    assert written == [], "跳过写入却留下了注册表：%s" % written
 
 
 def test_write_installed_domains_default_version(sandbox):
@@ -282,7 +285,7 @@ def test_write_installed_domains_default_version(sandbox):
 
 
 # ---------------------------------------------------------------------------
-# Python / Node detect_host 一致性（锁信号集合 + 判定顺序 + HOST_INFER_ORDER）
+# Python / Node detect_host 一致性（锁信号集合 + 判定顺序）
 # ---------------------------------------------------------------------------
 _NODE_DETECT_SNIPPET = (
     "process.stdout.write(require(process.env.INSTALLED_DOMAINS_MODULE).detectHost());"
@@ -304,11 +307,12 @@ def _node_detect(home, monkeypatch, env_extra):
 
 
 @pytest.mark.parametrize("env_extra,expected", [
-    ({"ZES_GUARD_HOST": "qoder", "ZCODE_SESSION_ID": "s"}, "qoder"),
+    ({"ZES_GUARD_HOST": "zcode", "CLAUDE_PROJECT_DIR": "p"}, "zcode"),
     ({"ZCODE_SESSION_ID": "s", "CLAUDE_PROJECT_DIR": "p"}, "zcode"),
-    ({"CLAUDE_PLUGIN_ROOT": "p"}, "claude-code"),
-    ({"QODER_HOME": "q"}, "qoder"),
-    ({"CLAUDE_PROJECT_DIR": "p", "QODER_HOME": "q"}, "qoder"),
+    ({"ZCODE_RUNTIME_ENV": "production"}, "zcode"),
+    ({"CLAUDE_PLUGIN_ROOT": "p"}, "unknown"),
+    ({"CLAUDE_PROJECT_DIR": "p", "QODER_HOME": "q"}, "unknown"),
+    ({"ZES_GUARD_HOST": "qoder"}, "unknown"),
     ({}, "unknown"),
 ])
 def test_python_node_detect_host_consistency(sandbox, monkeypatch, env_extra, expected):
@@ -328,6 +332,29 @@ def test_python_node_detect_host_consistency(sandbox, monkeypatch, env_extra, ex
     node = _node_detect(sandbox, monkeypatch, env_extra)
     assert node == expected, f"Node detectHost={node!r}, 期望 {expected!r}"
     assert node == py, "Python 与 Node detect_host 行为不一致"
+
+
+def test_python_node_host_tables_consistent():
+    """Python 与 Node 的宿主信号表必须逐字一致（两处同源副本的硬锁定）。"""
+    if shutil.which("node") is None or not NODE_MODULE.exists():
+        pytest.skip("环境无 node 或 Node 模块不存在")
+    snippet = (
+        "const m = require(process.env.INSTALLED_DOMAINS_MODULE);"
+        "process.stdout.write(JSON.stringify({"
+        "ids: m.HOST_IDS, signals: m.HOST_ENV_SIGNALS, infer: m.HOST_INFER_ORDER}));"
+    )
+    env = dict(os.environ)
+    env["INSTALLED_DOMAINS_MODULE"] = str(NODE_MODULE)
+    p = subprocess.run(["node", "-e", snippet], env=env,
+                       capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    got = json.loads(p.stdout)
+    assert got["ids"] == ["zcode"]
+    assert got["infer"] == list(installed_domains.HOST_INFER_ORDER) == ["zcode"]
+    py_signals = [[host, list(vars_)] for host, vars_ in installed_domains.HOST_ENV_SIGNALS]
+    assert got["signals"] == py_signals == [[
+        "zcode", ["ZCODE_PLUGIN_ROOT", "ZCODE_HOME", "ZCODE_SESSION_ID",
+                  "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION"]]]
 
 
 # ---------------------------------------------------------------------------
@@ -393,43 +420,62 @@ def test_node_write_installed_domains_roundtrip_python_reads(sandbox, monkeypatc
     assert list(path.parent.glob("installed-domains.json.tmp*")) == []
 
 
-def test_node_load_all_installed_domains_all_missing_is_full(sandbox, monkeypatch):
-    """三宿主注册表均缺失 → loadAllInstalledDomains 返回 null（全量兼容），
-    与 Python 三宿主皆 32 类一致。"""
+def test_node_write_installed_domains_removed_host_returns_false(sandbox, monkeypatch):
+    """Node 侧对已移除宿主的写入必须返回 false 且不落任何文件。"""
+    _require_node()
+    _clean_env(monkeypatch)
+    for host in ("claude-code", "qoder"):
+        env = _node_env(sandbox, {
+            "NW_HOSTS": json.dumps([host]),
+            "NW_DOMS_" + host: json.dumps(["frontend-client"]),
+        })
+        _node_run(env, _NODE_WRITE_SNIPPET)
+    written = list(sandbox.rglob("installed-domains.json"))
+    assert written == [], "已移除宿主的写入却落了文件：%s" % written
+
+
+def test_node_load_all_installed_domains_missing_is_full(sandbox, monkeypatch):
+    """注册表缺失 → loadAllInstalledDomains 返回 null（全量兼容），
+    与 Python 侧 32 类全集一致。"""
     _require_node()
     _clean_env(monkeypatch)
     env = _node_env(sandbox)
     all_doms = _node_run(env, _NODE_READ_ALL_SNIPPET)
     assert all_doms == "null", "无注册表时 loadAll 应返回 null：%r" % all_doms
 
-    for host in _HOSTS:
-        got = installed_domains.load_installed_domains(host=host)
-        assert got == set(installed_domains.CATEGORIES), host
-        assert len(got) == 32, host
+    got = installed_domains.load_installed_domains(host="zcode")
+    assert got == set(installed_domains.CATEGORIES)
+    assert len(got) == 32
 
 
-def test_node_load_all_installed_domains_aggregates_union(sandbox, monkeypatch):
-    """三宿主分别写不同领域 → loadAll 返回并集；Python 各宿主读取与之一致。"""
+def test_node_load_all_installed_domains_reads_zcode_registry(sandbox, monkeypatch):
+    """Node 写、loadAll 读、Python 读三方一致。"""
     _require_node()
     _clean_env(monkeypatch)
     env = _node_env(sandbox, {
-        "NW_HOSTS": json.dumps(["zcode", "claude-code", "qoder"]),
-        "NW_DOMS_zcode": json.dumps(["frontend-client"]),
-        "NW_DOMS_claude-code": json.dumps(["data-database", "devops-operations"]),
-        "NW_DOMS_qoder": json.dumps(["game-dev"]),
+        "NW_HOSTS": json.dumps(["zcode"]),
+        "NW_DOMS_zcode": json.dumps(["frontend-client", "data-database"]),
     })
     _node_run(env, _NODE_WRITE_SNIPPET)
 
     all_doms = _node_run(env, _NODE_READ_ALL_SNIPPET)
-    expected = sorted(
-        ["frontend-client", "data-database", "devops-operations", "game-dev"])
-    assert json.loads(all_doms) == expected, all_doms
+    assert json.loads(all_doms) == ["data-database", "frontend-client"], all_doms
+    assert installed_domains.load_installed_domains(host="zcode") == {
+        "frontend-client", "data-database"}
 
-    # Python/Node 各宿主读取一致
-    assert installed_domains.load_installed_domains(host="zcode") == {"frontend-client"}
-    assert installed_domains.load_installed_domains(host="claude-code") == {
-        "data-database", "devops-operations"}
-    assert installed_domains.load_installed_domains(host="qoder") == {"game-dev"}
+
+def test_node_load_all_installed_domains_empty_registry_is_empty_set(sandbox, monkeypatch):
+    """注册表存在但为空 → 返回空集（不是 null）：未装任何领域时守卫白名单应收窄为空。"""
+    _require_node()
+    _clean_env(monkeypatch)
+    env = _node_env(sandbox, {
+        "NW_HOSTS": json.dumps(["zcode"]),
+        "NW_DOMS_zcode": json.dumps([]),
+    })
+    _node_run(env, _NODE_WRITE_SNIPPET)
+
+    all_doms = _node_run(env, _NODE_READ_ALL_SNIPPET)
+    assert json.loads(all_doms) == [], all_doms
 
 
 def test_node_write_installed_domains_atomic_no_tmp(sandbox, monkeypatch):

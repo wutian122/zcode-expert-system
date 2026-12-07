@@ -5,14 +5,12 @@
 - test_select_domains_non_tty_all_32：非 TTY 回退全选 32 领域，并打印提示行。
 - test_compute_domain_initial_checks_from_registry：默认勾选从注册表读；首次
   （注册表缺失）全不选。
-- test_target_menu_detect_qoder：detectTargets 含 qoder 项；qoder 目录存在时
-  detected=true 且 defaultChecked=false。
 - test_parse_domains_arg_comma / space：--domains 逗号与空格分隔解析。
 - test_parse_domains_arg_illegal / empty：非法/空 slug exit(1) 并列出有效 slug。
 
-测试形态：subprocess 启动 Node 子进程，以 require 方式导入 install.js /
-target-menu.js 的导出函数作纯函数调用（渲染与逻辑分离）；ZCODE_INSTALL_TEST_MODE=1
-阻止 require install.js 时自动执行 main()（部署操作，危险）。
+测试形态：subprocess 启动 Node 子进程，以 require 方式导入 install.js 的导出
+函数作纯函数调用（渲染与逻辑分离）；ZCODE_INSTALL_TEST_MODE=1 阻止 require
+install.js 时自动执行 main()（部署操作，危险）。
 """
 
 import json
@@ -26,8 +24,6 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = PROJECT_ROOT / "scripts"
 INSTALL_JS = SCRIPTS / "install.js"
-TARGET_MENU_JS = SCRIPTS / "target-menu.js"
-NODE_MODULE = SCRIPTS / "installed-domains.js"
 
 _NODE_BASE_ENV = dict(os.environ)
 _NODE_BASE_ENV["ZCODE_INSTALL_TEST_MODE"] = "1"
@@ -113,30 +109,6 @@ def test_compute_domain_initial_checks_from_registry(tmp_path):
     data = _last_json(out)
     assert data["allFalse"] is True
     assert data["n"] == 32
-
-
-@pytest.mark.skipif(shutil.which("node") is None, reason="环境无 node，跳过")
-def test_target_menu_detect_qoder(tmp_path):
-    """target-menu.js detectTargets 含 qoder 项；qoder 目录存在时 detected=true，
-    defaultChecked=false（须显式勾选）。"""
-    home = (tmp_path / "home").resolve()
-    (home / ".qoder").mkdir(parents=True)
-    target_menu = str(TARGET_MENU_JS).replace("\\", "/")
-    home_str = str(home).replace("\\", "/")
-    code = (
-        f"const {{detectTargets}} = require({json.dumps(target_menu)});\n"
-        f"const t = detectTargets({json.dumps(home_str)});\n"
-        "process.stdout.write(JSON.stringify("
-        "{ids:t.map(x=>x.id), qoder:t.find(x=>x.id==='qoder')}));"
-    )
-    rc, out, err = _node(code)
-    assert rc == 0, err
-    data = _last_json(out)
-    assert data["ids"] == ["zcode", "claude-code", "qoder"]
-    q = data["qoder"]
-    assert q["detected"] is True
-    assert q["defaultChecked"] is False
-    assert q["label"] == "Qoder"
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="环境无 node，跳过")

@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
-"""M5 · 分宿主挂载（plan v2 §7.1-§7.6）验收测试。
+"""M5 · 守卫挂载验收测试（plan v2 §7.1-§7.6；v3.4.0 起仅 ZCode 宿主）。
 
 **这个文件要抓的破坏**
 
-1. **C7 宿主目录优先级**：`qoderHome()` 曾在 `~/.qoder-cn` 存在时**优先** cn，
-   与安装器（`install-qoder.js:resolveQoderDir` 优先国际版 `~/.qoder`）相反。
-   后果：两目录并存的机器上，守卫把审计写到 A 目录、安装器把 key/mode 写到 B
-   目录——`doctor` 报 KEY 缺失、审计「从未发生」，而实际在跑。
+1. **审计/密钥落点漂移**：守卫的审计目录与密钥候选只能落 `~/.zcode`。别的
+   宿主家目录（`~/.claude`、`~/.qoder*`）存在时不得把审计或密钥判定引走——
+   否则 `doctor` 报 KEY 缺失、审计「从未发生」，而实际在跑。
 2. **doctor 缺失（P0-1 的诊断面）**：ZCode 只从 `<pluginRoot>/hooks/hooks.json`
    加载 hooks，且宿主的 `hookRunner` 构造门是 `config.hooks?.enabled`（已对
    宿主 bundle 只读核对）。插件侧无法写用户级 settings（D6=(a)），所以必须
@@ -15,12 +14,12 @@
    型钩子 schema 无 env 字段）。安装器写用户级 `mode.default`，守卫取
    `strictest(env, mode.default)`——**只允许收紧，不允许放松**，且必须是
    `installer_default` 而非 `builtin_shadow`（否则审计无法回答「模式从哪来」）。
-4. **探针（§7.5）**：新会话证明「装的是新包、跑的是新代码」。ZCode/Claude 有
-   `SessionStart`，Qoder 没有 → `PROBE=degraded`，以首个 PreToolUse 自报兜底。
+4. **探针（§7.5）**：新会话证明「装的是新包、跑的是新代码」，以
+   `guard-probe.jsonl` 的 `guard_version` 为准（声明 ≠ 实证）。
 
 **安全闸**：所有用例把 HOME/USERPROFILE 重定向到 `tmp_path` 并在 fixture 里
 断言 `expanduser('~')` 与 node `os.homedir()` 都落在沙箱，任一不过即整批
-skip——本文件绝不触碰真实 `~/.zcode`、`~/.claude`、`~/.qoder*`。
+skip——本文件绝不触碰真实 `~/.zcode`。
 """
 
 import json
@@ -35,10 +34,7 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 GUARD = PROJECT_ROOT / "hooks" / "guard-dispatch.mjs"
 ZCODE_HOOKS = PROJECT_ROOT / "hooks" / "hooks.json"
-CLAUDE_HOOKS = PROJECT_ROOT / "hooks" / "claude-hooks.json"
 INSTALL_ZCODE = PROJECT_ROOT / "scripts" / "install.js"
-INSTALL_CLAUDE = PROJECT_ROOT / "scripts" / "install-claude-code.js"
-INSTALL_QODER = PROJECT_ROOT / "scripts" / "install-qoder.js"
 
 
 def _guard_version() -> str:
@@ -52,11 +48,10 @@ pytestmark = pytest.mark.skipif(
 
 # 本文件必须自己控制这些变量：autouse 的 ZES_GUARD_KEY_FILE 会掩盖「密钥候选
 # 顺序」的断言，宿主 env 会掩盖「模式默认值」的断言。
-# 终审轮 11 起宿主判定改为「显式 env 优先」，因此**每个**宿主 env 都要清掉——
-# 开发机在 Qoder 里跑测试时 QODER_HOME/QODER_PRODUCT_ID 天然存在，漏清就会把
-# 沙箱用例判成 qoder 宿主（audit 目录随之漂走）。
-_LEAK_VARS = ("ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR", "QODER_HOME",
-              "QODER_PRODUCT_ID", "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR",
+# 宿主判定是「显式 env 优先」，因此每个宿主 env 都要清掉（ZCode 会话会注入
+# ZCODE_SESSION_ID 与 CLAUDE_PROJECT_DIR 等，漏清就会把沙箱用例判成 explicit）。
+_LEAK_VARS = ("ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR",
+              "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR",
               "ZCODE_PLUGIN_ROOT", "ZCODE_HOME", "ZES_GUARD_HOST",
               "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
               "ZES_GUARD_KEY_FILE")
@@ -151,47 +146,45 @@ def unregistered_dispatch():
 
 
 # ---------------------------------------------------------------------------
-# C7：两目录并存优先 ~/.qoder（与安装器一致）
+# 落点：审计与密钥只认 ~/.zcode（别的宿主家目录存在也不得引走）
 # ---------------------------------------------------------------------------
 
-def test_qoder_home_prefers_dot_qoder(sandbox):
-    """两目录并存时审计落 `~/.qoder/expert-system/guard/`，不落 `.qoder-cn`。"""
+def test_audit_goes_to_zcode_dir_when_other_host_dirs_exist(sandbox):
+    """`~/.claude`、`~/.qoder`、`~/.qoder-cn` 存在且无任何信号：审计仍落 ~/.zcode。"""
     env, home = sandbox
-    (home / ".qoder").mkdir()
-    (home / ".qoder-cn").mkdir()
+    for other in (".claude", ".qoder", ".qoder-cn"):
+        (home / other).mkdir()
     p = run_guard(unregistered_dispatch(), env, mode="enforce")
     assert p.returncode == 2
-    std = home / ".qoder" / "expert-system" / "guard" / "guard-audit.jsonl"
-    cn = home / ".qoder-cn" / "expert-system" / "guard" / "guard-audit.jsonl"
-    assert std.exists(), "审计未落 ~/.qoder（C7：两目录并存须优先国际版）"
-    assert not cn.exists(), "审计落到了 ~/.qoder-cn（C7 未修）"
-    rec = audit_lines(std.parent)[-1]
-    assert rec["host"] == "qoder"
+    audit = home / ".zcode" / "expert-system" / "guard" / "guard-audit.jsonl"
+    assert audit.exists(), "审计未落 ~/.zcode"
+    rec = audit_lines(audit.parent)[-1]
+    assert rec["host"] == "zcode"
+    for other in (".claude", ".qoder", ".qoder-cn"):
+        assert not (home / other / "expert-system").exists(), (
+            "审计/守卫数据被写进了 ~/%s" % other)
 
 
-def test_qoder_cn_still_used_when_alone(sandbox):
-    """只有 `~/.qoder-cn` 时仍走 cn（国内版回归，C7 不得破坏）。"""
+def test_key_candidates_only_zcode_dir(sandbox):
+    """密钥只从 ~/.zcode 找：别的宿主目录里的 guard.key 不被采用。"""
     env, home = sandbox
-    (home / ".qoder-cn").mkdir()
-    p = run_guard(unregistered_dispatch(), env, mode="enforce")
-    assert p.returncode == 2
-    assert (home / ".qoder-cn" / "expert-system" / "guard"
-            / "guard-audit.jsonl").exists()
-
-
-def test_key_candidates_prefer_dot_qoder(sandbox):
-    """密钥候选顺序与安装器同序：`~/.qoder` 在 `~/.qoder-cn` 之前。"""
-    env, home = sandbox
-    (home / ".qoder").mkdir()
-    (home / ".qoder-cn").mkdir()
-    for host, seed in ((".qoder", "a"), (".qoder-cn", "b")):
+    for host, seed in ((".claude", "a"), (".qoder", "b"), (".qoder-cn", "c")):
         d = home / host / "expert-system" / "guard"
         d.mkdir(parents=True)
         (d / "guard.key").write_text(seed * 64, encoding="utf-8")
     info, _p = doctor(env)
-    assert info["HOST"] == "qoder"
-    assert ".qoder" + os.sep + "expert-system" in info["KEY"]
-    assert ".qoder-cn" not in info["KEY"]
+    assert ".zcode" + os.sep + "expert-system" in info["KEY"]
+    assert info["_detail"]["KEY"]["exists"] == "false", (
+        "别的宿主目录里的密钥不得被采用：%s" % info["KEY"])
+    for bad in (".claude", ".qoder"):
+        assert bad not in info["KEY"]
+    assert info["AUDIT_DIR"].startswith(str(home / ".zcode"))
+    # 把密钥放回 ~/.zcode 后才被采用
+    d = home / ".zcode" / "expert-system" / "guard"
+    d.mkdir(parents=True)
+    (d / "guard.key").write_text("d" * 64, encoding="utf-8")
+    info, _p = doctor(env)
+    assert info["_detail"]["KEY"]["exists"] == "true"
 
 
 # ---------------------------------------------------------------------------
@@ -272,20 +265,6 @@ def test_doctor_does_not_read_stdin(sandbox):
         pytest.fail("doctor 在 stdin 未关闭时挂起——说明它读了 stdin")
     assert p.returncode == 0, err.decode("utf-8", "replace")
     assert "MOUNTED=" in out.decode("utf-8", "replace")
-
-
-def test_doctor_probe_degraded_for_qoder_without_sessionstart(sandbox):
-    """Qoder 无 SessionStart → PROBE=degraded（以首个 PreToolUse 自报兜底）。"""
-    env, home = sandbox
-    qoder = home / ".qoder"
-    qoder.mkdir()
-    (qoder / "settings.json").write_text(json.dumps({"hooks": {
-        "PreToolUse": [{"matcher": "Agent|Task|Workflow", "hooks": [
-            {"type": "command", "command": "node \"<SKILL_DIR>/hooks/guard-dispatch.mjs\""}]}]
-    }}), encoding="utf-8")
-    info, _p = doctor(env)
-    assert info["HOST"] == "qoder"
-    assert info["PROBE"] == "degraded"
 
 
 # ---------------------------------------------------------------------------
@@ -391,48 +370,17 @@ def test_probe_never_blocks_even_on_bad_stdin(sandbox):
     assert p.returncode == 0
 
 
-def test_both_hook_configs_declare_session_start_probe():
+def test_hooks_json_declares_session_start_probe():
     z = json.loads(ZCODE_HOOKS.read_text(encoding="utf-8"))
-    c = json.loads(CLAUDE_HOOKS.read_text(encoding="utf-8"))
-    for name, data in (("hooks.json", z), ("claude-hooks.json", c)):
-        groups = data.get("hooks", {}).get("SessionStart")
-        assert groups, "%s 未注册 SessionStart 探针" % name
-        blob = json.dumps(groups)
-        assert "guard-dispatch.mjs" in blob and "--probe" in blob
+    groups = z.get("hooks", {}).get("SessionStart")
+    assert groups, "hooks.json 未注册 SessionStart 探针"
+    blob = json.dumps(groups)
+    assert "guard-dispatch.mjs" in blob and "--probe" in blob
 
 
 # ---------------------------------------------------------------------------
 # 安装器：mode.default / guard.key / 指引 / dry-run 零写入
 # ---------------------------------------------------------------------------
-
-def test_qoder_installer_writes_mode_default_and_key(sandbox):
-    """模拟实装：用户级 mode.default 与 guard.key 落地，重装不覆盖。"""
-    env, home = sandbox
-    qoder = home / ".qoder"
-    e = dict(env, QODER_HOME=str(qoder))
-    r = subprocess.run(["node", str(INSTALL_QODER)], env=e, capture_output=True,
-                       text=True, timeout=300, cwd=str(PROJECT_ROOT),
-                       encoding="utf-8", errors="replace")
-    assert r.returncode == 0, r.stdout + r.stderr
-    guard_dir = qoder / "expert-system" / "guard"
-    mode_file = guard_dir / "mode.default"
-    key_file = guard_dir / "guard.key"
-    assert mode_file.exists(), "安装器未写 mode.default"
-    assert mode_file.read_text(encoding="utf-8").strip() == "shadow"
-    assert key_file.exists(), "安装器未生成 guard.key（无密钥则 plan 不写锚点）"
-    key = key_file.read_text(encoding="utf-8").strip()
-    assert re.fullmatch(r"[0-9a-f]{64}", key), "密钥须为 32 字节 hex"
-
-    # 老板手工调成 enforce 后重装：不得覆盖回 shadow
-    mode_file.write_text("enforce\n", encoding="utf-8")
-    r2 = subprocess.run(["node", str(INSTALL_QODER)], env=e, capture_output=True,
-                        text=True, timeout=300, cwd=str(PROJECT_ROOT),
-                        encoding="utf-8", errors="replace")
-    assert r2.returncode == 0, r2.stdout + r2.stderr
-    assert mode_file.read_text(encoding="utf-8").strip() == "enforce", (
-        "重装覆盖了用户模式选择")
-    assert key_file.read_text(encoding="utf-8").strip() == key, "重装换了密钥"
-
 
 def test_zcode_installer_prints_manual_enable_steps(sandbox):
     """安装器必须给出手动挂载三步 + MOUNTED 提示，否则用户以为已防护。"""
@@ -449,17 +397,6 @@ def test_zcode_installer_prints_manual_enable_steps(sandbox):
     # dry-run 零写入
     assert not (home / ".zcode").exists() or not (
         home / ".zcode" / "expert-system" / "guard" / "mode.default").exists()
-
-
-def test_claude_installer_prints_mode_and_probe_note(sandbox):
-    env, home = sandbox
-    r = subprocess.run(["node", str(INSTALL_CLAUDE), "--dry-run"], env=env,
-                       capture_output=True, text=True, timeout=600,
-                       cwd=str(PROJECT_ROOT), encoding="utf-8", errors="replace")
-    out = r.stdout + r.stderr
-    assert r.returncode == 0, out
-    assert "mode.default" in out or "模式默认值" in out
-    assert "PROBE" in out or "SessionStart" in out or "探针" in out
 
 
 def test_zcode_installer_writes_mode_default_on_real_install(sandbox):
