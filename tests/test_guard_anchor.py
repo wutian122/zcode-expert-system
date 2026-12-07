@@ -93,7 +93,7 @@ def installed_home(root, *domains):
     reg = home / ".zcode" / "expert-system" / "installed-domains.json"
     reg.parent.mkdir(parents=True, exist_ok=True)
     reg.write_text(json.dumps({
-        "version": "3.4.0", "host": "zcode",
+        "version": "3.4.1", "host": "zcode",
         "domains": list(domains), "updatedAt": "2026-12-04T00:00:00",
     }), encoding="utf-8")
     return home

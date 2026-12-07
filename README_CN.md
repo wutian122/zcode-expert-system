@@ -1,11 +1,11 @@
-# ZCode Expert System v3.4.0 - ZCode 专家体系
+# ZCode Expert System v3.4.1 - ZCode 专家体系
 
 [English](README.md) · **简体中文**
 ## 🏗️ 架构设计
 
 ### 系统概述
 
-ZCode Expert System v3.4.0 是适配 ZCode 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的专家完整人格提示词（按领域安装），并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
+ZCode Expert System v3.4.1 是适配 ZCode 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的专家完整人格提示词（按领域安装），并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
 
 | 轴 | 回答问题 | 实现 |
 |---|---|---|
@@ -267,7 +267,7 @@ ZCode
 
 用 `Space` 选中，`Enter` 确认。非交互终端默认 ZCode。
 
-随后会弹出**第二层「按领域分开安装」菜单**（v3.4.0）：完整注册表随仓库发布 32 个一级大类，
+随后会弹出**第二层「按领域分开安装」菜单**（v3.4.1）：完整注册表随仓库发布 32 个一级大类，
 菜单按已装领域注册表（`~/.zcode/expert-system/installed-domains.json`）预勾选已装领域，
 老用户升级即增量安装（可增减，不做静默全量覆盖）。`Space` 切换、`a` 全选/反选、`Enter` 确认
 （至少选一个领域）；注册表缺失/损坏按「全量安装」向后兼容，非交互终端回退全选 32 领域。
@@ -420,4 +420,4 @@ node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
 
 专家人格提示词来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 开源项目（MIT）。
 
-**ZCode Expert System v3.4.0** - 让 AI 专家协作更智能 🚀
+**ZCode Expert System v3.4.1** - 让 AI 专家协作更智能 🚀
