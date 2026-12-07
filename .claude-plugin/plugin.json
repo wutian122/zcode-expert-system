@@ -1,5 +1,0 @@
-{
-  "_deprecated": "v3.4.0 起本插件仅适配 ZCode，此文件为 Claude Code 专用清单，已无代码消费者（npm files 白名单亦不再打包）。保留空壳仅为让旧版本 npm 包/旧缓存的引用不报错，待老板在自己终端物理删除：rm .claude-plugin/plugin.json",
-  "name": "zcode-expert-system",
-  "version": "3.4.0"
-}

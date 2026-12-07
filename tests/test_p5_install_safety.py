@@ -1243,30 +1243,29 @@ def _installer_pure(expr):
     return json.loads(proc.stdout[idx + len(marker):])
 
 
-def test_select_hook_files_copies_mjs_and_skips_deprecated_json():
-    """应复制的 hooks 文件必须含两个 .mjs，且排除两个废弃宿主 json。"""
+def test_select_hook_files_copies_mjs():
+    """应复制的 hooks 文件必须含 hooks.json 与两个 .mjs（守卫三件套）。
+
+    2026-12-07：claude-hooks.json / qoder-hooks.json 已随「仅适配 ZCode」
+    从仓库物理删除，黑名单机制不再需要——本用例改为只锁「三件套必选中」。
+    """
     selected = _installer_pure(
         "m.selectHookFiles(['hooks.json', 'guard-dispatch.mjs', "
-        "'prepend-global-rules-reminder.mjs', 'claude-hooks.json', "
-        "'qoder-hooks.json'])")
+        "'prepend-global-rules-reminder.mjs'])")
     assert "hooks.json" in selected
     assert "guard-dispatch.mjs" in selected, (
         "hooks.json 引用的 guard-dispatch.mjs 未进入复制集合——守卫不会落地")
     assert "prepend-global-rules-reminder.mjs" in selected, (
         "hooks.json 引用的 prepend-global-rules-reminder.mjs 未进入复制集合")
-    assert "claude-hooks.json" not in selected, "废弃宿主标记会被复制（Duplicate 告警）"
-    assert "qoder-hooks.json" not in selected, "废弃宿主标记会被复制（Duplicate 告警）"
 
 
 def test_select_hook_files_covers_actual_hooks_dir():
-    """用仓库真实 hooks/ 目录驱动：两个 .mjs 必须被选中。"""
+    """用仓库真实 hooks/ 目录驱动：三件套必须被选中。"""
     files = sorted(os.listdir(str(PROJECT_ROOT / "hooks")))
     selected = _installer_pure("m.selectHookFiles(%s)" % json.dumps(files))
     for required in ("hooks.json", "guard-dispatch.mjs",
                      "prepend-global-rules-reminder.mjs"):
         assert required in selected, "真实 hooks/ 目录里的 %s 不会被部署" % required
-    assert "claude-hooks.json" not in selected
-    assert "qoder-hooks.json" not in selected
 
 
 def test_check_hook_runtime_reports_missing_mjs(tmp_path):
@@ -1869,3 +1868,72 @@ def test_security_contract_documents_backup_retention_not_rollback():
     assert "中途失败则回滚" not in src, (
         "契约文案仍宣称自动回滚，与实际实现（保留 .bak 手工恢复）矛盾")
     assert "删前备份、成功才清" not in src
+
+
+# ---------------------------------------------------------------------------
+# 安全审计加固 A/B（2026-12-07，应用安全工程师独立发现）
+# ---------------------------------------------------------------------------
+
+def test_normalize_version_rejects_path_like_values():
+    """加固 A：版本号必须是 x.y.z，含路径成分（.. / 分隔符）一律拒绝。
+
+    攻击面：version 被拼进 pluginRoot 后交给 recursive 删除。若误填
+    `3.4.0/../..`，删除目标会越出插件缓存目录。
+    """
+    ok = _installer_pure(
+        "[m.normalizeVersion('3.4.0'), m.normalizeVersion('3.4.0-rc.1'),"
+        " m.normalizeVersion(' 3.4.0 ')]")
+    assert ok == ["3.4.0", "3.4.0-rc.1", "3.4.0"], ok
+
+    bad = _installer_pure(
+        "[m.normalizeVersion('3.4.0/../..'), m.normalizeVersion('../3.4.0'),"
+        " m.normalizeVersion('3.4'), m.normalizeVersion(''),"
+        " m.normalizeVersion(null), m.normalizeVersion('3.4.0\\\\..')]")
+    assert bad == [None] * 6, bad
+
+
+def test_is_within_dir_detects_escape():
+    """加固 A 配套：.. 逃逸必须被识别。"""
+    result = _installer_pure(
+        "[m.isWithinDir('/a/b', '/a/b/c'), m.isWithinDir('/a/b', '/a/b'),"
+        " m.isWithinDir('/a/b', '/a/b/../c'), m.isWithinDir('/a/b', '/a/c')]")
+    assert result == [True, True, False, False], result
+
+
+def test_is_safe_agent_file_name_rejects_path_components():
+    """加固 B：清单里的 agent 文件名必须是无路径成分的 basename。
+
+    攻击面：deployed-agents.json 的 file 字段被直接 path.join 后删除/归档；
+    清单被改坏（含 .. 或分隔符）时可能触及 agents 目录之外。
+    """
+    good = _installer_pure(
+        "[m.isSafeAgentFileName('manager-hr.md'), m.isSafeAgentFileName('expert-x.md')]")
+    assert good == [True, True], good
+
+    bad = _installer_pure(
+        "[m.isSafeAgentFileName('../etc/passwd'), m.isSafeAgentFileName('a/b.md'),"
+        " m.isSafeAgentFileName('a\\\\\\\\b.md'), m.isSafeAgentFileName('..'),"
+        " m.isSafeAgentFileName('.'), m.isSafeAgentFileName(''),"
+        " m.isSafeAgentFileName(null)]")
+    assert bad == [False] * 7, bad
+
+
+def test_uninstall_skips_unsafe_manifest_entries():
+    """加固 B 集成：卸载循环必须先校验文件名，不得直接 path.join 使用。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    unsafe_at = src.index("if (!isSafeAgentFileName(name))")
+    join_at = src.index("const target = path.join(agentsDest, name);")
+    assert unsafe_at < join_at, (
+        "isSafeAgentFileName 校验必须在 path.join(agentsDest, name) 之前")
+    assert "越出 agents 目录" in src, "缺少路径包含性兜底断言"
+
+
+def test_install_aborts_on_invalid_version():
+    """加固 A 集成：非法版本号必须在任何删除之前 fail-closed 中止。"""
+    src = INSTALLER.read_text(encoding="utf-8")
+    norm_at = src.index("const version = normalizeVersion(rawVersion);")
+    exit_at = src.index("已中止，未改动磁盘", norm_at)
+    assert exit_at > norm_at
+    # 安装流程里第一次 removePath 调用（`removePath(pluginRoot, '清理旧版本缓存')`）
+    call_at = src.index("removePath(pluginRoot, '清理旧版本缓存')")
+    assert norm_at < call_at, "版本校验晚于第一次删除——已造成破坏"

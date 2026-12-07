@@ -119,10 +119,10 @@ python -m pytest tests/ -q
 |---|---|
 | `CLAUDE_*` 不是宿主信号 | ZCode 会注入 `CLAUDE_PROJECT_DIR` 等兼容变量；判定宿主只认 `ZCODE_*`（`:122-126`）。写宿主探测时别把 `CLAUDE_*` 当真 |
 | Mimosa 钩子按**文件名字面量**拦 Bash | 命令行里出现 `install.js`、`cat -n`、重定向等会被判「写源码」而拒绝。读这类文件改用 Read 工具，或把路径拼成变量 |
-| 6 个废弃空壳 | `install-claude-code.js`、`install-qoder.js`、`cc-uninstall.js`、`qoder-agent-records.js`、`target-menu.js`、`tests/test_qoder_install.py` 都只剩 2 行注释。改它们等于改注释，别浪费时间 |
+| 6 个废弃空壳**已删除** | `install-claude-code.js`、`install-qoder.js`、`cc-uninstall.js`、`qoder-agent-records.js`、`target-menu.js`、`tests/test_qoder_install.py` 已于 2026-12-07 随「仅适配 ZCode」物理删除。若在旧文档/旧分支里看到它们，是历史记录 |
 | `scripts/*.js` 白名单是 npm glob | `package.json.files` 里的 `scripts/*.js` 字面 `existsSync` 必然 false，这是正常的，不是缺文件 |
 | 文档声称 ≠ 实盘 | `SKILL.md:419-425` 仍写「5 份角色契约 / 9 份阶段规格 / 6 个模板」，实盘是 4 角色 / 6 阶段（缺 S6、S7）/ 4 模板。改文档前先 `ls` 核对 |
-| 三套宿主适配只剩一套 | `claude-hooks.json`、`qoder-hooks.json` 已废弃；只有 `hooks/hooks.json` 注册真实脚本。别按「三套」去找重复实现 |
+| 三套宿主适配只剩一套 | 2026-12-07 起 `hooks/` 下只剩 `hooks.json` + 两个 `.mjs`；`claude-hooks.json` / `qoder-hooks.json` 已物理删除（`install.js` 仅在清理缓存时按 `DEPRECATED_HOOK_FILES` 清单删除历史残留） |
 | 发版版本号同步点多 | `package.json`、`.zcode-plugin/plugin.json`、`config/workflow.json`、`config/experts.json`、`SKILL.md`、`README*.md`、`zcode_*.py`、`hooks/guard-dispatch.mjs` 都带版本串，漏一个就有测试红 |
 | `llm_client.py` / `embedding_client.py` 是空实现桩 | `get_embedding()` 恒返回 `None`，`_call_llm()` 未配置即返回 `None`。它们**不联网**，与「本插件不配外部 LLM」的声明不冲突。别试图给它们接真 API |
 

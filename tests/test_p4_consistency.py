@@ -552,9 +552,7 @@ def test_files_whitelist_has_no_recursive_scripts_or_docs_dir():
                 return True
         return False
 
-    for f in ("scripts/install.js", "scripts/install-claude-code.js",
-              "scripts/cc-uninstall.js", "scripts/install-qoder.js",
-              "scripts/qoder-agent-records.js", "scripts/target-menu.js",
+    for f in ("scripts/install.js",
               "scripts/guard-mode.js",
               "scripts/workflow_check.py", "scripts/llm_client.py",
               "scripts/embedding_client.py", "scripts/openspec_engine.py",

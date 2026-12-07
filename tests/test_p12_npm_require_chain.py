@@ -44,11 +44,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _STATIC_ENTRY_POINTS = [
     "bin/cli.js",
     "scripts/install.js",
-    "scripts/install-claude-code.js",
-    "scripts/install-qoder.js",
-    "scripts/cc-uninstall.js",
-    "scripts/qoder-agent-records.js",
-    "scripts/target-menu.js",
     "hooks/guard-dispatch.mjs",
     "hooks/prepend-global-rules-reminder.mjs",
 ]

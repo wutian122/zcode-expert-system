@@ -850,9 +850,10 @@ function removeIconMarketplace(zcodeDir) {
   }
 }
 
-// 已移除宿主（Claude Code / Qoder）的废弃 hooks 标记。留在 hooks/ 会被
-// ZCode 当成同一插件的重复 hooks 文件扫描，触发 Duplicate 告警；部署时
-// 按黑名单排除，其余常规文件（hooks.json + *.mjs）全部复制。
+// 已移除宿主（Claude Code / Qoder）的废弃 hooks 文件名。源树里已物理删除
+// （2026-12-07），但**旧安装器曾把它们复制进插件缓存**——重装时仍要按此
+// 清单清理缓存里的历史残留，否则 ZCode 会持续报 "Duplicate plugin hooks
+// file ignored" 告警。只用于清理，不再用于过滤源目录。
 const DEPRECATED_HOOK_FILES = ['claude-hooks.json', 'qoder-hooks.json'];
 
 // 插件级 hooks 运行时三件套：hooks.json 引用两个 .mjs，缺一即守卫失效。
@@ -866,11 +867,13 @@ const HOOK_RUNTIME_FILES = [
  * 计算 `<pluginRoot>/hooks/` 应复制的文件名（P0-1：旧实现只复制
  * hooks.json，hooks.json 引用的两个 .mjs 不落地 → 守卫静默失效）。
  * 纯函数，供安装器与回归测试共用；目录项是否常规文件由调用方 stat 判定。
+ *
+ * 2026-12-07：废弃 hooks 文件已从源树物理删除，本函数不再需要黑名单过滤
+ * （缓存侧的历史残留由 install() 用 DEPRECATED_HOOK_FILES 单独清理）。
  */
 function selectHookFiles(files) {
   return (Array.isArray(files) ? files : [])
-    .filter((file) => typeof file === 'string'
-      && !DEPRECATED_HOOK_FILES.includes(file));
+    .filter((file) => typeof file === 'string');
 }
 
 /**
@@ -1169,6 +1172,52 @@ function removePath(target, label) {
   if (!fs.existsSync(target)) return;
   act(`${label}：${target}（${countFiles(target)} 个文件）`,
     () => fs.rmSync(target, { recursive: true, force: true }));
+}
+
+/**
+ * 安全加固 A（2026-12-07，安全审计建议）：校验版本号格式。
+ *
+ * `version` 取自 `package.json`，随后被拼进 `pluginRoot` 并交给
+ * `removePath`（recursive 删除）。当前无格式断言——若版本号误填为
+ * `3.4.0/../..`，删除目标会越出插件缓存目录。篡改者需先能改
+ * `package.json`（同包同源，无提权收益），故属纵深防御而非漏洞。
+ *
+ * @returns {string|null} 合法时返回规范化后的版本号，非法返回 null
+ */
+function normalizeVersion(raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(text)) return null;
+  return text;
+}
+
+/**
+ * 安全加固 A 配套：确认 child 落在 parent 之内（防 `..` 逃逸）。
+ * 两边都先 resolve 再比较，Windows 下大小写不敏感。
+ */
+function isWithinDir(parent, child) {
+  const base = path.resolve(parent);
+  const target = path.resolve(child);
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const b = norm(base);
+  const t = norm(target);
+  if (t === b) return true;
+  return t.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
+}
+
+/**
+ * 安全加固 B（2026-12-07，安全审计建议）：安装清单里的 agent 文件名
+ * 必须是单纯文件名。
+ *
+ * `deployed-agents.json` 的 `file` 字段被直接 `path.join(agentsDest, name)`
+ * 用于删除/归档。清单若被手工改坏或损坏（含 `..` 或路径分隔符），
+ * 卸载可能触及 agents 目录之外。文件名本就只能是 basename，加此断言
+ * 不改变合法行为。
+ */
+function isSafeAgentFileName(name) {
+  if (typeof name !== 'string' || !name) return false;
+  if (name === '.' || name === '..') return false;
+  if (name.includes('/') || name.includes('\\')) return false;
+  return path.basename(name) === name;
 }
 
 /**
@@ -1816,7 +1865,16 @@ function install(targets = ['zcode'], domains = null) {
 
   // ---------- 0. 预检（必须在任何删除之前） ----------
   const pkg = preflight(domains);
-  const version = pkg.version || '3.0.0';
+  // 安全加固 A：版本号必须形如 x.y.z（见 normalizeVersion 注释）。
+  // 非法版本会让拼出的 pluginRoot 越出缓存目录，交给 removePath 后
+  // 可能误删。此处 fail-closed 中止，不进入任何删除分支。
+  const rawVersion = pkg.version || '3.0.0';
+  const version = normalizeVersion(rawVersion);
+  if (!version) {
+    log(`❌ 版本号格式非法：${JSON.stringify(rawVersion)}`
+      + '（必须是 x.y.z 或 x.y.z-prerelease）——已中止，未改动磁盘');
+    process.exit(1);
+  }
 
   log(`开始部署 ${PLUGIN_NAME} v${version} ...`);
   log(`源目录: ${PROJECT_ROOT}`);
@@ -1970,11 +2028,10 @@ function install(targets = ['zcode'], domains = null) {
 
   // 1e. 插件级 hooks -> <pluginRoot>/hooks/
   //
-  // 复制 hooks/ 下**全部常规文件**（hooks.json + 守卫 .mjs），仅按黑名单
-  // 排除 claude-hooks.json / qoder-hooks.json——这两个是已移除宿主
-  // （Claude Code / Qoder）的废弃标记，留在 hooks/ 会被 ZCode 当成同一
-  // 插件的重复 hooks 文件扫描，触发 "Duplicate plugin hooks file ignored:
-  // hooks/hooks.json" 告警（每废弃文件一条）。
+  // 复制 hooks/ 下**全部常规文件**（hooks.json + 守卫 .mjs）。2026-12-07 起
+  // 废弃的 claude-hooks.json / qoder-hooks.json 已从仓库物理删除，不再需要
+  // 黑名单过滤（原黑名单用于避免 ZCode 报 "Duplicate plugin hooks file
+  // ignored" 告警）。
   const hooksSrc = path.join(PROJECT_ROOT, 'hooks');
   if (!DRY_RUN && fs.existsSync(hooksSrc)) {
     const hooksDest = path.join(pluginRoot, 'hooks');
@@ -2670,6 +2727,17 @@ function uninstall(domains = null) {
     for (const raw of deployed.agents) {
       const name = typeof raw === 'string' ? raw : (raw && raw.file) || null;
       if (!name) continue;
+      // 安全加固 B：清单里的文件名必须是无路径成分的 basename，
+      // 且拼出的目标必须仍在 agentsDest 之内——损坏/被改的清单不得
+      // 让卸载触及 agents 目录之外。
+      if (!isSafeAgentFileName(name)) {
+        log(`⚠️  安装清单含可疑 agent 文件名，已跳过以免误删：${JSON.stringify(name)}`);
+        continue;
+      }
+      if (!isWithinDir(agentsDest, path.join(agentsDest, name))) {
+        log(`⚠️  安装清单条目的目标路径越出 agents 目录，已跳过：${JSON.stringify(name)}`);
+        continue;
+      }
       const dom = (raw && typeof raw === 'object' && raw.domain)
         ? raw.domain : agentFileDomain(name);
       // T-2.8：部分卸载只删所选领域；未选领域（含未知归属）保留。
@@ -3046,6 +3114,9 @@ module.exports = {
   log,
   readInstalledPlugins,
   writeInstalledPlugins,
+  normalizeVersion,
+  isWithinDir,
+  isSafeAgentFileName,
 };
 
 // 测试钩子（T-6.2）：设置 ZCODE_INSTALL_TEST_MODE 时 require 本模块不自动执行
