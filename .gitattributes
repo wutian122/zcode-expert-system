@@ -1,0 +1,46 @@
+# 行尾统一（R3）
+#
+# 背景：仓库此前无 .gitattributes，Windows 上 core.autocrlf=true 会把工作区
+# 所有文本检出成 CRLF，而 tests/test_vendor_skills.py 断言 vendor/skills/**
+# 必须为 LF——于是每台 Windows 机器都红一条，与提交内容无关。
+#
+# 选 eol=lf 而非 eol=crlf 的理由：
+# - 索引里 425 个 .md/.sh 全部已是 i/lf，声明 lf 不触发 renormalize，
+#   不会产生一次巨大的「仅换行符」提交。
+# - scripts/sdd/{task-brief,sdd-workspace,review-package} 是无扩展名的
+#   bash 脚本，CRLF 的 shebang 在 Linux/macOS 上会报 bad interpreter。
+#   它们被自家的 sdd-workspace 等调用，跨平台可用是硬需求。
+# - Python/Node 源码与 JSON 本来就是 LF 生态，统一后 diff 不再因行尾噪声。
+
+# 文本：一律 LF 检出、LF 入库
+* text=auto eol=lf
+
+# 明确按文本处理的类型（防止 Git 把无扩展名脚本当二进制）
+*.md      text eol=lf
+*.py      text eol=lf
+*.js      text eol=lf
+*.mjs     text eol=lf
+*.json    text eol=lf
+*.sh      text eol=lf
+*.txt     text eol=lf
+*.yaml    text eol=lf
+*.yml     text eol=lf
+*.toml    text eol=lf
+
+# 无扩展名的可执行文本（bash 脚本 / 许可证）
+scripts/sdd/task-brief   text eol=lf
+scripts/sdd/sdd-workspace text eol=lf
+scripts/sdd/review-package text eol=lf
+LICENSE                  text eol=lf
+vendor/skills/LICENSE    text eol=lf
+vendor/skills/PROVENANCE.md text eol=lf
+
+# 二进制：不做任何换行转换
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.gif     binary
+*.ico     binary
+*.zip     binary
+*.gz      binary
+*.pdf     binary

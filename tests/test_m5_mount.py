@@ -197,7 +197,13 @@ def test_doctor_reports_unmounted(sandbox):
     info, p = doctor(env)
     assert info["MOUNTED"] == "false"
     assert info["HOST"] == "zcode"
-    assert info["PLUGIN_ROOT"].endswith("zcode-expert-system - qcoder")
+    # PLUGIN_ROOT 是 doctor 从 HOOK_DIR/.. 解析出的插件根。v3.4.0 起仅适配
+    # ZCode，旧断言期望的 " - qcoder" 后缀已随 Qoder 适配一并删除；这里改为
+    # 断言它确实指向本插件根（含 hooks/guard-dispatch.mjs），而不是硬编码
+    # 任何宿主名——否则工作树/自定义目录名都会让它失真。
+    assert Path(info["HOOK_FILE"]).name == "hooks.json"
+    assert Path(info["PLUGIN_ROOT"]).is_dir()
+    assert (Path(info["PLUGIN_ROOT"]) / "hooks" / "guard-dispatch.mjs").is_file()
     assert Path(info["HOOK_FILE"]).exists()
     assert info["_detail"]["HOOK_FILE"].get("exists") == "true"
     assert info["_detail"]["HOOK_FILE"].get("PreToolUse") == "Agent|Task|Workflow"

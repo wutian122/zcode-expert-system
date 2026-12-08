@@ -30,7 +30,15 @@ _NODE_BASE_ENV["ZCODE_INSTALL_TEST_MODE"] = "1"
 
 
 def _node(code: str, env_extra=None):
-    """跑一段 inline Node 代码（非 TTY 管道），返回 (rc, stdout, stderr)。"""
+    """跑一段 inline Node 代码（非 TTY 管道），返回 (rc, stdout, stderr)。
+
+    必须显式 `encoding="utf-8"`：`text=True` 只表示「解码成 str」，解码用的
+    仍是 locale 默认编码。中文 Windows 是 GBK，而 install.js 的输出含
+    `❌`/`✅` 等 GBK 无法编码的字符——读线程抛 UnicodeDecodeError，`stdout`
+    变成 None，调用方 `out + err` 直接 TypeError（实测 3 个用例）。
+    与生产侧 5 个 CLI 入口的 `_force_utf8_stdout()` 是同一问题的两侧，
+    `errors="replace"` 仅作兜底，正常路径完整保留 UTF-8。
+    """
     env = dict(_NODE_BASE_ENV)
     if env_extra:
         env.update(env_extra)
@@ -40,6 +48,8 @@ def _node(code: str, env_extra=None):
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
     return p.returncode, p.stdout, p.stderr

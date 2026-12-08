@@ -389,9 +389,12 @@ def _node_env(home, extra=None):
 
 
 def _node_run(env, snippet):
+    # 与 test_domain_menu._node 同因：text=True 只解码不指定编码，中文 Windows
+    # 默认 GBK；node 输出含中文时读线程抛 UnicodeDecodeError，stdout 变 None。
     p = subprocess.run(
         ["node", "-e", snippet],
-        env=env, capture_output=True, text=True, timeout=30)
+        env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30)
     assert p.returncode == 0, "node rc!=0: %s" % p.stderr
     return p.stdout.strip()
 
