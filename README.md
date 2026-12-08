@@ -1,11 +1,11 @@
-# ZCode Expert System v3.4.2
+# ZCode Expert System v3.4.3
 
 **English** · [简体中文](README_CN.md)
 ## 🏗️ Plugin Architecture
 
 ### System Overview
 
-ZCode Expert System v3.4.2 is an expert-routing system for ZCode. It ships the full persona prompts of specialists (installed per domain) from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
+ZCode Expert System v3.4.3 is an expert-routing system for ZCode. It ships the full persona prompts of specialists (installed per domain) from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
 
 | Axis | Question | Implementation |
 |---|---|---|
@@ -266,7 +266,7 @@ ZCode
 Use `Space` to select, then `Enter`. Non-interactive terminals default to ZCode.
 
 A second menu then lets you pick **which domains to install** (per-domain
-install, v3.4.2). The full registry ships all 32 categories; the menu
+install, v3.4.3). The full registry ships all 32 categories; the menu
 pre-checks the domains already recorded in the installed-domains registry
 (`~/.zcode/expert-system/installed-domains.json`), so upgrades are
 incremental — add or remove domains without a silent full overwrite.
@@ -431,4 +431,4 @@ Released under the [MIT License](LICENSE).
 
 Expert persona prompts come from the [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) project (MIT).
 
-**ZCode Expert System v3.4.2** — smarter collaboration between AI experts 🚀
+**ZCode Expert System v3.4.3** — smarter collaboration between AI experts 🚀
