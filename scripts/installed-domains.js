@@ -70,10 +70,11 @@ function loadInstalledDomains(host) {
  *
  * @param {string[]} domains 领域 slug 列表（去重保序）。
  * @param {string} host    宿主 id（仅 'zcode'）。
- * @param {string} [version='3.4.2'] 注册表版本号。
+ * @param {string} [version='3.4.3'] 注册表版本号。默认值须随 package.json 版本同步：
+ *   当前唯一调用方 `install.js` 显式传入，但默认值过时会让将来的调用方写入旧版本号。
  * @returns {boolean} 写入成功返回 true；host 非法 / 写入失败返回 false（不抛）。
  */
-function writeInstalledDomains(domains, host, version = '3.4.2') {
+function writeInstalledDomains(domains, host, version = '3.4.3') {
   let target;
   try {
     target = installedRegistryPath(host);

@@ -148,7 +148,7 @@ def _sync_warning(message: str) -> None:
         pass
 
 
-def write_installed_domains(domains, host=None, version="3.4.2") -> bool:
+def write_installed_domains(domains, host=None, version="3.4.3") -> bool:
     """原子写已安装领域注册表（tmp + os.replace）。
 
     格式与 `load_installed_domains` / Node 侧 `installed-domains.js` 同源：
@@ -157,7 +157,8 @@ def write_installed_domains(domains, host=None, version="3.4.2") -> bool:
     参数：
       - domains：领域 slug 可迭代对象（去重保序，仅保留 categories.json 合法键）。
       - host：None 时按 `detect_host()` 解析；'unknown' → 优雅跳过。
-      - version：注册表版本号，默认 "3.4.2"。
+      - version：注册表版本号，默认 "3.4.3"（须随 package.json 版本同步；
+        调用方通常显式传入，但默认值过时会让未来的调用方写入旧版本号）。
 
     返回：
       - True：写入成功（并已 `invalidate_installed_domains()` 失效缓存）。

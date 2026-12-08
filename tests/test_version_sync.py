@@ -196,6 +196,36 @@ def test_readme_cn_no_hardcoded_331_32():
 # T-5.4 npm files 含新脚本
 # ---------------------------------------------------------------------------
 
+def test_installed_domains_default_version_matches_package():
+    """write_installed_domains 的默认 version 必须 == package.json version。
+
+    历史缺口：两处默认参数长期停留在旧版本（3.4.2），而 package.json 已升到
+    3.4.3。当前唯一调用方 install.js 显式传参所以侥幸没出事，但任何新的
+    调用方（或第三方 require 本模块）都会写入过期的注册表版本号。
+    本用例把「默认值 ⇄ package.json」钉成恒等式。
+    """
+    expected = _pkg_version()
+
+    # Python 侧
+    m = re.search(
+        r'def write_installed_domains\([^)]*version\s*=\s*["\']([0-9.]+)["\']',
+        _read("scripts/installed_domains.py"))
+    assert m, "未在 write_installed_domains 签名中找到 version 默认值"
+    assert m.group(1) == expected, (
+        "scripts/installed_domains.py 默认 version=%r != package.json %r"
+        % (m.group(1), expected))
+
+    # Node 侧
+    src = _read("scripts/installed-domains.js")
+    m = re.search(
+        r"function writeInstalledDomains\([^)]*version\s*=\s*['\"]([0-9.]+)['\"]",
+        src)
+    assert m, "未在 writeInstalledDomains 签名中找到 version 默认值"
+    assert m.group(1) == expected, (
+        "scripts/installed-domains.js 默认 version=%r != package.json %r"
+        % (m.group(1), expected))
+
+
 def test_files_whitelist_covers_installed_domains():
     """package.json files 白名单（glob 语义）覆盖 installed_domains.py / installed-domains.js。"""
     pkg = json.loads(_read("package.json"))
