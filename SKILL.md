@@ -416,13 +416,13 @@ python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/zcode_dev_
 | `zcode_expert_system.py` | 域轴路由 |
 | `zcode_dev_workflow.py` | 规模轴分诊 + 状态机 + 派发计划 |
 | `scripts/workflow_check.py` | 机械核对（无自觉依赖） |
-| `references/roles/*.md` | 4 份角色契约（orchestrator / implementer / reviewer / analyst，拼进派发 prompt）。`config/workflow.json` 另声明 investigator 角色，但**尚无契约文件**——派发 investigator 时直接走其人格，无流程契约前缀 |
+| `references/roles/*.md` | 5 份角色契约（orchestrator / implementer / reviewer / analyst / investigator，拼进派发 prompt）。与 `config/workflow.json` 的 `roles` 逐项对应 |
 | `references/stage-S*.md` | 6 份阶段规格（S1/S2/S3/S4/S5/S8，按需单读）；S6（验证审查）与 S7（交付）无独立规格文件，规则在 `config/workflow.json` 的 gates 与 `references/roles/reviewer.md` |
 | `docs/workflow-fusion-design.md` | 融合设计基线 |
 | `scripts/llm_client.py` / `embedding_client.py` | **空实现桩**（`_call_llm` / `get_embedding` 恒返回 `None`）。本插件不配外部 LLM/Embedding，刻意依赖会话模型；粗筛因此退化为本地词元重叠 |
 | `context/context-manager.py` | 上下文管理 |
 | `commands/wf/*.md` | 12 个 /wf:* 斜杠命令（triage/check/plan/… 的机械动作入口） |
-| `templates/*.md` | 4 份人工取用模板：plan-sections（计划必备段）/ progress（SDD 账本·七态）/ review-report（审查报告）/ minimal-contract（最小执行契约） |
+| `templates/*.md` | 4 份人工取用模板：plan-sections（计划 12 必备段）/ progress（SDD 账本·七态）/ review-report（审查报告）/ minimal-contract（最小执行契约） |
 | `hooks/hooks.json` + `hooks/prepend-global-rules-reminder.mjs` | UserPromptSubmit 每轮注入触发规则 |
 | `hooks/guard-dispatch.mjs` | PreToolUse 派发守卫：拦截非注册 Agent/Task/Workflow 派发；有效模式 = strictest(`ZES_GUARD_MODE`, `~/.zcode/expert-system/guard/mode.default`)，序 `off<shadow<enforce`，审计每行记 `mode` + `mode_source`（host_env/installer_default/builtin_shadow）+ `mode_default_path`；`--doctor --host=zcode` 只读诊断（**首行** MOUNTED、逐宿主 `MOUNTED[<host>]` 行（只看 `MOUNTED[zcode]`）、HOST/HOST_SOURCE/TARGET_HOST、PLUGIN_ROOT/HOOK_FILE/MODE/MODE_SOURCE/MODE_DEFAULT_PATH/AUDIT_DIR/KEY/PROBE/PROBE_SUPPORTED），`--probe` 由 SessionStart 写 `guard-probe.jsonl`；审计 `expert-system/guard/guard-audit.jsonl`，写失败→重试→侧车→单行 stderr→计数，enforce 连续 3 次失败断路器 deny(`audit_unavailable`)。锚点签名：HMAC-SHA256 canonical v2/v3（light/readonly 为 v3 并携带签名内 `degrade_scope`，其余 v2）+ 账本 `plan_id` 双链 + 24h TTL + 项目根边界（验签失败一律按「无锚点」处理）|
 | `scripts/install.js` | 统一部署 / 卸载入口（仅 ZCode 目标；bin/cli.js 转调） |

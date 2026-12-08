@@ -837,6 +837,40 @@ def test_readonly_roles_are_dispatchable_in_config():
         assert entry.get("read_only") is True, "%s 必须 read_only" % role
 
 
+def test_every_dispatchable_role_has_contract_file():
+    """每个可派发角色都必须有 references/roles/<role>.md 契约文件。
+
+    历史缺口：config/workflow.json 声明了 investigator 角色（dispatchable,
+    read_only），`_role_contract_prefix()` 也给了它约束文本，但
+    references/roles/ 长期缺 investigator.md——派发时只有人格、没有可读的
+    流程契约，且无人发现。本用例钉住「声明 ⇄ 文件」恒等式。
+
+    orchestrator 除外：它由主控自任（dispatchable=false），契约只用于说明。
+    """
+    wf_cfg = load_json("config/workflow.json")
+    roles_dir = PROJECT_ROOT / "references" / "roles"
+    for role, entry in wf_cfg["roles"].items():
+        if role.startswith("$") or not isinstance(entry, dict):
+            continue
+        if not entry.get("dispatchable"):
+            continue
+        path = roles_dir / ("%s.md" % role)
+        assert path.is_file(), (
+            "角色 %r 在 config 中可派发，但缺少契约文件 %s"
+            % (role, path.relative_to(PROJECT_ROOT)))
+
+
+def test_role_contract_files_have_priority_clause():
+    """每份角色契约文件都必须声明「流程契约优先于专家人格」（W6）。"""
+    roles_dir = PROJECT_ROOT / "references" / "roles"
+    files = sorted(roles_dir.glob("*.md"))
+    assert files, "references/roles/ 下没有任何契约文件"
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        assert "流程契约优先" in text, (
+            "%s 缺「流程契约优先」声明" % path.name)
+
+
 # ===========================================================================
 # P2：手工副本 self_check —— CATEGORIES / TASK_CATEGORIES / reviewer 映射
 # ===========================================================================
