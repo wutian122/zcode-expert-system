@@ -7,7 +7,7 @@
     {
       "name": "zcode-expert-system",
       "source": "./",
-      "description": "ZCode Expert System v3.4 - specialist agents across 32 domains with two-axis routing (scale -> nine-stage workflow, domain -> expert). Per-domain install, dispatch guard, zero third-party dependencies. Fuses OpenSpec + Superpowers + multi-agent + TDD.",
+      "description": "ZCode Expert System v3.5 - specialist agents across 32 domains with two-axis routing (scale -> nine-stage workflow, domain -> expert). Per-domain install, dispatch guard, zero third-party dependencies. Fuses OpenSpec + Superpowers + multi-agent + TDD.",
       "version": "3.5.0",
       "icon": "https://cdn.jsdelivr.net/gh/wutian122/zcode-expert-system@main/icon.png"
     }

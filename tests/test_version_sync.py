@@ -382,3 +382,34 @@ def test_license_declarations_are_consistent():
         "缺 vendor/skills/LICENSE（Superpowers 上游许可全文）"
     assert (root / "vendor" / "skills" / "LICENSE-openspec").is_file(), \
         "缺 vendor/skills/LICENSE-openspec（OpenSpec 上游许可全文）"
+
+
+def test_manifest_description_version_matches_package():
+    """三份发布清单的 description 里若出现 `vX.Y`，必须与 version 一致。
+
+    2026-12-09 实测：升到 3.5.0 后，三份清单的 `version` 字段是 3.5.0，
+    但 description 里仍写 `v3.4`——ZCode 插件市场与 npm 搜索页展示的是
+    description，用户看到的版本会与实际不符。
+    """
+    import json as _json
+    import re as _re
+    pkg = _json.loads(_read("package.json"))
+    major_minor = ".".join(pkg["version"].split(".")[:2])
+    files = [".zcode-plugin/plugin.json", ".claude-plugin/plugin.json",
+             ".claude-plugin/marketplace.json"]
+    for rel in files:
+        data = _json.loads(_read(rel))
+        texts = []
+        if isinstance(data.get("description"), str):
+            texts.append(data["description"])
+        for v in (data.get("description_i18n") or {}).values():
+            if isinstance(v, str):
+                texts.append(v)
+        for plug in (data.get("plugins") or []):
+            if isinstance(plug, dict) and isinstance(plug.get("description"), str):
+                texts.append(plug["description"])
+        for t in texts:
+            for m in _re.finditer(r"\bv(\d+\.\d+)\b", t):
+                assert m.group(1) == major_minor, (
+                    "%s 的 description 写 `v%s`，但 package.json 是 %s"
+                    % (rel, m.group(1), pkg["version"]))
