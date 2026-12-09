@@ -36,6 +36,7 @@
     "templates/",
     "commands/",
     "docs/workflow-fusion-design.md",
+    "docs/ci-and-release.md",
     "context/context-manager.py",
     "SKILL.md",
     "zcode_expert_system.py",
