@@ -19,7 +19,7 @@ python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/wo
 
 | 门禁 | 核对内容 |
 |---|---|
-| G0 | 环境探测 / 规模已分类 / 变更名格式 / 规模与账本一致 / **S0.DOMAIN**（账本 Triage 域路由两行：无账本 SKIP、不可读 FAIL `malformed_ledger`、readonly SKIP、非只读缺行 FAIL `s0_domain_missing`） |
+| G0 | 环境探测 / 规模已分类 / 变更名格式 / 规模与账本一致 / **S0.DOMAIN**（账本 Triage 域路由两行：无账本 SKIP、不可读 FAIL `malformed_ledger`、readonly SKIP、非只读缺行 FAIL `s0_domain_missing`）/ **工作流适用域**（只由账本 Triage 的「领域（category）」推导：值须为 `categories.json` 合法 key；`--workflow-domain` 仅核对，与分类不一致或无可核对分类均 FAIL `workflow_domain_mismatch` / `workflow_domain_unverified`；账本写「工作流适配：否」不再是豁免依据） |
 | G1 | 设计未违规落盘（R3）：本次新增 = 文件名含当天日期或 mtime 为当天（排除 git 已跟踪）。medium/large/非法规模命中即 **FAIL**；light/bug 缺「非权威」标注或不可读也 **FAIL** |
 | G2 | 变更目录存在 / proposal / design / tasks / delta specs / .openspec.yaml |
 | G3 | 计划必备段（按 scale 裁剪）/ `### Task N:` 格式 / 无占位符 / 双账本对齐；**Bug 额外要求 `## Bug Investigation` 且含入口/根因/假设/方案/双确认/RED/red-green/全量回归** |

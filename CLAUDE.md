@@ -52,10 +52,10 @@ python scripts/workflow_check.py --self-check          # 只查配置↔代码�
 python scripts/workflow_check.py --scale light --root <项目根> --explain   # 打印 tasks.md/账本/计划解析明细
 ```
 
-OpenSpec 内置引擎（8 子命令，无需外部 CLI）：
+OpenSpec 内置引擎（9 子命令，无需外部 CLI）：
 
 ```bash
-python scripts/openspec_engine.py list|new-change|status|instructions|validate|sync-specs|archive-change|validate-specs
+python scripts/openspec_engine.py list|new-change|status|set-status|instructions|validate|sync-specs|archive-change|validate-specs
 ```
 
 技能调用包装层（本地验证领域路由结果，不安装任何东西）：
@@ -88,9 +88,9 @@ node hooks/guard-dispatch.mjs --doctor --host=zcode
 
 **工作流只适配 6 域**（`workflow_domains.applies_to`：前端与客户端 / 后端与架构 / 数据与测试 / 工程效能与质量 / 设计与创意 / 游戏开发）。其余 26 域只保留领域路由 + 语义精判 + 低置信阻断，`build_dispatch_plan` 会把 `stages`/`trim` 置空；这类域的 readonly 任务**不得降级 `general-purpose`**（fail-closed），只能派 analyst 或阻断。「已安装」≠「工作流适配」。
 
-**`trim_matrix` 的 `条` 等价于 `必`**：`config/workflow.json` 注释明说「条件触发引擎未实现」，`workflow_check.py` 只对 `-` 跳过，其余标记都跑完整检查器。轻量规模的 S2/S8、Bug 规模的 S1–S4/S8 都是 `条`，**不能当成可跳**。
+**`trim_matrix` 的 `条` 几乎等价于 `必`**：`workflow_check.py` 只对 `-` 跳过，其余标记都进入该阶段的检查器，且没有按项目属性触发的通用引擎。**唯一例外是 S2**：标记为 `条` 且调用方未传 `--change` 时发 SKIP（`inapplicable:trigger:openspec`），而 `必` 下同样情况判 FAIL（`unverifiable:change_required`）——触发条件是有没有传 `--change`，与 openspec 是否初始化无关。S8 无论 `条` 还是 `必`，无变更名时都 SKIP。轻量规模的 S2/S8、Bug 规模的 S1–S4/S8 都是 `条`，除 S2 外**不能当成可跳**。
 
-**守卫放行 `general-purpose` 的闸门**（`guard-dispatch.mjs` 的 `degradeGate`，两处共用）：无账本时仅 `readonly`/`light` 放行；有账本时需同时满足 ① `progress.md` 前 60 行含 `<!-- plan_id: <12hex> -->` ② 锚点 HMAC-SHA256 验签通过 ③ `anchor.plan_id === ledger.plan_id` ④ `anchor.project_hash === sha256(findProjectRoot(cwd))` ⑤ 同根枚举 ⑥ **`sig_version === 'v3'` 且 `degrade_scope === 'general-purpose'`**（旧 v2 锚点一律拒，见 `:816-822`）；另有 24h TTL（未来 >5min 视为无效）。签名只提高伪造门槛，**真实信任边界是白名单主门**。
+**守卫放行 `general-purpose` 的闸门**（`guard-dispatch.mjs` 的 `degradeGate`，两处共用）：**无账本一律拒绝**（`no_ledger_scale`；`readonly`/`light` 的放行只发生在「有账本」前提下）；有账本时需同时满足 ① `progress.md` 前 60 行含 `<!-- plan_id: <12hex> -->` ② 锚点 HMAC-SHA256 验签通过 ③ `anchor.plan_id === ledger.plan_id` ④ `anchor.project_hash === sha256(findProjectRoot(cwd))` ⑤ 同根枚举 ⑥ **`sig_version === 'v3'` 且 `degrade_scope === 'general-purpose'`**（旧 v2 锚点一律拒）⑦ 账本 `## Scale` 与锚点 `scale` 均 ∈ readonly/light；⑧ 若账本标记声明了 `task:`/`agent:`，须与锚点逐项相等（`anchor_task_mismatch`/`anchor_agent_mismatch`；旧格式只有 `plan_id` 仍兼容）；另有 24h TTL（未来 >5min 视为无效）。签名只提高伪造门槛，**真实信任边界是白名单主门**。
 
 **安装/卸载是单一入口** `scripts/install.js`（`bin/cli.js` 只转调，`--uninstall` 仅改 argv）。部署 6 步：插件缓存 → 独立技能目录 → 命令兜底目录 → `~/.zcode/agents/` 两侧都写 → `installed_plugins.json` 注册 → 运行时数据落 `~/.zcode/expert-system/context/`。安全契约：先校验后动手、删前 rename 备份、集合幂等（删陈旧 agent）、`--dry-run` 零写入、卸载按清单不按前缀扫。
 
@@ -127,4 +127,4 @@ node hooks/guard-dispatch.mjs --doctor --host=zcode
 - **`package.json.files` 里的 `scripts/*.js` 是 npm glob**：字面 `existsSync` 必然 false，属正常。
 - **只在 ZCode 适配**：Claude Code / Qoder 的部署分支、hooks 清单、安装脚本已于 2026-12-07 物理删除；旧文档/旧分支里的三宿主描述是历史。
 - **中文 Windows 编码**：**5 个 CLI 入口**（`zcode_dev_workflow.py`、`zcode_expert_system.py`、`scripts/workflow_check.py`、`scripts/openspec_engine.py`、`skill_entry.py`）都在入口处首步 `_force_utf8_stdout()`，否则 CP936 终端遇 emoji 抛 `UnicodeEncodeError` 导致 rc=1、stdout 全空。新增 CLI 入口要照做，且不要改 `ensure_ascii`（`tests/test_cli_encoding.py` 覆盖其中部分入口）。
-- **文档声称 ≠ 实盘**：`SKILL.md` 的「相关文件」表仍写「5 份角色契约 / 9 份阶段规格 / 6 个模板」，实盘是 4 角色 / 6 份 `stage-S*.md`（缺 S6、S7）/ 4 模板。引用前先 `ls`。
+- **文档声称 ≠ 实盘（已修，保留为方法提醒）**：`SKILL.md` 的「相关文件」表曾长期写错数量，现已与实盘一致——5 份角色契约（`references/roles/`）、6 份 `stage-S*.md`（S1/S2/S3/S4/S5/S8，S6 与 S7 无独立规格）、4 份模板。**引用任何数量前仍先 `ls`**：本文档历史上多次写死行数与数量，每次改动后都会过期（2026-12-08 已把写死的行数全部移除）。

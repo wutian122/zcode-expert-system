@@ -29,7 +29,7 @@
 
 | 来源 | 强项 | 短板 |
 |---|---|---|
-| **OpenSpec** | 规格真相源：proposal / design / tasks / delta spec 四件产物，delta 可机械合并；已内置为 `scripts/openspec_engine.py`（8 个子命令：list / new-change / status / instructions / validate / sync-specs / archive-change / validate-specs），纯 Python 标准库，无需外部 OpenSpec CLI | 只管「规格写没写」，不管「实施有没有按规格做」 |
+| **OpenSpec** | 规格真相源：proposal / design / tasks / delta spec 四件产物，delta 可机械合并；已内置为 `scripts/openspec_engine.py`（9 个子命令：list / new-change / status / set-status / instructions / validate / sync-specs / archive-change / validate-specs），纯 Python 标准库，无需外部 OpenSpec CLI | 只管「规格写没写」，不管「实施有没有按规格做」 |
 | **Superpowers** | 执行纪律：TDD、根因调查、审查派发、验证门函数；已收编为 `zes-*` 技能（vendor/skills/zes-*） | 纪律靠自觉执行，没有机械核验 |
 | **多 Agent** | 领域能力：领域专家按域派发（按领域安装） | 派发后缺少状态与证据的追踪 |
 
@@ -341,8 +341,18 @@ expert_ids，审计记录 `reason_code=domain_not_installed`；禁止 `business-
 - **`--scale` 是调用方自报**。脚本无法验证「这真的是一次只读任务」。
   缓解靠两条交叉校验：`readonly` 同时给了 change/plan → WARN；
   账本记录的规模与 `--scale` 冲突 → FAIL。
+- **工作流适用域不再接受自述豁免**（2026-12-08 P0-C 修复）。修前账本写一行
+  「工作流适配：否」或传 `--workflow-domain <非6域>` 即可让九阶段全部 SKIP
+  （rc 从 1 变 0）；现在适用性只由账本 `## Triage` 的「领域（category）」
+  推导（须可解析为 `categories.json` 的合法 key/中文名），`--workflow-domain`
+  降级为核对参数，与分类不一致或无可核对分类均 FAIL。残余边界：Triage 的
+  分类值仍由主控写入，尚未与 `triage` 的机械分类结果交叉核对。
 - **子代理自述不可信**。所有「实施者说完成了」都必须由主控用变更集与
   命令输出独立核验；这是 `verification-before-completion` 门函数存在的原因。
+- **账本标记的 task/agent 绑定只挡「改字段」**（2026-12-08 P1 修复）。账本可以
+  携带 `<!-- plan_id: X task: <hash> [agent: <name>] -->`，守卫要求**声明了就必须
+  与签名锚点一致**；但账本本身无签名，攻击者整体照抄另一任务的标记仍可通过。
+  真正的边界仍是「同 OS 账户可读写项目文件」——绑定提高的是一致性门槛，不是身份边界。
 - **OpenSpec CLI 内置后，仍无法自动验证产物语义正确性**。脚本只能检查四件
   产物文件是否存在、结构是否规范；需求描述是否准确、是否真正解决用户
   问题，仍需老板审阅与主控人工判断。
@@ -357,7 +367,7 @@ expert_ids，审计记录 `reason_code=domain_not_installed`；禁止 `business-
 | 残余项 | 现象 | 判定 |
 |---|---|---|
 | **纯标点两拍** | `部署方案是什么。部署到 prod` 曾判 readonly（句号无顺承词） | 已修复，判 light |
-| **名词/定语用法无法穷尽** | 预案 / 日志 / 准确率 / 字段名等名词对象无穷尽后缀表，与只读语境同句的写动词维持豁免 | 可接受的误伤（fail-closed） |
+| **名词/定语用法无法穷尽** | 预案 / 日志 / 准确率 / 字段名等名词对象无穷尽后缀表 | P0-A（2026-12-08）后按**出现位置**剥离名词化与否定语境：实施类动词（构建/搭建/训练/生成/导出/封装…）不再整类豁免；`设计/规划/制定` 家族仅在「量词形态」（设计一个 X）时算动作，其余维持只读 |
 | **关 / 开不对称** | `这个开关怎么关` 判只读（裸「关」不在词表）；`怎么关闭这个开关` 判 light | 刻意保留，待词表决策 |
 | **英文写动词** | `review the deploy plan` 判 light（`deploy` 走整词匹配，英文侧无只读语境词表） | 可接受偏置 |
 

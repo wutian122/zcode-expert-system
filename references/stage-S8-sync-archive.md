@@ -78,6 +78,12 @@ python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/op
 > 七个标志是手工维护的元数据，会与真实进度脱钩；`tasks.md` 勾选才是账本真相。
 > `tasks.md` 不存在时不额外校验（无账本可查，沿用七标志）。
 
+> **七条件的写入通道（P0-B）：** 用
+> `openspec_engine.py set-status <change> --set <条件>=true` 逐项声明
+> （可重复，也认 snake_case；`--clear` 恢复「未声明」）。
+> 声明 `tasksCompleted=true` 时引擎会**立即**与 `tasks.md` 交叉校验，矛盾即拒绝写入——
+> 把「归档时才发现」提前到「声明时就发现」。不要手工编辑 `.status.json`。
+
 ### 完成度口径
 
 只认 `python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/openspec_engine.py" list` 输出的任务完成数（`tasks.md` 的 `- [x]` / `- [X]`），**仅 `x`/`X` 算完成**，空框 `[ ]` 与异形标记（`[~]` 等）一律算未完成。
@@ -135,6 +141,10 @@ python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/op
 | 主 spec 已有 `## Purpose` | 权威不动 |
 | 新建主 spec | 复制 delta Purpose；没有则写明确 TBD 占位 |
 | 能力退役 | 须满足边界条件，永不留下空 `## Requirements` |
+
+> **幂等是机械保证，不是约定**（2026-12-08 P1 修复）：引擎按 `###` 块去重——
+> 同名块**整体替换**而非追加，行级段落按行去重。连续执行任意次，主 spec
+> 内容与第一次完全相同。修前是纯 append，三次合并会产生三条重复条目。
 
 ### 手工执行归档（archive-change）
 

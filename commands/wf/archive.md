@@ -65,6 +65,12 @@ ADDED 在 / MODIFIED 带新场景且旧场景在 / REMOVED 消失 / 退役能力
 
 ### 归档七条件
 
+> **写入通道**：七条件存在 `.status.json` 里，由
+> `openspec_engine.py set-status <change> --set <条件>=true` 逐项声明
+> （`--set` 可重复，也认 snake_case；`--clear` 恢复「未声明」）。
+> `tasksCompleted=true` 会与 `tasks.md` 实际勾选交叉校验，矛盾即拒绝写入。
+> 不要手工编辑 `.status.json`——那是绕过核对，且格式不受保护。
+
 - [ ] 所有必须完成的任务已完成
 - [ ] 规格与实现一致
 - [ ] 测试验证通过

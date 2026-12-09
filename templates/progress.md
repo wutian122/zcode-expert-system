@@ -24,8 +24,10 @@
 <!-- plan_id: 待 plan 输出填写 -->
 
 > 上一行是**账本 plan_id 标记位**：`/wf:plan` 输出的 `ledger.marker` 必须
-> **原样抄入**（形如 `<!-- plan_id: <12hex> -->`），与上面的 `## Scale` 同批
-> 写入、且必须落在首 60 行内。守卫用它与签名锚点做双链绑定；占位符未替换
+> **原样抄入**（形如 `<!-- plan_id: <12hex> task: <32hex> [agent: <名>] -->`），
+> 与上面的 `## Scale` 同批
+> 写入、且必须落在首 60 行内。守卫用它与签名锚点做双链绑定（含 `task`/`agent`
+> 一致性校验）；占位符未替换
 > 等于没有标记——`general-purpose` 派发一律 deny（fail-closed）。
 
 ## Triage
