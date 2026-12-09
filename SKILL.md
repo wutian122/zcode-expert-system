@@ -1,10 +1,10 @@
 ---
 name: zcode-expert-system
 description: Use when a task spans design, development, security, marketing, testing, research, finance, legal, healthcare or any other professional domain and needs routing to a specialist, or when the task is a software engineering task that needs a disciplined workflow (requirements → spec → plan → TDD → review → delivery). Specialists in domain categories (installed per domain) with two-axis routing (scale → workflow stages, domain → expert), nine-stage dev workflow with gates and evidence. Also use when the user says 专家 / 会诊 / 多专家 / 专业分析 / 任务路由 / 任务分解 / 工作流 / 研发流程.
-version: "3.5.1"
+version: "3.5.2"
 ---
 
-# ZCode Expert System v3.5.1
+# ZCode Expert System v3.5.2
 
 **运行平台**：ZCode。两轴路由、九阶段门禁证据链与 `/wf:*` 命令协议与宿主无关。
 
@@ -249,7 +249,7 @@ python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/wo
 
 > **纯 Markdown 检查表一定会被跳过，所以必须机械可验。**
 
-### 守卫能力边界（v3.5.1，别把门槛当边界）
+### 守卫能力边界（v3.5.2，别把门槛当边界）
 
 - **是**：拦截「非注册专家名」的 `Agent`/`Task`/`Workflow` 派发；enforce 下空/坏 stdin 与
   审计不可用一律 fail-closed；`general-purpose` 需签名锚点 + 账本 `plan_id` 双链才降级。

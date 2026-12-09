@@ -1,6 +1,6 @@
 {
   "name": "wutian122-expert-system",
-  "version": "3.5.1",
+  "version": "3.5.2",
   "description": "Local marketplace providing the zcode-expert-system plugin listing with its icon.",
   "owner": {
     "name": "wutian122",
@@ -20,7 +20,7 @@
         "en": "ZCode Expert System",
         "zh-CN": "ZCode 专家体系"
       },
-      "version": "3.5.1",
+      "version": "3.5.2",
       "category": "developer-tools",
       "publisherType": "community",
       "author": {

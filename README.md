@@ -1,11 +1,11 @@
-# ZCode Expert System v3.5.1
+# ZCode Expert System v3.5.2
 
 **English** · [简体中文](README_CN.md)
 ## 🏗️ Plugin Architecture
 
 ### System Overview
 
-ZCode Expert System v3.5.1 is an expert-routing system for ZCode. It ships the full persona prompts of specialists (installed per domain) from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
+ZCode Expert System v3.5.2 is an expert-routing system for ZCode. It ships the full persona prompts of specialists (installed per domain) from [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents), fused with **Superpowers engineering discipline** and **OpenSpec spec-driven development**. The plugin uses **two-axis orthogonal routing**:
 
 | Axis | Question | Implementation |
 |---|---|---|
@@ -266,7 +266,7 @@ ZCode
 Use `Space` to select, then `Enter`. Non-interactive terminals default to ZCode.
 
 A second menu then lets you pick **which domains to install** (per-domain
-install, v3.5.1). The full registry ships all 32 categories; the menu
+install, v3.5.2). The full registry ships all 32 categories; the menu
 pre-checks the domains already recorded in the installed-domains registry
 (`~/.zcode/expert-system/installed-domains.json`), so upgrades are
 incremental — add or remove domains without a silent full overwrite.
@@ -431,4 +431,4 @@ Released under the [MIT License](LICENSE).
 
 Expert persona prompts come from the [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) project, which is the same author's own project and is distributed under this repository's MIT license (copyright held by the author). The 15 vendored skills under `vendor/skills/` have their own provenance — see the third-party notice in [LICENSE](LICENSE) and [vendor/skills/PROVENANCE.md](vendor/skills/PROVENANCE.md).
 
-**ZCode Expert System v3.5.1** — smarter collaboration between AI experts 🚀
+**ZCode Expert System v3.5.2** — smarter collaboration between AI experts 🚀
