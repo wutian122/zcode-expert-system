@@ -14,10 +14,12 @@
 //   - `zcode_dev_workflow.py triage|plan`：按 cwd 建账本，会污染工作树。
 //
 // 【字符串插值规则 —— 改这个文件前必读】
-// `sh '单引号'` 是 Groovy 单引号字符串：`${...}` **不会**被插值，会原样交给 shell。
-// 想用 job 参数必须写成 `sh """  "${params.PYTHON_BIN}" """`（三引号 = 会插值），
-// 同时 shell 自己的 `$变量` 要写成 `\$变量`。2026-12-09 实测：写成单引号 +
-// `${PYTHON_BIN}` 会展开为空，命令变成裸 `--version`，exit 127。
+// Jenkinsfile 是 Groovy，`sh 'a'`（单引号）**不做** `${}` 插值，`sh "a"`（双引号）会。
+// 经验（2026-12-09 连续踩了三次）：
+//   - 单引号 + `${PYTHON_BIN}` → 命令展开为空（exit 127）
+//   - 双引号 + 手工转义 `\\\$var` → shell 收到 `\$var`，语法错误
+// 结论：**参数一律经 `environment` 注入成环境变量，shell 块用单引号**。
+// 这样 Groovy 不插值、shell 不用转义，两边都干净。
 
 pipeline {
     agent any
@@ -42,6 +44,9 @@ pipeline {
     }
 
     environment {
+        // 参数 → 环境变量：shell 块用单引号引用，不需要任何 Groovy 转义。
+        PYTHON_BIN_ENV = "${params.PYTHON_BIN}"
+        NODE_BIN_ENV = "${params.NODE_BIN}"
         // 测试自身会重定向 HOME 到 tmp_path；这里再兜一层，
         // 万一某个用例漏了隔离，也不会碰到构建机的真实用户目录。
         PYTHONDONTWRITEBYTECODE = '1'
@@ -51,61 +56,61 @@ pipeline {
     stages {
         stage('环境探测') {
             steps {
-                sh """
+                sh '''
                     set -e
                     echo "== toolchain =="
-                    "${params.PYTHON_BIN}" --version
-                    "${params.NODE_BIN}" --version
-                    "${params.PYTHON_BIN}" -c "import sys; assert sys.version_info >= (3, 8), 'need Python 3.8+'"
-                    "${params.NODE_BIN}" -e "const v=process.versions.node.split('.').map(Number); if(v[0]<18){console.error('need Node 18+');process.exit(1)}"
+                    "$PYTHON_BIN_ENV" --version
+                    "$NODE_BIN_ENV" --version
+                    "$PYTHON_BIN_ENV" -c 'import sys; assert sys.version_info >= (3, 8), "need Python 3.8+"'
+                    "$NODE_BIN_ENV" -e 'const v=process.versions.node.split(".").map(Number); if(v[0]<18){console.error("need Node 18+");process.exit(1)}'
                     echo "== zero third-party dependencies =="
-                    "${params.PYTHON_BIN}" -c "import json; d=json.load(open('package.json',encoding='utf-8')); deps=d.get('dependencies') or {}; print('FAIL: dependencies present' if deps else 'package.json has no dependencies - OK'); raise SystemExit(1 if deps else 0)"
-                """
+                    "$PYTHON_BIN_ENV" -c 'import json,sys; d=json.load(open("package.json",encoding="utf-8")); deps=d.get("dependencies") or {}; print("FAIL: dependencies present" if deps else "no dependencies - OK"); sys.exit(1 if deps else 0)'
+                '''
             }
         }
 
         stage('Node 语法') {
             steps {
-                sh """
+                sh '''
                     set -e
                     echo "== node --check (a syntax error silently breaks guard/installer) =="
                     found=0
                     for f in scripts/*.js hooks/*.mjs bin/*.js; do
-                        if [ -f "\\\$f" ]; then
-                            "${params.NODE_BIN}" --check "\\\$f"
-                            echo "  ok \\\$f"
-                            found=\\\$((found + 1))
+                        if [ -f "$f" ]; then
+                            "$NODE_BIN_ENV" --check "$f"
+                            echo "  ok $f"
+                            found=$((found + 1))
                         fi
                     done
-                    echo "checked \\\$found files"
-                    if [ "\\\$found" -eq 0 ]; then echo "no JS entry found"; exit 1; fi
-                """
+                    echo "checked $found files"
+                    if [ "$found" -eq 0 ]; then echo "no JS entry found"; exit 1; fi
+                '''
             }
         }
 
         stage('配置自检') {
             steps {
-                sh """
+                sh '''
                     set -e
                     echo "== workflow_check --self-check (rc=2 means drift) =="
                     set +e
-                    "${params.PYTHON_BIN}" scripts/workflow_check.py --self-check
-                    rc=\\\$?
+                    "$PYTHON_BIN_ENV" scripts/workflow_check.py --self-check
+                    rc=$?
                     set -e
-                    if [ "\\\$rc" -eq 2 ]; then echo "DRIFT detected in config vs code"; exit 1; fi
-                    if [ "\\\$rc" -ne 0 ]; then echo "self-check exited abnormally rc=\\\$rc"; exit 1; fi
-                """
+                    if [ "$rc" -eq 2 ]; then echo "DRIFT detected in config vs code"; exit 1; fi
+                    if [ "$rc" -ne 0 ]; then echo "self-check exited abnormally rc=$rc"; exit 1; fi
+                '''
             }
         }
 
         stage('全量测试') {
             when { expression { params.RUN_FULL_SUITE } }
             steps {
-                sh """
+                sh '''
                     set -e
                     echo "== pytest full suite =="
-                    "${params.PYTHON_BIN}" -m pytest tests/ -q --tb=short
-                """
+                    "$PYTHON_BIN_ENV" -m pytest tests/ -q --tb=short
+                '''
             }
             post {
                 always {
