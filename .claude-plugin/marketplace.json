@@ -28,7 +28,7 @@
         "url": "https://github.com/wutian122"
       },
       "homepage": "https://github.com/wutian122/zcode-expert-system",
-      "icon": "https://cdn.jsdelivr.net/gh/wutian122/zcode-expert-system@main/icon.png"
+      "icon": "https://cdn.jsdelivr.net/npm/zcode-expert-system@3.5.1/icon.png"
     }
   ]
 }

@@ -624,15 +624,28 @@ function buildPluginManifest(version) {
   // 运行时按 categories.json + experts.json 实际计数，禁止硬编码专家/领域数量。
   const managerCount = Object.keys(CATEGORIES).length;
   const expertCount = Object.keys(EXPERT_CATEGORY).length;
-  const enDesc =
+  // 2026-12-09：description 优先取 package.json（唯一真值），模板仅作兜底。
+  // 修前这里硬编码了「v3 - N experts in M categories」的旧文案，导致安装到
+  // ZCode 缓存里的 plugin.json 与 npm 包/仓库里的描述不一致——`zcode plugins
+  // list --json` 实测仍显示 3.4 时代的描述。
+  let pkg = {};
+  try {
+    pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
+  } catch { /* 兜底走模板 */ }
+  const templateEn =
     `ZCode Expert System v3 - ${expertCount} experts in ${managerCount} top-level categories with two-axis routing (scale -> nine-stage workflow, domain -> expert). Fuses OpenSpec + Superpowers + multi-agent + TDD.`;
+  const enDesc =
+    (typeof pkg.description === 'string' && pkg.description.trim()) || templateEn;
+  const zhDesc =
+    (pkg.description_i18n && typeof pkg.description_i18n['zh-CN'] === 'string'
+      && pkg.description_i18n['zh-CN'].trim())
+    || `ZCode 专家体系 v3 - ${expertCount} 位专家 / ${managerCount} 个一级大类，两轴正交路由（规模→九阶段工作流，领域→专家）。融合 OpenSpec 规格、Superpowers 纪律、多 Agent 协作与 TDD。`;
   return {
     name: PLUGIN_NAME,
     description: enDesc,
     description_i18n: {
       en: enDesc,
-      'zh-CN':
-        `ZCode 专家体系 v3 - ${expertCount} 位专家 / ${managerCount} 个一级大类，两轴正交路由（规模→九阶段工作流，领域→专家）。融合 OpenSpec 规格、Superpowers 纪律、多 Agent 协作与 TDD。`,
+      'zh-CN': zhDesc,
     },
     version,
     author: { name: 'wutian122' },
