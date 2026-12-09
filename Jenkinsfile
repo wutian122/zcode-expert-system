@@ -19,8 +19,8 @@ pipeline {
     options {
         timestamps()
         disableConcurrentBuilds()
-        // 只保留最近 10 次构建与 5 个成功构建，避免磁盘无限增长
-        buildDiscarder(logRotator(numToKeepStr: '10', numToKeepArtifacts: '5'))
+        // 只保留最近 10 次构建与 5 份产物，避免磁盘无限增长
+        buildDiscarder(logRotator(numToKeepStr: '10', artifactNumToKeepStr: '5'))
         timeout(time: 30, unit: 'MINUTES')
     }
 
