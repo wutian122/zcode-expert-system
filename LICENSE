@@ -24,7 +24,21 @@ SOFTWARE.
 
 Third-party notice:
 
-The expert persona prompts bundled under `agents/expert-*.md` are derived from
-the dsh-agency-agents project (https://github.com/MichengAI/dsh-agency-agents),
-which is distributed under the Apache License 2.0. Those prompt files remain
-subject to the upstream license and attribution requirements.
+1. **Expert persona prompts** (`agents/expert-*.md`, `agents/manager-*.md`)
+
+   These are authored by the same copyright holder as this repository and are
+   distributed under the same MIT license as the rest of the project. They were
+   originally sourced from the author's own project
+   [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents); copyright
+   in those prompt files is held by the author of both projects. No separate
+   upstream license obligations apply.
+
+2. **Vendored skills** (`vendor/skills/zes-*`, 15 skills)
+
+   - **Superpowers 7.0.1** — Copyright (c) 2025 Jesse Vincent, MIT License.
+     Full text: `vendor/skills/LICENSE`.
+   - **OpenSpec 1.16.1** — MIT License. Full text: `vendor/skills/LICENSE-openspec`.
+
+   Both are redistributed unmodified except for the `name` field (prefixed with
+   `zes-`) and an added `license: MIT` frontmatter key. See
+   `vendor/skills/PROVENANCE.md` for the per-skill mapping.

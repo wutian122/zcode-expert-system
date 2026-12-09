@@ -22,6 +22,13 @@ plugins/
 !.zcode-plugin/**
 !context/context-manager.py
 !package-lock.json
+# 上面 `/skills/` 忽略的是**部署产物**（安装器写到 ~/.zcode/skills/）。
+# 仓库根的 `skills/<name>/SKILL.md` 是**源码**：插件清单声明
+# `"skills": "skills"`，ZCode 按 `<root>/skills/<name>/SKILL.md` 发现技能
+# （官方插件 21/24 都在仓库里带这个目录）。不加例外，它会被静默忽略、
+# 永不进版本库与 npm 包——2026-12-08 实测踩到。
+!/skills/
+!/skills/**
 
 # Mimosa runtime artifacts
 .mimosa/
