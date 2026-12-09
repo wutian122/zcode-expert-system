@@ -955,6 +955,10 @@ def test_stale_locked_counter_does_not_disable_breaker(tmp_path):
     assert any(r["reason_code"] == "audit_unavailable" for r in rows), rows
 
 
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="用「打开的文件句柄挡住重命名/删除」模拟故障，"
+                           "该语义仅 Windows 成立：Linux 上打开的文件仍可 rename/unlink，"
+                           "测试前提不成立（不是代码缺陷）")
 def test_stale_counter_above_threshold_recovers_after_success(tmp_path):
     """反向（seed=2）：让主审计成功一次后必须恢复，不再永久 rc=2。
 

@@ -28,6 +28,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -349,6 +350,10 @@ def test_hygiene_uninstall_rename_before_cache_delete(sandbox):
         "顺序反了：删除插件缓存出现在 rename 之前（rename 失败即无法回滚）")
 
 
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="用「打开的文件句柄挡住重命名/删除」模拟故障，"
+                           "该语义仅 Windows 成立：Linux 上打开的文件仍可 rename/unlink，"
+                           "测试前提不成立（不是代码缺陷）")
 def test_hygiene_zcode_rename_failure_aborts_before_cache_delete(sandbox):
     env, home = sandbox
     install_zcode(env)
