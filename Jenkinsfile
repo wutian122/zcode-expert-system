@@ -103,13 +103,32 @@ pipeline {
             }
         }
 
+        stage('准备测试依赖') {
+            when { expression { params.RUN_FULL_SUITE } }
+            steps {
+                sh '''
+                    set -e
+                    echo "== pytest in isolated venv (project itself has zero runtime deps) =="
+                    # 项目运行时是**零第三方依赖**；pytest 只是开发期测试运行器。
+                    # 用 venv 隔离安装，不污染构建机的系统 Python，也不动
+                    # package.json 的 dependencies 契约。
+                    if [ ! -x .venv/bin/python ]; then
+                        "$PYTHON_BIN_ENV" -m venv .venv
+                    fi
+                    .venv/bin/python -m pip install --quiet --upgrade pip
+                    .venv/bin/python -m pip install --quiet pytest
+                    .venv/bin/python -m pytest --version
+                '''
+            }
+        }
+
         stage('全量测试') {
             when { expression { params.RUN_FULL_SUITE } }
             steps {
                 sh '''
                     set -e
                     echo "== pytest full suite =="
-                    "$PYTHON_BIN_ENV" -m pytest tests/ -q --tb=short
+                    .venv/bin/python -m pytest tests/ -q --tb=short
                 '''
             }
             post {
