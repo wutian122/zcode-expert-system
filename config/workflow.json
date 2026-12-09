@@ -1,6 +1,6 @@
 {
   "$comment": "唯一声明源：九阶段的产物、门禁、证据级别只在此声明一次。SKILL.md / commands / workflow_check.py 三处消费，禁止各自手写。修改本文件即修改工作流定义。",
-  "version": "3.4.3",
+  "version": "3.5.0",
   "workflow_domains": {
     "$comment": "工作流适用域唯一声明源（P1=A）。6 域适配九阶段；其余 26 域走只读 analyst 主门。'已安装' ≠ '适配'：注册表全量兼容时 applies_to 仍只 6 域。",
     "applies_to": ["frontend-client", "backend-architecture", "data-testing", "engineering-quality", "design-creative", "game-dev"],
@@ -737,7 +737,7 @@
     }
   },
   "trim_matrix": {
-    "$comment": "必=完整执行 简=简化 条=条件触发 - =跳过。裁决：'条' 的触发引擎未实现（见 tests/test_p8_precision.py:11-31），当前等价于'必'——workflow_check 只对'-'跳过，其余标记均执行完整检查器，请勿按'条件触发'语义误读",
+    "$comment": "必=完整执行 简=简化 条=条件触发 - =跳过。关于「条」的实测行为（改此矩阵前务必读完）：①「条」没有通用触发引擎；workflow_check 只对 '-' 跳过，其余标记都进入该阶段的检查器。② 差别只出现在检查器自己按调用参数分流的阶段：S2 在「条」且调用方未传 --change 时发 SKIP（inapplicable:trigger:openspec），而「必」下同样情况判 FAIL（unverifiable:change_required）——触发条件是有没有传 --change，与 openspec 是否初始化无关；S8 无论「条」还是「必」，无变更名时都发 SKIP（inapplicable:no_change），两种标记行为相同。③ 因此只有 S2 的「条」与「必」真正不同，其余阶段的「条」等价于「必」。④ 不实现按项目属性触发的通用引擎是既定裁决（见 tests/test_p8_precision.py 的 A-15）。",
     "readonly": {
       "S0": "必",
       "S1": "-",

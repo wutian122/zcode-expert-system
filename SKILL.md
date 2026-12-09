@@ -1,10 +1,10 @@
 ---
 name: zcode-expert-system
 description: Use when a task spans design, development, security, marketing, testing, research, finance, legal, healthcare or any other professional domain and needs routing to a specialist, or when the task is a software engineering task that needs a disciplined workflow (requirements → spec → plan → TDD → review → delivery). Specialists in domain categories (installed per domain) with two-axis routing (scale → workflow stages, domain → expert), nine-stage dev workflow with gates and evidence. Also use when the user says 专家 / 会诊 / 多专家 / 专业分析 / 任务路由 / 任务分解 / 工作流 / 研发流程.
-version: "3.4.3"
+version: "3.5.0"
 ---
 
-# ZCode Expert System v3.4.3
+# ZCode Expert System v3.5.0
 
 **运行平台**：ZCode。两轴路由、九阶段门禁证据链与 `/wf:*` 命令协议与宿主无关。
 
@@ -241,7 +241,7 @@ Agent(
 python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/workflow_check.py" --change <change> --plan <plan.md> --scale medium
 ```
 
-核对项：环境探测 / 规格产物 / 计划必备段 / 任务标题格式 / 占位符 / 双账本对齐 / 基线双写 / 账本身份 / 三元对齐 / 独立性标记 / Rulings 持久化 / 集成后重测 / 归档完成度。
+核对项：环境探测 / 规格产物 / 计划必备段 / 任务标题格式 / 占位符 / 双账本对齐 / 基线双写 / 账本身份 / 三元对齐 / 独立性标记 / Rulings 持久化 / 集成后重测 / 归档完成度 / 工作流适用域（只由账本 Triage 的分类推导，`--workflow-domain` 仅核对不豁免）。
 
 退出码：`0` 无 FAIL，`1` 有 FAIL（不得进下一阶段）。
 
@@ -251,6 +251,9 @@ python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/wo
 
 - **是**：拦截「非注册专家名」的 `Agent`/`Task`/`Workflow` 派发；enforce 下空/坏 stdin 与
   审计不可用一律 fail-closed；`general-purpose` 需签名锚点 + 账本 `plan_id` 双链才降级。
+  账本标记可携带 `task:`（及可选 `agent:`）绑定：**声明了就必须与锚点一致**，否则 deny
+  （`anchor_task_mismatch` / `anchor_agent_mismatch`）。旧格式（只有 `plan_id`）仍放行——
+  账本本身无签名，绑定挡的是「改了字段但对不上」，挡不住整体照抄。
 - **不是**：不是身份边界。同一 OS 账户可读 `guard.key`，签名只是把伪造成本从「写三行
   JSON」抬到「定位密钥 + 复现 canonical 串 + 算 HMAC」。真实边界是白名单主门。
 - **不覆盖**：宿主编译产物、其他宿主工具名（matcher 只认三种）、审计集中上报与轮转、

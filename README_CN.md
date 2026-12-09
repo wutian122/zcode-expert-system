@@ -1,11 +1,11 @@
-# ZCode Expert System v3.4.3 - ZCode 专家体系
+# ZCode Expert System v3.5.0 - ZCode 专家体系
 
 [English](README.md) · **简体中文**
 ## 🏗️ 架构设计
 
 ### 系统概述
 
-ZCode Expert System v3.4.3 是适配 ZCode 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的专家完整人格提示词（按领域安装），并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
+ZCode Expert System v3.5.0 是适配 ZCode 的专家路由系统。它承载来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 的专家完整人格提示词（按领域安装），并融合 **Superpowers 工程能力体系** 与 **OpenSpec 规格驱动开发体系**。插件采用**两轴正交路由**：
 
 | 轴 | 回答问题 | 实现 |
 |---|---|---|
@@ -267,7 +267,7 @@ ZCode
 
 用 `Space` 选中，`Enter` 确认。非交互终端默认 ZCode。
 
-随后会弹出**第二层「按领域分开安装」菜单**（v3.4.3）：完整注册表随仓库发布 32 个一级大类，
+随后会弹出**第二层「按领域分开安装」菜单**（v3.5.0）：完整注册表随仓库发布 32 个一级大类，
 菜单按已装领域注册表（`~/.zcode/expert-system/installed-domains.json`）预勾选已装领域，
 老用户升级即增量安装（可增减，不做静默全量覆盖）。`Space` 切换、`a` 全选/反选、`Enter` 确认
 （至少选一个领域）；注册表缺失/损坏按「全量安装」向后兼容，非交互终端回退全选 32 领域。
@@ -381,6 +381,11 @@ Hook/注册信息：
 | 技能备份 `skills/*.bak-*` | 纯插件副本删除；含用户数据（多余文件 / 内容不同）保留并打印路径 | 全部删除 |
 | 命令与子代理（`commands/**`、`agents/*.md`） | 覆盖/删除前与安装源比字节；改过的移入 `expert-system/backups/zcode-<kind>-<ts>/` 保留并打印，未改不产生备份 | 连备份区一起删除 |
 
+> **部分卸载（`--uninstall --domains <slug>`）**：只移除选中领域的子代理并重建
+> 注册表，**路由资产整体保留**——插件注册、插件缓存、独立技能目录、`/wf:*` 命令、
+> 图标 marketplace 都不动（剩余领域仍需要它们）。修前这些会被无条件整删，
+> 留下「agents 还在但路由技能与命令全没了」的半残状态。
+
 ```bash
 # 卸载 / 只看计划
 node scripts/install.js --uninstall --zcode
@@ -418,6 +423,6 @@ node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
 
 本项目基于 [MIT 许可证](LICENSE) 开源。
 
-专家人格提示词来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents) 开源项目（MIT）。
+专家人格提示词来自 [dsh-agency-agents](https://github.com/MichengAI/dsh-agency-agents)，与本仓库同属作者自有项目，按本仓库的 MIT 许可分发（版权同属作者）。`vendor/skills/` 下的 15 个技能另有出处，详见 [LICENSE](LICENSE) 的第三方声明与 [vendor/skills/PROVENANCE.md](vendor/skills/PROVENANCE.md)。
 
-**ZCode Expert System v3.4.3** - 让 AI 专家协作更智能 🚀
+**ZCode Expert System v3.5.0** - 让 AI 专家协作更智能 🚀
