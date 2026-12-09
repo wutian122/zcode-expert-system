@@ -51,6 +51,11 @@ pipeline {
         // 万一某个用例漏了隔离，也不会碰到构建机的真实用户目录。
         PYTHONDONTWRITEBYTECODE = '1'
         PYTHONIOENCODING = 'utf-8'
+        // venv 建在**仓库外**：安装器的 copyDir 会把仓库整树复制进插件缓存，
+        // 而 .venv 内含符号链接（lib64 -> lib），copyFileSync 抛 EISDIR，
+        // 安装器相关测试会全红（2026-12-09 实测 40 条）。
+        // 放仓库外 + install.js 的 SKIP_NAMES 加 .venv = 两道保险。
+        VENV_DIR = "${WORKSPACE}/../.venv-zcode"
     }
 
     stages {
@@ -112,12 +117,12 @@ pipeline {
                     # 项目运行时是**零第三方依赖**；pytest 只是开发期测试运行器。
                     # 用 venv 隔离安装，不污染构建机的系统 Python，也不动
                     # package.json 的 dependencies 契约。
-                    if [ ! -x .venv/bin/python ]; then
-                        "$PYTHON_BIN_ENV" -m venv .venv
+                    if [ ! -x "$VENV_DIR/bin/python" ]; then
+                        "$PYTHON_BIN_ENV" -m venv "$VENV_DIR"
                     fi
-                    .venv/bin/python -m pip install --quiet --upgrade pip
-                    .venv/bin/python -m pip install --quiet pytest
-                    .venv/bin/python -m pytest --version
+                    "$VENV_DIR/bin/python" -m pip install --quiet --upgrade pip
+                    "$VENV_DIR/bin/python" -m pip install --quiet pytest
+                    "$VENV_DIR/bin/python" -m pytest --version
                 '''
             }
         }
@@ -128,7 +133,7 @@ pipeline {
                 sh '''
                     set -e
                     echo "== pytest full suite =="
-                    .venv/bin/python -m pytest tests/ -q --tb=short
+                    "$VENV_DIR/bin/python" -m pytest tests/ -q --tb=short
                 '''
             }
             post {

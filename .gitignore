@@ -7,6 +7,10 @@ __pycache__/
 htmlcov/
 .tox/
 
+# Python 虚拟环境（CI/本地）：含符号链接，不能进安装器的 copyDir
+.venv/
+venv/
+
 # Node / npm
 node_modules/
 npm-debug.log*

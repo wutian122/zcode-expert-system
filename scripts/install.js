@@ -169,6 +169,11 @@ const SKIP_NAMES = new Set([
   // .pytest_cache 是跑测试留下的缓存，tests/ 是源码仓库的回归防线，
   // 插件运行时用不到，拷进去只会污染安装目录。
   '.pytest_cache', 'tests',
+  // Python 虚拟环境（2026-12-09）：CI 与本地都可能建 `.venv`。它内部含
+  // 符号链接（如 lib64 -> lib），copyDir 的 copyFileSync 会抛
+  // `EISDIR: illegal operation on a directory`，导致**整次安装失败**。
+  // 实测于 Jenkins 构建：40 条安装器测试因此变红。
+  '.venv', 'venv', '.env',
   // SDD 开发账本：实施过程的 ledger/brief/report，属开发期证据，不随插件分发
   '.superpowers',
   // vendor/skills/zes-* 由步骤 1c' 单独部署为兄弟目录，
