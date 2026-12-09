@@ -2523,6 +2523,20 @@ function install(targets = ['zcode'], domains = null) {
 function uninstall(domains = null) {
   const homeDir = os.homedir();
   const zcodeDir = path.join(homeDir, '.zcode');
+  // P1（2026-12-08）：部分卸载 vs 全量卸载的分水岭。
+  //
+  // 修前的破坏（dry-run 实测）：`--uninstall --domains frontend-client` 只把
+  // agents 按域过滤，插件缓存 / 独立技能目录 / /wf:* 命令 仍被**无条件整删**——
+  // 结果是「保留域的 agents 还在，但路由技能与命令全没了」，半残状态。
+  //
+  // 新语义：部分卸载 = 只改 agents 与注册表，**路由能力整体保留**（剩余域仍需
+  // 要 SKILL/commands/scripts）；插件缓存与技能目录只在全量卸载或 --purge 时删。
+  //
+  // P1 复核：显式传入全部 32 域时退化为全量卸载——否则会出现「agents 全删、
+  // 但插件缓存/注册/命令全留」的第四种畸形状态。
+  const allDomainCount = Object.keys(CATEGORIES || {}).length || 32;
+  const partial = Array.isArray(domains) && domains.length > 0
+    && domains.length < allDomainCount;
 
   log(`开始卸载 ${PLUGIN_NAME} ...`);
   log(`目标 HOME: ${homeDir}${DRY_RUN ? '   [dry-run：不改动磁盘]' : ''}`);
@@ -2536,7 +2550,11 @@ function uninstall(domains = null) {
   // 的同名记录不动（id 不同即不是本插件）。
   const installedFile = path.join(zcodeDir, 'cli', 'plugins', 'installed_plugins.json');
   const pluginIds = [LEGACY_PLUGIN_ID, `${PLUGIN_NAME}@${ICON_MARKETPLACE_ID}`];
-  if (!DRY_RUN && fs.existsSync(installedFile)) {
+  if (partial) {
+    // P1：部分卸载必须保留插件注册——注销后宿主不再加载剩余的 SKILL/commands，
+    // 保留的 agents 也就无从被派发。
+    log('ℹ️  部分卸载：保留插件注册');
+  } else if (!DRY_RUN && fs.existsSync(installedFile)) {
     const installed = readInstalledPlugins(installedFile);
     if (installed === null) {
       // 卸载不应因注册表损坏而中止（离线文件清理才是主目的），但绝不能写回。
@@ -2562,10 +2580,17 @@ function uninstall(domains = null) {
   // marketplaces/wutian122-expert-system/ 目录、config.json 的
   // enabledPlugins 两个命名空间键。函数内部对不存在项自动跳过，
   // dry-run 由 act() 收口（只打印不写）。
-  if (DRY_RUN) {
-    log(`  [dry-run] 将清理图标 marketplace ${ICON_MARKETPLACE_ID}`);
+  if (partial) {
+    // P1：部分卸载保留图标 marketplace——保留域在宿主列表里仍要有图标。
+    log('ℹ️  部分卸载：保留图标 marketplace');
+  } else {
+    // P1 复核：dry-run 提示必须放在 else 分支内——修前它在 partial 判定之前
+    // 无条件打印「将清理图标 marketplace」，紧接着又打印「保留」，自相矛盾。
+    if (DRY_RUN) {
+      log(`  [dry-run] 将清理图标 marketplace ${ICON_MARKETPLACE_ID}`);
+    }
+    removeIconMarketplace(zcodeDir);
   }
-  removeIconMarketplace(zcodeDir);
 
   // 2. 移除独立技能目录（**先于任何破坏性删除** · 修复轮 16 卫生项）
   //
@@ -2584,7 +2609,11 @@ function uninstall(domains = null) {
   const liveVerdict = fs.existsSync(legacySkillDir)
     ? inspectUserFiles(legacySkillDir) : null;
   const preservedBackups = new Set();   // 本流程已明确报告过的保留目录（5a 不重复扫）
-  if (liveVerdict && liveVerdict.hasUserFiles) {
+  if (partial) {
+    // P1：部分卸载**保留技能目录**（不删、也不改名）——剩余领域仍需要
+    // SKILL.md 与 scripts/。改名同样等于让技能失效。
+    log('ℹ️  部分卸载：保留独立技能目录（不删除、不改名）');
+  } else if (liveVerdict && liveVerdict.hasUserFiles) {
     const hint = userDataHint(liveVerdict.reasons);
     if (PURGE) {
       removePath(legacySkillDir, `删除技能目录（--purge：含用户数据 ${hint}）`);
@@ -2606,6 +2635,9 @@ function uninstall(domains = null) {
         log('   确认无需后可手工删除，或加 --purge 连同用户数据一起清除。');
       }
     }
+  } else if (partial) {
+    // P1：部分卸载保留技能目录——剩余领域的 /wf:* 命令与 SKILL 仍需要它。
+    log('ℹ️  部分卸载：保留独立技能目录（剩余领域仍需要 SKILL/scripts）');
   } else {
     removePath(legacySkillDir, '删除技能目录');
   }
@@ -2614,12 +2646,23 @@ function uninstall(domains = null) {
   const pluginRoot = path.join(
     zcodeDir, 'cli', 'plugins', 'cache', MARKETPLACE, PLUGIN_NAME
   );
-  removePath(pluginRoot, '删除插件缓存');
+  if (partial) {
+    // P1：部分卸载保留插件缓存与注册——否则剩余域虽保留 agents，
+    // 但插件在宿主里已注销，路由技能与命令全部失效（半残状态）。
+    log('ℹ️  部分卸载：保留插件缓存与插件注册（剩余领域仍需运行）');
+  } else {
+    removePath(pluginRoot, '删除插件缓存');
+  }
 
   // 3c. 移除 vendored 技能（按部署清单精确删除，绝不按前缀扫）
   const skillsManifestFile = path.join(zcodeDir, 'expert-system', 'deployed-skills.json');
   let skillsRemoved = 0;
-  if (fs.existsSync(skillsManifestFile)) {
+  if (partial) {
+    // P1（2026-12-08）：vendored 技能装在插件缓存内（pluginRoot/skills/*），
+    // 而部分卸载保留了插件缓存——若在这里按清单删技能，会留下**残缺的缓存**
+    // （SKILL/scripts 在、zes-* 技能没了）。随缓存一起保留。
+    log('ℹ️  部分卸载：保留 vendored 技能（随插件缓存一起保留）');
+  } else if (fs.existsSync(skillsManifestFile)) {
     try {
       const skillsManifest = JSON.parse(fs.readFileSync(skillsManifestFile, 'utf8'));
       const skillNames = Array.isArray(skillsManifest.skills) ? skillsManifest.skills : [];
@@ -2657,7 +2700,10 @@ function uninstall(domains = null) {
   const cmdManifestFile = path.join(zcodeDir, 'expert-system', 'deployed-commands.json');
   let cmdRemoved = 0;
   let cmdArchived = 0;
-  if (fs.existsSync(cmdManifestFile)) {
+  if (partial) {
+    // P1：部分卸载保留 /wf:* 命令——剩余领域的门禁与阶段命令仍需要它们。
+    log('ℹ️  部分卸载：保留 /wf:* 命令与命令清单');
+  } else if (fs.existsSync(cmdManifestFile)) {
     try {
       const cmdManifest = JSON.parse(fs.readFileSync(cmdManifestFile, 'utf8'));
       const rels = Array.isArray(cmdManifest.commands) ? cmdManifest.commands : [];
@@ -2682,7 +2728,7 @@ function uninstall(domains = null) {
       act(`删除命令清单 ${cmdManifestFile}`, () => fs.rmSync(cmdManifestFile, { force: true }));
       // 清理命令子目录（仅在已空时；非空说明有别处文件，保留）
       const wfDir = path.join(zcodeDir, 'commands', 'wf');
-      if (fs.existsSync(wfDir) && fs.readdirSync(wfDir).length === 0) {
+      if (!partial && fs.existsSync(wfDir) && fs.readdirSync(wfDir).length === 0) {
         act(`删除已空的命令目录 ${wfDir}`,
           () => fs.rmSync(wfDir, { recursive: true, force: true }));
       }
@@ -2844,7 +2890,7 @@ function uninstall(domains = null) {
 
   // 5b. 已空的命令目录
   const wfDir = path.join(zcodeDir, 'commands', 'wf');
-  if (fs.existsSync(wfDir) && fs.readdirSync(wfDir).length === 0) {
+  if (!partial && fs.existsSync(wfDir) && fs.readdirSync(wfDir).length === 0) {
     act(`删除已空的命令目录 ${wfDir}`,
       () => fs.rmSync(wfDir, { recursive: true, force: true }));
   }
@@ -2891,7 +2937,10 @@ function uninstall(domains = null) {
   // 静默清除，守卫/重装按全量兼容误判。全量卸载（domains=null）仍彻底清除。
   if (PURGE) {
     const ctxDir = path.join(esDir, 'context');
-    if (fs.existsSync(ctxDir)) {
+    // P1 复核：context/ 不按域分区，部分卸载删它会连保留域的运行时历史一起清掉。
+    if (partial) {
+      log('ℹ️  部分卸载：保留运行时数据 context/（不按域分区，无法只清选中域）');
+    } else if (fs.existsSync(ctxDir)) {
       removePath(ctxDir, '删除运行时数据 context/');
     }
     if (domains !== null && domains.length > 0) {
