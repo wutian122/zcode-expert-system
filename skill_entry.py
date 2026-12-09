@@ -130,7 +130,7 @@ def get_skill_info():
     pkg = _load_json("package.json") or {}
     categories = _load_json(os.path.join("config", "categories.json")) or {}
     experts = _load_json(os.path.join("config", "experts.json")) or {}
-    version = pkg.get("version", "3.5.0")
+    version = pkg.get("version", "3.5.1")
     cat_names = list(categories.keys())
     manager_count = len(cat_names)
     expert_count = int(experts.get("total_experts", 0))

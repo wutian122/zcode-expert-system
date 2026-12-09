@@ -5,7 +5,7 @@
     "en": "ZCode Expert System v3.5 - specialist agents across 32 domains with two-axis routing (scale -> nine-stage workflow, domain -> expert). Per-domain install, dispatch guard, zero third-party dependencies. Fuses OpenSpec + Superpowers + multi-agent + TDD.",
     "zh-CN": "ZCode 专家体系 v3.5 - 专家按领域安装（32 个一级大类），两轴正交路由（规模→九阶段工作流，领域→专家）。支持按领域安装、派发守卫、零第三方依赖。融合 OpenSpec 规格、Superpowers 纪律、多 Agent 协作与 TDD。"
   },
-  "version": "3.5.0",
+  "version": "3.5.1",
   "author": {
     "name": "wutian122"
   },
