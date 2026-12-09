@@ -13,6 +13,8 @@
 | 流水线定义 | 仓库根 `Jenkinsfile`（声明式，SCM 拉取） |
 | 监听分支 | `*/main` |
 | 触发 | 目前**手动**（未配置 webhook / 轮询） |
+| 构建节点 | Linux，`python3` 3.11.6 / `node` v20.18.2 / `git` 2.43（**没有 `python` 别名**） |
+| 最近一次 | #10 SUCCESS，1770 passed / 5 skipped |
 
 ### 流水线做什么
 
@@ -29,11 +31,22 @@
 - **不跑 `triage` / `plan`**：按 cwd 建账本，会污染工作树。
 - **不设失败即阻断合流**：本仓库没有 PR 门禁策略，CI 目前是**信号**而非**闸门**。要变成闸门需在 Jenkins 侧配置分支保护。
 
-### 首次接入步骤（需要仓库写权限的人在 Jenkins 侧做）
+### 接入时踩过的坑（都已在代码里修掉，留档避免重犯）
 
-1. 把 `Jenkinsfile` 提交并推到 `main`（job 配的是 `*/main`，而在其他分支上它拉不到流水线定义）。
-2. 确认 Jenkins 节点有 `python`（≥3.8）与 `node`（≥18）；没有就把 job 参数里的 `PYTHON_BIN` / `NODE_BIN` 指到实际路径。
-3. 如需自动触发：在仓库侧配 webhook 指向 `http://<jenkins>/github-webhook/`，或给 job 加 SCM 轮询 `H/10 * * * *`。
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| `No valid crumb was included` | CSRF crumb 与 session cookie 绑定，不能跨请求复用 | 同一会话内取 cookie + crumb |
+| `SSL: no alternative certificate subject name` | 仓库地址写成了 GitHub 的 IP（`140.82.112.3`），证书是给域名签的 | URL 用 `https://github.com/...` |
+| `--version: 未找到命令`（exit 127） | `sh '''...'''` 是 Groovy **单引号**字符串，`${PARAM}` 不插值 | 参数经 `environment` 注入，`sh` 块用单引号 |
+| `未预期的记号 "("` | 双引号里手写 `\$((...))` 转义，shell 收到非法语法 | 同上——不再手写转义 |
+| `No module named pytest` | 构建节点系统 Python 没装 pytest | venv 隔离安装（项目本身零运行时依赖） |
+| **40 条安装器测试红** | `.venv` 建在仓库根，安装器 `copyDir` 整树复制时撞上 `lib64` 符号链接（`EISDIR`） | venv 移到仓库外 + `install.js` 的 `SKIP_NAMES` 加 `.venv` |
+| 2 条测试红 | 用例用「打开的文件句柄挡住 rename/unlink」模拟故障，**该语义仅 Windows 成立** | `skipif(sys.platform != "win32")` |
+
+### 仍需手动做的一步
+
+配自动触发：在仓库侧配 webhook 指向 `http://10.129.30.123:8080/github-webhook/`，
+或给 job 加 SCM 轮询。目前只能手动点「Build Now」或用 API 触发。
 
 ## 二、发版
 
