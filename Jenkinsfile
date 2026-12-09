@@ -33,8 +33,8 @@ pipeline {
     }
 
     parameters {
-        string(name: 'PYTHON_BIN', defaultValue: 'python',
-               description: 'Python 解释器（本仓库要求 3.8+）')
+        string(name: 'PYTHON_BIN', defaultValue: 'python3',
+               description: 'Python 解释器（要求 3.8+）。Linux 节点通常只有 python3，没有 python')
         string(name: 'NODE_BIN', defaultValue: 'node',
                description: 'Node 解释器（本仓库要求 18+）')
         booleanParam(name: 'RUN_FULL_SUITE', defaultValue: true,
