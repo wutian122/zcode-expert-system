@@ -920,3 +920,16 @@ def test_reviewer_alternates_categories_subset_of_config(monkeypatch):
     cats = _re.findall(r'\(\s*"[^"]*"\s*,\s*"([^"]+)"\s*\)', m.group(1))
     bad = [c for c in cats if c not in cat_keys]
     assert not bad, "reviewer alternates 含非 categories.json 的 category：%s" % bad
+
+
+def test_strong_write_actions_subset_of_write_signals():
+    """P0-A 强动作表必须是判写主表 WRITE_SIGNALS 的子集。
+
+    `_strong_write_hits` 先取 `_write_hits`（WRITE_SIGNALS + 英文动词）再按
+    STRONG_WRITE_ACTIONS 过滤；若强动作表里出现主表没有的词，它永远不会被
+    命中——表间漂移会让「补了词但没生效」静默发生。
+    """
+    missing = sorted(set(wf.STRONG_WRITE_ACTIONS) - set(wf.WRITE_SIGNALS))
+    assert not missing, (
+        "STRONG_WRITE_ACTIONS 中这些词不在 WRITE_SIGNALS 主表（永远无法命中）：%s"
+        % missing)

@@ -8,12 +8,24 @@ write `result-*.json` into the real `~/.zcode/expert-system/context`, and the
 Three pieces of host state are redirected per test: the expert-context dir, the
 guard key, and the home directory itself. See `isolate_installed_domains` for
 why home matters to routing.
+
+Plus `cleanup_repo_ledger`: some plan/triage tests drop
+`.superpowers/sdd/dispatch-*/` into the real working tree. That fixture does
+**not** redirect anything (redirecting `find_project_root` globally broke
+`test_guard_anchor`, whose cases write anchors into `tmp_path`) — it only
+removes the directories the test itself created.
 """
 
+import glob
 import hashlib
 import os
+import shutil
+import time
 
 import pytest
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_REPO_SDD = os.path.join(_REPO_ROOT, ".superpowers", "sdd")
 
 
 @pytest.fixture(autouse=True)
@@ -22,6 +34,42 @@ def isolate_expert_context(tmp_path, monkeypatch):
     store.mkdir()
     monkeypatch.setenv("ZCODE_EXPERT_CONTEXT_DIR", str(store))
     return store
+
+
+@pytest.fixture(autouse=True)
+def cleanup_repo_ledger():
+    """清掉本用例往**真实工作树** `.superpowers/sdd/` 写的 dispatch 目录。
+
+    为什么需要：`build_dispatch_plan` 成功时会按 `find_project_root(cwd)` 落盘
+    锚点；在仓库内跑测试时 cwd 就是仓库根，于是每次都在真实工作树留目录
+    （2026-12-08 实测全量一轮留下 29 个）。
+
+    为什么**不**改写 `find_project_root`：试过，`test_guard_anchor.py` 的用例
+    把锚点写到 `tmp_path`，全局重定向后守卫找不到锚点，**41 条测试红**。
+    隔离应该加在问题发生的那一层——这里只做「记快照 → 结束后删差集」，
+    不改变任何被测行为，因此不会影响需要真实项目根的用例。
+    """
+    before = set(glob.glob(os.path.join(_REPO_SDD, "dispatch-*")))
+    yield
+    for d in set(glob.glob(os.path.join(_REPO_SDD, "dispatch-*"))) - before:
+        for _ in range(20):
+            shutil.rmtree(d, ignore_errors=True)
+            if not os.path.isdir(d):
+                break
+            time.sleep(0.1)
+    # sdd 里只剩引擎自写的 .gitignore 时，连同 .superpowers 一起收掉
+    try:
+        leftover = os.listdir(_REPO_SDD) if os.path.isdir(_REPO_SDD) else []
+        if all(x == ".gitignore" for x in leftover):
+            for x in leftover:
+                os.remove(os.path.join(_REPO_SDD, x))
+        if os.path.isdir(_REPO_SDD) and not os.listdir(_REPO_SDD):
+            os.rmdir(_REPO_SDD)
+        sup = os.path.dirname(_REPO_SDD)
+        if os.path.isdir(sup) and not os.listdir(sup):
+            os.rmdir(sup)
+    except OSError:
+        pass
 
 
 @pytest.fixture(autouse=True)

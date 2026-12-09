@@ -933,3 +933,477 @@ def test_workflow_json_引用zes_openspec():
                  "zes-openspec-apply-change", "zes-openspec-sync-specs",
                  "zes-openspec-archive-change"]:
         assert name in text, f"workflow.json 缺声明：{name}"
+
+
+# ---------------------------------------------------------------------------
+# P0-B（2026-12-08）：七标志必须有写入通道，否则 archive-change 永久死锁
+#
+# 修前实测：new-change 把四个条件写死 false，引擎无任何命令能置 true，
+# 文档也没教手工改 .status.json。按文档流程走，archive-change 永远拒绝归档。
+# ---------------------------------------------------------------------------
+
+def _make_ready_change(tmp_path, name="p0b"):
+    """建一个四件产物齐备、tasks 全勾的 change，返回其目录。"""
+    r = run("new-change", name, root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    cdir = tmp_path / "openspec" / "changes" / name
+    (cdir / "proposal.md").write_text("## Why\nx\n## What Changes\n- y\n", encoding="utf-8")
+    (cdir / "design.md").write_text("## Context\nx\n", encoding="utf-8")
+    (cdir / "tasks.md").write_text("- [x] t1\n", encoding="utf-8")
+    (cdir / "specs").mkdir(exist_ok=True)
+    (cdir / "specs" / "spec.md").write_text(
+        "## Purpose\np\n\n## Requirements\n- a\n", encoding="utf-8")
+    return cdir
+
+
+def test_p0b_archive_blocked_before_set_status(tmp_path):
+    """未声明条件时归档被拒——死锁的起点（修前只能手改元数据绕过）。"""
+    cdir = _make_ready_change(tmp_path)
+    r = run("archive-change", "p0b", root=tmp_path)
+    assert r.returncode != 0, "四条件未声明时应拒绝归档"
+    assert "archive conditions not met" in r.stderr, r.stderr
+    # 提示必须指向唯一的写入通道，而不是让人手改 JSON
+    assert "set-status" in r.stderr, (
+        "拒绝归档时应提示 set-status 写入通道；实际：%s" % r.stderr)
+
+
+def test_p0b_set_status_unlocks_archive(tmp_path):
+    """set-status 置齐条件后归档成功（死锁解除的完整闭环）。"""
+    cdir = _make_ready_change(tmp_path)
+    r = run("set-status", "p0b",
+            "--set", "tasksCompleted=true",
+            "--set", "specsConsistent=true",
+            "--set", "testsPassed=true",
+            "--set", "reviewPassed=true", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    r = run("archive-change", "p0b", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    archive = tmp_path / "openspec" / "changes" / "archive"
+    assert any("p0b" in p.name for p in archive.iterdir()), \
+        "归档目录未生成：%s" % list(archive.iterdir())
+
+
+def test_p0b_set_status_rejects_tasks_completed_contradicting_tasks_md(tmp_path):
+    """声明 tasksCompleted=true 但 tasks.md 有未勾选项 → 拒绝写入。"""
+    cdir = _make_ready_change(tmp_path)
+    (cdir / "tasks.md").write_text("- [x] a\n- [ ] b\n", encoding="utf-8")
+    r = run("set-status", "p0b", "--set", "tasksCompleted=true", root=tmp_path)
+    assert r.returncode != 0, "与 tasks.md 矛盾的声明必须被拒绝"
+    assert "与事实不符" in r.stderr, r.stderr
+    status = json.loads((cdir / ".status.json").read_text(encoding="utf-8"))
+    assert status["tasksCompleted"] is False, "拒绝写入时不得留下半成品"
+
+
+def test_p0b_set_status_accepts_snake_case_keys(tmp_path):
+    """snake_case 键（历史账本写法）也被识别。"""
+    cdir = _make_ready_change(tmp_path)
+    r = run("set-status", "p0b", "--set", "tests_passed=true", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    status = json.loads((cdir / ".status.json").read_text(encoding="utf-8"))
+    assert status.get("testsPassed") is True, status
+
+
+def test_p0b_set_status_clear_removes_key(tmp_path):
+    """--clear 把键恢复为「未声明」，而不是写成 false。"""
+    cdir = _make_ready_change(tmp_path)
+    run("set-status", "p0b", "--set", "testsPassed=true", root=tmp_path)
+    r = run("set-status", "p0b", "--clear", "testsPassed", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    status = json.loads((cdir / ".status.json").read_text(encoding="utf-8"))
+    assert "testsPassed" not in status, status
+
+
+def test_p0b_set_status_rejects_unknown_key_and_bad_value(tmp_path):
+    """未知键与非法值都是参数错误（rc=2），不得静默接受。"""
+    _make_ready_change(tmp_path)
+    assert run("set-status", "p0b", "--set", "noSuchKey=true",
+               root=tmp_path).returncode == 2
+    assert run("set-status", "p0b", "--set", "testsPassed=maybe",
+               root=tmp_path).returncode == 2
+    assert run("set-status", "p0b", root=tmp_path).returncode == 2
+
+
+def test_p0b_set_status_dry_run_does_not_write(tmp_path):
+    """--dry-run 只打印差异，不落盘。"""
+    cdir = _make_ready_change(tmp_path)
+    before = (cdir / ".status.json").read_text(encoding="utf-8")
+    r = run("set-status", "p0b", "--set", "reviewPassed=true",
+            "--dry-run", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert (cdir / ".status.json").read_text(encoding="utf-8") == before
+
+
+def test_p0b_archive_conditions_single_source():
+    """archive-change 与 set-status 必须共用同一张条件表（不得各写一份）。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_oe", str(ENGINE))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    camels = [c for c, _s, _l in mod.ARCHIVE_CONDITIONS]
+    assert len(camels) == 7, camels
+    assert set(camels) == {
+        "tasksCompleted", "specsConsistent", "testsPassed", "reviewPassed",
+        "noBlockers", "gitStatusOk", "docsUpdated"}, camels
+
+
+# ---------------------------------------------------------------------------
+# P1（2026-12-08）：sync-specs 必须幂等
+#
+# 修前实测：同一 delta 连续合并三次，`### Requirement: Foo` 出现 3 次、
+# RENAMED 记录 3 条。而 references/stage-S8-sync-archive.md 与
+# commands/wf/archive.md 都明写「幂等」——文档承诺与实现相反。
+# ---------------------------------------------------------------------------
+
+def test_merge_is_idempotent_for_requirement_blocks():
+    """同一 delta 重复合并，requirement 块不累积（块级去重）。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    main = "## Purpose\np\n\n## Requirements\n- r1\n"
+    delta = ("## ADDED Requirements\n\n### Requirement: Foo\n- foo\n\n"
+             "### Requirement: Bar\n- bar\n")
+    once = _merge_delta_into_main(main, delta, "c")
+    twice = _merge_delta_into_main(once, delta, "c")
+    thrice = _merge_delta_into_main(twice, delta, "c")
+    assert once == twice == thrice, "合并不幂等"
+    assert thrice.count("### Requirement: Foo") == 1
+    assert thrice.count("### Requirement: Bar") == 1
+
+
+def test_merge_is_idempotent_for_renamed_and_modified():
+    """MODIFIED / RENAMED 重复合并同样不累积。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    main = "## Purpose\np\n\n## Requirements\n- r1\n"
+    delta = "## MODIFIED Requirements\n### Requirement: M\n- m\n\n## RENAMED\nFROM: A\nTO: B\n"
+    once = _merge_delta_into_main(main, delta, "c")
+    twice = _merge_delta_into_main(once, delta, "c")
+    assert once == twice, "MODIFIED/RENAMED 不幂等"
+    assert twice.count("FROM: A") == 1
+    assert twice.count("### Requirement: M") == 1
+
+
+def test_merge_idempotent_preserves_existing_blocks():
+    """幂等去重不得误删主 spec 里 delta 未提及的既有块。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    main = ("## Purpose\np\n\n## ADDED Requirements\n\n### Requirement: Old\n- old\n")
+    delta = "## ADDED Requirements\n\n### Requirement: New\n- new\n"
+    merged = _merge_delta_into_main(main, delta, "c")
+    assert "### Requirement: Old" in merged, "既有块被误删"
+    assert "### Requirement: New" in merged
+
+
+def test_sync_specs_cli_is_idempotent(tmp_path):
+    """端到端：sync-specs 连续执行两次，主 spec 内容不变。"""
+    run("new-change", "idem", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "idem"
+    _write_spec(tmp_path, "auth", "## Purpose\n认证\n\n## Requirements\n- 登录\n")
+    spec_dir = cdir / "specs" / "auth"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "spec.md").write_text(
+        "## ADDED Requirements\n\n### Requirement: 审计\n- 记录登录\n", encoding="utf-8")
+    assert run("sync-specs", "--change", "idem", root=tmp_path).returncode == 0
+    first = (tmp_path / "openspec" / "specs" / "auth" / "spec.md").read_text(encoding="utf-8")
+    assert run("sync-specs", "--change", "idem", root=tmp_path).returncode == 0
+    second = (tmp_path / "openspec" / "specs" / "auth" / "spec.md").read_text(encoding="utf-8")
+    assert first == second, "CLI 层 sync-specs 不幂等"
+    assert second.count("### Requirement: 审计") == 1
+
+
+# ---------------------------------------------------------------------------
+# P1（2026-12-08）：instructions 的 --json 兼容与文档承诺字段
+#
+# 修前实测：`instructions ... --json` 被 argparse 拒绝（rc=2），而
+# references/workflow-tree.md:48 正是按 `--json` 调用；apply 也不返回
+# 文档承诺的 progress / sourcePath / rules。
+# ---------------------------------------------------------------------------
+
+def test_instructions_accepts_json_flag(tmp_path):
+    """`--json` 是兼容开关：不得报错（输出本就是 JSON）。"""
+    run("new-change", "ins", root=tmp_path)
+    r = run("instructions", "proposal", "--change", "ins", "--json", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    assert data["template"] == "proposal", data
+
+
+def test_instructions_apply_exposes_progress_and_source_path(tmp_path):
+    """apply 必须返回 progress（按 tasks.md 计数）与 sourcePath。"""
+    run("new-change", "ins2", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "ins2"
+    (cdir / "tasks.md").write_text("- [x] a\n- [ ] b\n", encoding="utf-8")
+    r = run("instructions", "apply", "--change", "ins2", "--json", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    assert data["progress"] == {"done": 1, "todo": 1, "total": 2}, data.get("progress")
+    assert data["sourcePath"].endswith("tasks.md"), data.get("sourcePath")
+
+
+def test_instructions_exposes_rules_snapshot(tmp_path):
+    """rules 快照必须来自真实配置（读不出时 available=False，不得假装有）。"""
+    run("new-change", "ins3", root=tmp_path)
+    r = run("instructions", "specs", "--change", "ins3", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    rules = json.loads(r.stdout)["rules"]
+    assert rules["available"] is True, rules
+    assert len(rules["workflow_domains"]) == 6, rules["workflow_domains"]
+    assert len(rules["archive_conditions"]) == 7, rules["archive_conditions"]
+    assert rules["plan_sections"], "plan_sections 不应为空（模板有 ## 段）"
+
+
+# ---------------------------------------------------------------------------
+# 幂等修复的**回归钉子**（2026-12-08 复核时发现第一版引入的数据丢失）
+# ---------------------------------------------------------------------------
+
+def test_merge_keeps_same_named_scenarios_under_different_requirements():
+    """`#### Scenario:` 是块内子标题，不得参与块去重（第一版的回归）。
+
+    修前第一版用 `startswith("###")` 判块边界，把 `#### Scenario: 成功`
+    也当成块标题——两个 Requirement 下的同名场景会互相覆盖，首轮就丢。
+    """
+    from scripts.openspec_engine import _merge_delta_into_main
+    delta = ("## ADDED Requirements\n\n### Requirement: A\n- a\n"
+             "#### Scenario: 成功\n- s1\n\n### Requirement: B\n- b\n"
+             "#### Scenario: 成功\n- s2\n")
+    out = _merge_delta_into_main("## Purpose\np\n\n## ADDED Requirements\n", delta, "c")
+    assert out.count("#### Scenario: 成功") == 2, out
+    assert "- s1" in out and "- s2" in out, out
+
+
+def test_merge_keeps_delta_preamble_lines():
+    """段内第一个 `### ` 之前的说明行不得被丢弃（第一版的回归）。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    delta = "## ADDED Requirements\n这段是引导说明\n\n### Requirement: C\n- c\n"
+    out = _merge_delta_into_main("## Purpose\np\n", delta, "c")
+    assert "这段是引导说明" in out, out
+
+
+def test_merge_keeps_main_only_lines_in_same_block():
+    """同名块合并须保留主 spec 的独有行（stage-S8「保留未提及的既有场景」）。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    main = ("## Purpose\np\n\n## ADDED Requirements\n\n### Requirement: X\n"
+            "- x\n- 独有细节 A\n- 独有细节 B\n")
+    out = _merge_delta_into_main(main, "## ADDED Requirements\n### Requirement: X\n- x\n", "c")
+    assert "独有细节 A" in out and "独有细节 B" in out, out
+
+
+def test_merge_idempotent_when_line_level_section_is_not_last():
+    """行级段落不在末位时，重复合并不累积空行（第一版的回归）。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    main = ("## Purpose\np\n\n## RENAMED\nFROM: A\nTO: B\n\n## Requirements\n- r\n")
+    delta = "## RENAMED\nFROM: A\nTO: B\n"
+    a = _merge_delta_into_main(main, delta, "c")
+    b = _merge_delta_into_main(a, delta, "c")
+    c = _merge_delta_into_main(b, delta, "c")
+    assert a == b == c, "长度 %d/%d/%d" % (len(a), len(b), len(c))
+
+
+# ---------------------------------------------------------------------------
+# 计数口径与健壮性（2026-12-08 复核发现：与真相源不一致 + 崩栈）
+# ---------------------------------------------------------------------------
+
+def test_count_task_checkboxes_matches_workflow_check():
+    """tasks.md 勾选口径必须与 workflow_check 真相源**逐字符一致**。
+
+    修前 `openspec_engine` 的正则与真相源差三处（复核实测）：
+      · 缺 BOM 前缀 → 带 BOM 的 tasks.md 首行 `- [ ]` 被吞，归档门禁少算未完成项；
+      · 正则里的 d 类是全角感知的 → 全角编号被计入而真相源不计；
+      · 缺 `(?![([])` → `- [x](./doc.md)` 这类单字符链接被当成任务行。
+    """
+    import sys as _sys
+    _sys.path.insert(0, str(ENGINE.parent.parent))
+    from scripts.workflow_check import count_checkboxes as wc_count
+    from scripts.openspec_engine import count_task_checkboxes as oe_count
+    cases = [
+        "- [x] a\n- [ ] b\n",
+        "\ufeff- [ ] x\n- [x] y\n",
+        "１. [x] 全角编号\n",
+        "- [x](./doc.md)\n",
+        "* [x] star\n1. [ ] numbered\n",
+        "- [~] 异形\n",
+        "",
+    ]
+    for text in cases:
+        oe_done, oe_todo = oe_count(text)
+        wc = wc_count(text)
+        # 我们的 todo 把 other 也算未完成（更保守），故与 wc.todo + wc.other 比
+        assert (oe_done, oe_todo) == (wc["done"], wc["todo"] + wc["other"]), (
+            "计数口径与真相源不一致：%r → oe=%s wc=%s"
+            % (text, (oe_done, oe_todo), wc))
+
+
+def test_rules_snapshot_rejects_non_object_config(tmp_path):
+    """workflow.json 顶层不是对象时必须 available=False，不得崩栈。"""
+    from scripts.openspec_engine import _instructions_rules_snapshot
+    bad = tmp_path / "bad.json"
+    bad.write_text("[1, 2, 3]", encoding="utf-8")
+    out = _instructions_rules_snapshot(str(bad))
+    assert out["available"] is False, out
+    assert "不是对象" in (out.get("reason") or ""), out
+
+
+def test_instructions_survives_gbk_tasks_md(tmp_path):
+    """GBK 编码的 tasks.md 不得让 instructions apply 崩栈。"""
+    run("new-change", "gbk", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "gbk"
+    (cdir / "tasks.md").write_bytes("- [x] 中文任务\n".encode("gbk"))
+    r = run("instructions", "apply", "--change", "gbk", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "Traceback" not in r.stderr, r.stderr
+
+
+def test_set_status_reports_gbk_tasks_md_without_traceback(tmp_path):
+    """set-status 读 GBK tasks.md 必须给可读错误，不得抛 traceback。"""
+    run("new-change", "gbk2", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "gbk2"
+    (cdir / "tasks.md").write_bytes("- [x] 中文\n".encode("gbk"))
+    r = run("set-status", "gbk2", "--set", "tasksCompleted=true", root=tmp_path)
+    assert "Traceback" not in (r.stdout + r.stderr), r.stderr
+    assert r.returncode != 0, "读不出 tasks.md 时不得声明成功"
+
+
+# ---------------------------------------------------------------------------
+# 对抗验证补充（2026-12-08）：REMOVED 块删除 + 字节保真
+# ---------------------------------------------------------------------------
+
+def test_removed_deletes_whole_block_including_scenarios():
+    """REMOVED 点名块内某行时，须整块删除（不得遗留孤儿 Scenario）。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    main = ("## Purpose\np\n\n## Requirements\n### Requirement: Foo\n"
+            "- desc\n#### Scenario: S\n- step\n")
+    out = _merge_delta_into_main(main, "## REMOVED\n- desc\n", "c")
+    assert "#### Scenario: S" not in out, out
+    assert "- step" not in out, out
+
+
+def test_removed_applies_to_added_and_modified_sections():
+    """REMOVED 必须覆盖 ADDED/MODIFIED 段（本引擎把需求写在那里）。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    main = ("## Purpose\np\n\n## ADDED Requirements\n\n"
+            "### Requirement: Old\n- old\n")
+    out = _merge_delta_into_main(
+        main, "## REMOVED Requirements\n### Requirement: Old\n", "c")
+    assert "### Requirement: Old" not in out, out
+
+
+def test_sync_specs_preserves_lf(tmp_path):
+    """sync 写回必须保持 LF（与 .gitattributes 的 eol=lf 一致）。"""
+    run("new-change", "lf2", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "lf2"
+    (cdir / "specs" / "auth").mkdir(parents=True)
+    (cdir / "specs" / "auth" / "spec.md").write_bytes(b"## ADDED Requirements\n- r\n")
+    assert run("sync-specs", "--change", "lf2", root=tmp_path).returncode == 0
+    spec_dir = tmp_path / "openspec" / "specs" / "auth"
+    first = (spec_dir / "spec.md").read_bytes()
+    assert b"\r\n" not in first, "写回把 LF 转成了 CRLF"
+    # 幂等的第二次：内容不变 → 不产生新备份，且仍是 LF
+    assert run("sync-specs", "--change", "lf2", root=tmp_path).returncode == 0
+    assert (spec_dir / "spec.md").read_bytes() == first
+    assert b"\r\n" not in (spec_dir / "spec.md").read_bytes()
+
+
+def test_sync_specs_backup_is_byte_identical(tmp_path):
+    """**内容确实变化**时，备份必须与合并前原文逐字节相同（可回滚）。
+
+    修正（2026-12-08）：原测试把这一步放在「第二次 sync」上，而幂等的
+    第二次已不再产生备份。改为在**第一次**真正发生合并的 sync 上断言。
+    """
+    run("new-change", "bk2", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "bk2"
+    spec_dir = tmp_path / "openspec" / "specs" / "auth"
+    spec_dir.mkdir(parents=True)
+    original = b"## Purpose\np\n\n## Requirements\n- old\n"
+    (spec_dir / "spec.md").write_bytes(original)
+    (cdir / "specs" / "auth").mkdir(parents=True)
+    (cdir / "specs" / "auth" / "spec.md").write_bytes(
+        b"## ADDED Requirements\n\n### Requirement: New\n- new\n")
+    assert run("sync-specs", "--change", "bk2", root=tmp_path).returncode == 0
+    baks = sorted(spec_dir.glob("spec.md.bak*"))
+    assert len(baks) == 1, "内容变化时应产生且只产生 1 份备份：%s" % [p.name for p in baks]
+    raw = baks[0].read_bytes()
+    assert b"\r\n" not in raw, "备份被重新序列化成了 CRLF"
+    assert raw == original, "备份与合并前原文不逐字节等价"
+
+
+def test_sync_specs_idempotent_does_not_accumulate_backups(tmp_path):
+    """幂等重复 sync 不得堆积 .bak（修前每次新建一份、从不清理）。"""
+    run("new-change", "bk3", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "bk3"
+    spec_dir = tmp_path / "openspec" / "specs" / "auth"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "spec.md").write_bytes(b"## Purpose\np\n")
+    (cdir / "specs" / "auth").mkdir(parents=True)
+    (cdir / "specs" / "auth" / "spec.md").write_bytes(
+        b"## ADDED Requirements\n\n### Requirement: X\n- x\n")
+    for _ in range(4):
+        assert run("sync-specs", "--change", "bk3", root=tmp_path).returncode == 0
+    baks = list(spec_dir.glob("spec.md.bak*"))
+    assert len(baks) <= 1, (
+        "重复 sync 堆积了 %d 份备份：%s" % (len(baks), [p.name for p in baks]))
+
+
+def test_sync_specs_dry_run_exposes_diff_and_is_side_effect_free(tmp_path):
+    """`--dry-run` 必须给出将要写入的差异，且零副作用（P1，2026-12-08）。
+
+    修前 dry-run 只给 target 路径，调用方无从预判合并结果；docstring 与
+    set-status 的 --dry-run 都写着「只打印将要写入的差异」。
+    """
+    run("new-change", "dr2", root=tmp_path)
+    cdir = tmp_path / "openspec" / "changes" / "dr2"
+    spec_dir = tmp_path / "openspec" / "specs" / "auth"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "spec.md").write_bytes(b"## Purpose\np\n\n## Requirements\n- old\n")
+    (cdir / "specs" / "auth").mkdir(parents=True)
+    (cdir / "specs" / "auth" / "spec.md").write_bytes(
+        b"## ADDED Requirements\n\n### Requirement: New\n- new\n")
+    before = (spec_dir / "spec.md").read_bytes()
+
+    r = run("sync-specs", "--change", "dr2", "--dry-run", root=tmp_path)
+    assert r.returncode == 0, r.stderr
+    cap = json.loads(r.stdout)["capabilities"][0]
+    assert cap["changed"] is True, cap
+    assert "### Requirement: New" in cap["diff"], cap["diff"]
+    assert cap["diff"].startswith("--- a/spec.md"), cap["diff"]
+    # 零副作用
+    assert (spec_dir / "spec.md").read_bytes() == before
+    assert not list(spec_dir.glob("spec.md.bak*"))
+
+    # 真跑之后再 dry-run：应报「无变化」
+    assert run("sync-specs", "--change", "dr2", root=tmp_path).returncode == 0
+    r2 = run("sync-specs", "--change", "dr2", "--dry-run", root=tmp_path)
+    cap2 = json.loads(r2.stdout)["capabilities"][0]
+    assert cap2["changed"] is False, cap2
+    assert cap2["diff"] == "", cap2
+
+
+def test_added_and_modified_same_requirement_merges_once():
+    """同一 delta 里 ADDED 与 MODIFIED 出现同名需求 → 只留一份（隐式 MODIFIED）。
+
+    文档约定「ADDED 已存在 → 视为隐式 MODIFIED」。修前两段各留一份同名块，
+    主 spec 出现两条同名需求，归档复验与后续合并都会看到重复。
+    """
+    from scripts.openspec_engine import _merge_delta_into_main
+    delta = ("## ADDED Requirements\n### Requirement: S\n- add\n\n"
+             "## MODIFIED Requirements\n### Requirement: S\n- mod\n")
+    out = _merge_delta_into_main("## Purpose\np\n", delta, "c")
+    assert out.count("### Requirement: S") == 1, out
+    assert "- mod" in out, "MODIFIED 的内容应保留"
+    # 被清空的 ADDED 段头不应留下
+    assert "## ADDED Requirements\n## MODIFIED" not in out, out
+
+
+def test_added_without_modified_counterpart_is_kept():
+    """ADDED 里没有同名 MODIFIED 时，块必须照常保留（不得误删）。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    out = _merge_delta_into_main(
+        "## Purpose\np\n",
+        "## ADDED Requirements\n### Requirement: OnlyAdd\n- a\n", "c")
+    assert out.count("### Requirement: OnlyAdd") == 1, out
+    assert "## ADDED Requirements" in out, out
+
+
+def test_added_modified_merge_is_idempotent():
+    """同名块合并后的输出，再合并同一 delta 必须不变。"""
+    from scripts.openspec_engine import _merge_delta_into_main
+    delta = ("## ADDED Requirements\n### Requirement: S\n- add\n\n"
+             "## MODIFIED Requirements\n### Requirement: S\n- mod\n")
+    once = _merge_delta_into_main("## Purpose\np\n", delta, "c")
+    twice = _merge_delta_into_main(once, delta, "c")
+    assert once == twice, "同名块合并不幂等"

@@ -489,3 +489,36 @@ def test_confidence_detail_is_exposed():
     for key in ("evidence", "top_score", "second_score", "margin",
                 "intent", "intent_downgraded"):
         assert key in detail, "confidence_detail 缺 %s：%r" % (key, detail)
+
+
+@pytest.fixture(autouse=True)
+def _no_dispatch_leak():
+    """每个用例前后清掉本轮新增的 `.superpowers/sdd/dispatch-*`（2026-12-08）。
+
+    文件里已有的 `_cleanup_new_dispatch_dirs` 只覆盖了**部分**用例——实测整文件
+    跑完仍各残留 12 个目录（违反「测试只碰 tmp」，且污染人工排查）。
+    这里做用例级兜底：用例开始前记快照，结束后按差集清理，不依赖各用例自觉。
+    """
+    sdd = os.path.join(_PROJECT_ROOT, ".superpowers", "sdd")
+    before = set(glob.glob(os.path.join(sdd, "dispatch-*")))
+    yield
+    for d in set(glob.glob(os.path.join(sdd, "dispatch-*"))) - before:
+        for _ in range(20):
+            shutil.rmtree(d, ignore_errors=True)
+            if not os.path.isdir(d):
+                break
+            time.sleep(0.1)
+    # 若 sdd 里只剩引擎自己写的 .gitignore（锚点写入时产生），一并收掉，
+    # 保持工作树干净——它不携带任何测试信息。
+    try:
+        sup = os.path.dirname(sdd)
+        leftover = os.listdir(sdd) if os.path.isdir(sdd) else []
+        if all(x == ".gitignore" for x in leftover):
+            for x in leftover:
+                os.remove(os.path.join(sdd, x))
+        if os.path.isdir(sdd) and not os.listdir(sdd):
+            os.rmdir(sdd)
+        if os.path.isdir(sup) and not os.listdir(sup):
+            os.rmdir(sup)
+    except OSError:
+        pass

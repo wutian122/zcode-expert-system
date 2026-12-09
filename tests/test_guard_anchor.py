@@ -36,8 +36,11 @@ import zcode_dev_workflow as wf
 ROOT = Path(__file__).resolve().parent.parent
 GUARD = ROOT / "hooks" / "guard-dispatch.mjs"
 
+# 2026-12-08：改用 shutil.which 而不是 subprocess.run(["node","--version"])。
+# 修前在无 node 的机器上会抛 FileNotFoundError（**收集期** ERROR，整文件红），
+# 而不是按契约 skip——与 CLAUDE.md「用 shutil.which("node") 跳过」的写法不一致。
 pytestmark = pytest.mark.skipif(
-    subprocess.run(["node", "--version"], capture_output=True).returncode != 0,
+    shutil.which("node") is None,
     reason="node 不可用",
 )
 
@@ -456,12 +459,20 @@ def test_signed_anchor_has_sig_fields(tmp_path, guard_key):
 
 
 def test_plan_exposes_ledger_marker(tmp_path, guard_key):
-    """plan 输出必须带 ledger plan_id 标记，供账本同批写入。"""
+    """plan 输出必须带 ledger 标记（plan_id + task 绑定 + 可选 agent）。"""
     plan = wf.build_dispatch_plan("分析一下这个模块的架构", root=str(tmp_path))
-    marker = plan["ledger"]["marker"]
-    plan_id = plan["ledger"]["plan_id"]
+    ledger = plan["ledger"]
+    marker = ledger["marker"]
+    plan_id = ledger["plan_id"]
     assert len(plan_id) == 12
-    assert marker == "<!-- plan_id: %s -->" % plan_id
+    assert marker.startswith("<!-- plan_id: %s task: %s" % (plan_id, ledger["task_hash"])), marker
+    assert marker.endswith(" -->"), marker
+    assert len(ledger["task_hash"]) == 32, ledger
+    # 有专家时标记带 agent；无专家（readonly 且域路由未产出）时省略该段
+    if ledger.get("agent"):
+        assert (" agent: %s " % ledger["agent"]) in marker, marker
+    else:
+        assert " agent: " not in marker, marker
     assert plan["domain"]["plan_id"] == plan_id
 
 

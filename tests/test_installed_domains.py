@@ -29,6 +29,12 @@ from pathlib import Path
 
 import pytest
 
+# 版本真值以 package.json 为准（2026-12-09）：测试不写死版本号，
+# 否则每次发版都要改测试，而「改测试让它过」正是要避免的。
+_PKG_VERSION = json.loads(
+    (Path(__file__).resolve().parent.parent / "package.json")
+    .read_text(encoding="utf-8"))["version"]
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = PROJECT_ROOT / "scripts"
 NODE_MODULE = SCRIPTS / "installed-domains.js"
@@ -214,16 +220,26 @@ def test_detect_host_directory_inference(sandbox, monkeypatch):
 
 
 def test_invalidate_lru_cache(sandbox):
+    """缓存契约（2026-12-08 变更）：注册表文件一变即自动失效；invalidate 仍可调用。
+
+    旧契约是「改写文件但不失效 → 缓存返回旧值」，且只由写入 API 失效。
+    该行为已判定为缺陷：第三方进程（手工编辑、另一版本安装器）直接覆写注册表
+    后，本进程会一直读到旧值。现在缓存键含文件指纹，旧值不再被返回。
+    """
     path = installed_domains.installed_registry_path("zcode")
     _write_registry(path, ["frontend-client"])
     first = installed_domains.load_installed_domains(host="zcode")
     assert first == {"frontend-client"}
 
-    # 改写文件但不失效：缓存应返回旧值
-    _write_registry(path, ["data-database"])
+    # 文件未变：应命中缓存且结果一致
     assert installed_domains.load_installed_domains(host="zcode") == first
+    assert installed_domains._load_installed_domains_cached.cache_info().hits >= 1
 
-    # 失效后应重读新值
+    # 改写文件、**不**手动失效：必须读到新值（修前返回旧值）
+    _write_registry(path, ["data-database"])
+    assert installed_domains.load_installed_domains(host="zcode") == {"data-database"}
+
+    # invalidate 仍为公开 API：调用不报错，之后照常读到当前值
     installed_domains.invalidate_installed_domains()
     assert installed_domains.load_installed_domains(host="zcode") == {"data-database"}
 
@@ -243,7 +259,8 @@ def test_write_installed_domains_roundtrip(sandbox):
     # 注册表文件格式校验：version/host/domains/updatedAt 四字段
     path = Path(installed_domains.installed_registry_path("zcode"))
     payload = json.loads(path.read_text(encoding="utf-8"))
-    assert payload["version"] == "3.4.3"
+    assert payload["version"] == _PKG_VERSION, (
+        "注册表版本 %r 与 package.json %r 不一致" % (payload["version"], _PKG_VERSION))
     assert payload["host"] == "zcode"
     assert payload["domains"] == domains
     assert isinstance(payload["updatedAt"], str) and payload["updatedAt"]
@@ -277,11 +294,12 @@ def test_write_installed_domains_unknown_host_skips(sandbox, capsys):
 
 
 def test_write_installed_domains_default_version(sandbox):
-    """默认 version 参数为 3.4.3（随 package.json 版本同步）。"""
+    """默认 version 参数随 package.json 同步（不写死，发版不用改测试）。"""
     installed_domains.write_installed_domains(["hr"], host="zcode")
     path = Path(installed_domains.installed_registry_path("zcode"))
     payload = json.loads(path.read_text(encoding="utf-8"))
-    assert payload["version"] == "3.4.3"
+    assert payload["version"] == _PKG_VERSION, (
+        "注册表版本 %r 与 package.json %r 不一致" % (payload["version"], _PKG_VERSION))
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +383,7 @@ _NODE_WRITE_SNIPPET = (
     "const hosts = JSON.parse(process.env.NW_HOSTS || '[]');"
     "hosts.forEach(function (h) {"
     "  mod.writeInstalledDomains("
-    "    JSON.parse(process.env['NW_DOMS_' + h]), h, process.env.NW_VERSION || '3.4.3');"
+    "    JSON.parse(process.env['NW_DOMS_' + h]), h, process.env.NW_VERSION);"
     "});"
     "process.stdout.write('ok');"
 )
@@ -492,3 +510,83 @@ def test_node_write_installed_domains_atomic_no_tmp(sandbox, monkeypatch):
     _node_run(env, _NODE_WRITE_SNIPPET)
     path = Path(installed_domains.installed_registry_path("zcode"))
     assert list(path.parent.glob("installed-domains.json.tmp*")) == []
+
+
+def test_cache_invalidates_when_registry_changed_externally(tmp_path, monkeypatch):
+    """注册表被**外部进程**改写后，不调 invalidate 也必须读到新值。
+
+    修前缓存只按 host 键，仅由写入 API / 安装器失效——第三方进程（手工编辑、
+    另一版本的安装器）直接覆写注册表后，本进程会一直读到旧值。
+    """
+    import json as _json
+    import os as _os
+    import installed_domains as _idm
+
+    home = tmp_path / "home"
+    reg_dir = home / ".zcode" / "expert-system"
+    reg_dir.mkdir(parents=True)
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(home))
+    monkeypatch.setenv("HOMEDRIVE", home.drive or "C:")
+    monkeypatch.setenv("HOMEPATH", str(home)[len(home.drive):])
+    _idm.invalidate_installed_domains()
+
+    reg = reg_dir / "installed-domains.json"
+
+    def write(domains):
+        reg.write_text(_json.dumps({"version": _PKG_VERSION, "host": "zcode",
+                                    "domains": domains}), encoding="utf-8")
+        # 部分文件系统 mtime 精度不足以区分连续写入，显式推进 mtime
+        st = _os.stat(reg)
+        _os.utime(reg, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+    write(["frontend-client"])
+    assert _idm.load_installed_domains(host="zcode") == {"frontend-client"}
+    write(["frontend-client", "game-dev"])
+    assert _idm.load_installed_domains(host="zcode") == {"frontend-client", "game-dev"}, \
+        "外部改写注册表后仍读到旧值（缓存未随文件失效）"
+    write([])
+    assert _idm.load_installed_domains(host="zcode") == set()
+    reg.unlink()
+    assert len(_idm.load_installed_domains(host="zcode")) == 32, \
+        "注册表被删除后应回到全量兼容"
+    _idm.invalidate_installed_domains()
+
+
+def test_load_installed_domains_filters_like_node_side(tmp_path, monkeypatch):
+    """Python 侧与 Node 侧读同一份含脏数据的注册表，结果必须一致。"""
+    import json as _json
+    import subprocess
+    import shutil as _sh
+    import installed_domains as _idm
+
+    home = tmp_path / "home"
+    reg_dir = home / ".zcode" / "expert-system"
+    reg_dir.mkdir(parents=True)
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(home))
+    monkeypatch.setenv("HOMEDRIVE", home.drive or "C:")
+    monkeypatch.setenv("HOMEPATH", str(home)[len(home.drive):])
+    _idm.invalidate_installed_domains()
+    (reg_dir / "installed-domains.json").write_text(_json.dumps({
+        "version": _PKG_VERSION, "host": "zcode",
+        "domains": ["frontend-client", "bogus", "frontend-client", 42,
+                    "legal-compliance"]}), encoding="utf-8")
+
+    py = sorted(_idm.load_installed_domains(host="zcode"))
+    assert py == ["frontend-client", "legal-compliance"]
+
+    if _sh.which("node") is None:
+        return  # 无 node 的机器只验 Python 侧
+    root = Path(__file__).resolve().parent.parent
+    script = tmp_path / "chk.js"
+    script.write_text(
+        "const path=require('path');const m=require(path.join(process.argv[2],"
+        "'scripts','installed-domains.js'));"
+        "console.log(JSON.stringify(m.loadInstalledDomains('zcode')));", encoding="utf-8")
+    p = subprocess.run(["node", str(script), str(root)], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == py, (
+        "两侧口径不一致：py=%s node=%s" % (py, p.stdout.strip()))
+    _idm.invalidate_installed_domains()

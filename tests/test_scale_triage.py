@@ -521,3 +521,257 @@ def test_troubleshoot_non_fault_not_bug(text):
     """排查/定位 后不是故障宾语 → 不得判 Bug（P1-6 原目标保持）。"""
     got = wf.classify_scale(text)["scale"]
     assert got != "bug", "%r 被判 %s（不应 bug）" % (text, got)
+
+
+# ---------------------------------------------------------------------------
+# P0-A（2026-12-08 复核）：实施类写任务不得因宾语含只读词被判 readonly
+#
+# 修前实测：20 个明确写任务里 15 个判 readonly——`构建代码审查系统`
+# `搭建诊断平台` `训练评估模型` 等。根因：只读短路只检查 12 个 HARD_WRITE
+# 动词，而判写主表 WRITE_SIGNALS 有 60+ 词。readonly 会跳过 S1-S8 全部门禁，
+# 方向是 fail-open。
+#
+# 修法：短路判据改为 _strong_write_hits（逐处剥离名词化与否定语境）。
+# 下表的宾语刻意含只读词（审查/诊断/分析/评估/记录…），锁定「动词是动作
+# 时宾语里的只读词不得劫持整句」。
+# ---------------------------------------------------------------------------
+
+P0A_WRITE_TASKS_WITH_READONLY_NOUN = [
+    "构建一个代码审查系统",
+    "搭建诊断平台",
+    "做一套评估体系",
+    "设计一个日志分析服务",
+    "开发一个审计工具",
+    "实现一个排查助手",
+    "生成日报分析报表",
+    "导出审查记录",
+    "跑一次性能分析",
+    "训练一个评估模型",
+    "写一个代码审查脚本",
+    "优化日志分析流程",
+    "新增审计日志模块",
+    "补齐诊断接口",
+    "封装一个分析工具",
+    "重构评审服务",
+    "上线评估平台",
+    "部署审查网关",
+    "接入诊断系统",
+    "配置监控分析规则",
+]
+
+
+@pytest.mark.parametrize("text", P0A_WRITE_TASKS_WITH_READONLY_NOUN,
+                         ids=P0A_WRITE_TASKS_WITH_READONLY_NOUN)
+def test_p0a_write_task_with_readonly_noun_not_readonly(text):
+    """明确写任务不得因宾语含只读词被判 readonly（P0-A）。"""
+    r = wf.classify_scale(text, file_count=10)
+    assert r["scale"] != "readonly", (
+        "「%s」被判 readonly——只读短路漏掉了实施类动词；reasons=%s"
+        % (text, r.get("reasons")))
+
+
+def test_p0a_strong_write_hits_strip_nominal_and_negation():
+    """_strong_write_hits 的逐处判定契约（P0-A 的核心）。"""
+    assert wf._strong_write_hits("搭建诊断平台") == ["搭建"]
+    # 名词化：搭建方案 / 这个设计
+    assert wf._strong_write_hits("帮我看看这个搭建方案合理吗") == []
+    assert wf._strong_write_hits("分析这个模块并设计提高准确率") == []
+    # 否定：不要修改 / 禁止删除
+    assert wf._strong_write_hits("不要修改任何文件") == []
+    assert wf._strong_write_hits("禁止删除流程") == []
+    # 量词形态：设计一个 X 是动作，而「设计思路」不是
+    assert "设计" in wf._strong_write_hits("设计一个日志分析服务")
+    assert wf._strong_write_hits("这个方案的设计思路是什么") == []
+    # 单字动词只在量词/一下形态算动作；裸「怎么改 X」保持只读
+    assert "写" in wf._strong_write_hits("写一个代码审查脚本")
+    assert "改" in wf._strong_write_hits("改一下这个配置")
+    assert wf._strong_write_hits("分析一下怎么改这个配置") == []
+
+
+P0A_READONLY_CONTRACT = [
+    "帮我看看这个搭建方案合理吗",
+    "帮我看看这个建设方案合理吗",
+    "搭建方案是什么",
+    "分析这个模块并设计提高准确率",
+    "有哪些部署方式",
+    "删除流程是什么",
+    "应急响应预案帮我评估一下",
+]
+
+
+@pytest.mark.parametrize("text", P0A_READONLY_CONTRACT,
+                         ids=P0A_READONLY_CONTRACT)
+def test_p0a_readonly_contract_not_regressed(text):
+    """P0-A 修复不得反向劣化既有只读契约。"""
+    r = wf.classify_scale(text)
+    assert r["scale"] == "readonly", (
+        "「%s」应保持 readonly，实际 %s；reasons=%s"
+        % (text, r["scale"], r.get("reasons")))
+
+
+# ---------------------------------------------------------------------------
+# 对抗验证回归钉子（2026-12-08）：只读词表/强动作表扩充引入的五类回归
+#
+# 这五类都是**修 P0-A 时新引入**的，且前四类方向是 fail-open（把写任务或
+# 评审请求判错）。每条给出「修前」的实际错误结论，钉住不再复发。
+# ---------------------------------------------------------------------------
+
+ADVERSARIAL_MUST_NOT_BE_READONLY = [
+    # ① 动宾结构被当名词化（`删除文档` 因「文档」在后缀表而被豁免）
+    "审阅完就删除文档",
+    # ⑥ 只读词 + 然后 + 动宾（`生成方案` 因「方案」在后缀表而被豁免）
+    "审阅完，然后生成方案",
+    # 多层定语：`优化日志分析流程` 的「日志」只是中间一层
+    "优化日志分析流程",
+    # 量词通道 + 实施对象中心词
+    "做一套评估体系",
+]
+
+
+@pytest.mark.parametrize("text", ADVERSARIAL_MUST_NOT_BE_READONLY,
+                         ids=ADVERSARIAL_MUST_NOT_BE_READONLY)
+def test_adversarial_write_tasks_not_readonly(text):
+    """写任务不得因宾语恰好是后缀词而被判 readonly。"""
+    r = wf.classify_scale(text, file_count=10)
+    assert r["scale"] != "readonly", (
+        "「%s」被判 readonly（动宾被误当名词化）；reasons=%s"
+        % (text, r.get("reasons")))
+
+
+ADVERSARIAL_MUST_BE_READONLY = [
+    # ② 强动作词作定语（`部署架构是什么` 修前被判 large）
+    "部署架构是什么",
+    "启动参数是什么",
+    # ③ 强动作词出现在名词短语里
+    "分析这条 SQL 的执行计划有什么问题",
+    "评估一下回滚的风险",
+    # ⑤ 量词通道 + 只读宾语（修前被判 light/medium）
+    "做一下分析",
+    "写一下评审意见",
+]
+
+
+@pytest.mark.parametrize("text", ADVERSARIAL_MUST_BE_READONLY,
+                         ids=ADVERSARIAL_MUST_BE_READONLY)
+def test_adversarial_review_requests_stay_readonly(text):
+    """评审/问句不得因含强动作词而被升级为实施任务。"""
+    r = wf.classify_scale(text)
+    assert r["scale"] == "readonly", (
+        "「%s」应为 readonly，实际 %s；reasons=%s"
+        % (text, r["scale"], r.get("reasons")))
+
+
+def test_negation_clause_consistent_with_or_without_comma():
+    """④ 否定句带不带逗号结论必须一致（修前带逗号 light、不带 readonly）。"""
+    with_comma = wf.classify_scale("分析一下，不要合并这两个分支")["scale"]
+    without = wf.classify_scale("分析一下不要合并这两个分支")["scale"]
+    assert with_comma == without == "readonly", (with_comma, without)
+
+
+def test_predicate_lead_disambiguates_verb_object_from_attributive():
+    """动词前是衔接词（就/然后/再…）时为谓语，后缀词是宾语而非中心词。
+
+    直接测 `_is_nominal_occurrence`：这是判别的所在层（整句最终走分句通道
+    判 medium，不经过强动作表，所以不能断言 `_strong_write_hits`）。
+    """
+    t = "审阅完就删除文档"
+    pos = t.index("删除")
+    assert wf._is_nominal_occurrence(t, pos, "删除") is False, (
+        "「删除文档」是动宾结构，不得被后缀词「文档」豁免为名词化")
+    t2 = "删除流程是什么"
+    assert wf._is_nominal_occurrence(t2, 0, "删除") is True, (
+        "「删除流程」是名词短语，应保持名词化豁免")
+
+
+def test_attributive_requires_focus_after_head_noun():
+    """定语成立要求中心词后紧跟疑问焦点或句尾，否则动词仍是谓语。"""
+    assert wf._strong_write_hits("优化日志分析流程") == ["优化"]
+    assert wf._strong_write_hits("部署架构是什么") == []
+
+
+def test_triage_wording_distinguishes_uninstalled_from_non_workflow_domain(tmp_path, monkeypatch):
+    """`工作流适配：否` 必须区分「不在适配域」与「在适配域但未安装」。
+
+    对抗验证实测的回归：只装 legal-compliance 时，`重构支付模块的架构` 被打印成
+    「backend-architecture ∉ 6 适配域」——这是错的（它属于适配域），会误导老板去
+    改任务，而正确动作是补装该领域。
+    """
+    import io, os, contextlib, json
+    home = tmp_path / "home"
+    reg_dir = home / ".zcode" / "expert-system"
+    reg_dir.mkdir(parents=True)
+    (reg_dir / "installed-domains.json").write_text(
+        json.dumps({"version": "3.4.3", "host": "zcode",
+                    "domains": ["legal-compliance"]}), encoding="utf-8")
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(home))
+    monkeypatch.setenv("HOMEDRIVE", home.drive or "C:")
+    monkeypatch.setenv("HOMEPATH", str(home)[len(home.drive):])
+    # scripts/ 由 _load_installed_domains 惰性加入 sys.path；先调一次让它就位，
+    # 再失效缓存（不自己插路径——那会掩盖被测代码的导入缺陷）。
+    wf._load_installed_domains()
+    import installed_domains as _idm
+    _idm.invalidate_installed_domains()
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        wf._main(["zcode_dev_workflow.py", "triage",
+                  "重构支付模块的架构", "--files", "10"])
+    out = buf.getvalue()
+    assert "backend-architecture ∉ 6 适配域" not in out, out
+    assert "属于 6 适配域" in out and "未安装" in out, out
+
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        wf._main(["zcode_dev_workflow.py", "triage",
+                  "审查劳动合同的法律风险", "--files", "2"])
+    out2 = buf2.getvalue()
+    assert "legal-compliance ∉ 6 适配域" in out2, out2
+
+
+# ---------------------------------------------------------------------------
+# 复核抓到的三处回归（2026-12-08 晚，用 HEAD 版本逐句对比得出）
+# ---------------------------------------------------------------------------
+
+QUESTION_FORM_REQUESTS = [
+    # 纯信息问句：含强动作词但作定语 → 必须只读（HEAD 也是只读，中途被我改成 medium）
+    "统一身份认证是什么",
+    "执行计划怎么写",
+    "启动参数有哪些",
+    "优化建议有哪些",
+]
+
+
+@pytest.mark.parametrize("text", QUESTION_FORM_REQUESTS,
+                         ids=QUESTION_FORM_REQUESTS)
+def test_question_form_not_upgraded_to_write(text):
+    """疑问句里的写动作若是定语用法，不得升级为实施任务。
+
+    复核实测：`统一身份认证是什么` 在 HEAD 是 readonly，我扩充定语表后变成
+    medium——因为「身份」后面还有「认证」（复合名词）时被判成谓语。
+    """
+    r = wf.classify_scale(text, file_count=10)
+    assert r["scale"] == "readonly", (
+        "「%s」应判只读（疑问焦点 + 定语用法），实际 %s；reasons=%s"
+        % (text, r["scale"], r.get("reasons")))
+
+
+def test_compound_attributive_head_noun():
+    """复合中心词（身份认证 / 参数配置）仍算定语，不因第二段而判谓语。"""
+    assert wf._is_attributive_occurrence("统一身份认证是什么", 0, "统一") is True
+    # 多层定语（日志 + 分析流程）仍判谓语，保住 P0-A 的写任务
+    assert wf._is_attributive_occurrence("优化日志分析流程", 0, "优化") is False
+
+
+def test_single_char_verb_as_question_focus():
+    """单字写动词紧接疑问标记 / 位于句尾时是疑问焦点，不是动作。"""
+    assert wf._is_attributive_occurrence("执行计划怎么写", 6, "写") is True
+
+
+def test_attributive_write_tasks_still_detected():
+    """定语修复不得把真实写任务吞掉（P0-A 目标不能回退）。"""
+    for text in ("构建一个代码审查系统", "搭建诊断平台", "优化日志分析流程",
+                 "部署审查网关", "审阅完就删除文档"):
+        r = wf.classify_scale(text, file_count=10)
+        assert r["scale"] != "readonly", (
+            "「%s」是写任务，不得判 readonly；reasons=%s" % (text, r.get("reasons")))

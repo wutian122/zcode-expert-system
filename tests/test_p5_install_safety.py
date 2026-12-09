@@ -1937,3 +1937,110 @@ def test_install_aborts_on_invalid_version():
     # 安装流程里第一次 removePath 调用（`removePath(pluginRoot, '清理旧版本缓存')`）
     call_at = src.index("removePath(pluginRoot, '清理旧版本缓存')")
     assert norm_at < call_at, "版本校验晚于第一次删除——已造成破坏"
+
+
+# ===========================================================================
+# P1（2026-12-08）：部分卸载不得把路由资产整删（半残状态）
+#
+# 修前实测（dry-run）：`--uninstall --domains frontend-client` 只过滤 agents，
+# 而插件缓存 / 独立技能目录 / /wf:* 命令 / 图标 marketplace / 插件注册
+# 仍被无条件整删——保留域的 agents 还在，但路由技能与命令全没了。
+# ===========================================================================
+
+_PARTIAL_ASSETS = ("plugin_cache", "skill_dir", "commands", "registry",
+                   "vendored")
+
+
+def _partial_uninstall_snapshot(home):
+    z = zcode(home)
+    return {
+        "plugin_cache": count_files(z / "cli" / "plugins" / "cache"),
+        "skill_dir": count_files(z / "skills" / "zcode-expert-system"),
+        "commands": count_files(z / "commands"),
+        "registry": (z / "expert-system" / "installed-domains.json").is_file(),
+        # vendored 技能装在插件缓存内；部分卸载保留缓存却按清单删技能会留下
+        # 残缺缓存（P1 复核时发现的遗漏，已一并修）
+        "vendored": count_files(z / "cli" / "plugins" / "cache") and sum(
+            1 for p in (z / "cli" / "plugins" / "cache").rglob("SKILL.md")
+            if "zes-" in str(p)),
+    }
+
+
+def test_partial_uninstall_keeps_routing_assets(sandbox, tmp_path):
+    """部分卸载只动 agents/注册表，路由资产（缓存/技能/命令/注册）必须保留。"""
+    env, home = sandbox
+    src = make_source(tmp_path)
+    first = run_installer(src, env)
+    assert first.returncode == 0, (first.stderr or first.stdout)[-800:]
+
+    before = _partial_uninstall_snapshot(home)
+    assert before["plugin_cache"] > 0, "安装后插件缓存为空——夹具不成立"
+    assert before["skill_dir"] > 0, "安装后技能目录为空——夹具不成立"
+    assert before["commands"] > 0, "安装后命令目录为空——夹具不成立"
+    assert before["registry"], "安装后注册表缺失——夹具不成立"
+
+    proc = run_installer(src, env, "--uninstall", "--domains", "frontend-client")
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out[-800:]
+
+    after = _partial_uninstall_snapshot(home)
+    for key in _PARTIAL_ASSETS:
+        assert after[key] == before[key], (
+            "部分卸载改动了 %s：before=%r after=%r\n%s"
+            % (key, before[key], after[key], out[-600:]))
+    # 必须明确告知「保留」，而不是静默
+    assert "部分卸载：保留" in out, (
+        "部分卸载未打印保留说明（用户无从判断状态）：%s" % out[-600:])
+
+
+def test_full_uninstall_still_removes_routing_assets(sandbox, tmp_path):
+    """全量卸载仍须删除路由资产（不得因部分卸载的改动而漏删）。"""
+    env, home = sandbox
+    src = make_source(tmp_path)
+    assert run_installer(src, env).returncode == 0
+
+    before = _partial_uninstall_snapshot(home)
+    assert before["plugin_cache"] > 0 and before["commands"] > 0
+
+    proc = run_installer(src, env, "--uninstall")
+    assert proc.returncode == 0, (proc.stderr or proc.stdout)[-800:]
+
+    after = _partial_uninstall_snapshot(home)
+    assert after["plugin_cache"] == 0, "全量卸载应删插件缓存"
+    assert after["commands"] == 0, "全量卸载应删命令"
+    # 技能目录含用户数据时会被改名保留（既有口径），故只断言原路径不再可用
+    assert after["skill_dir"] == 0, "全量卸载应移走技能目录原路径"
+
+
+def test_partial_uninstall_keeps_vendored_skills(sandbox, tmp_path):
+    """部分卸载必须保留插件缓存内的 vendored 技能（不得留残缺缓存）。
+
+    独立用例：显式构造 deployed-skills.json 与插件缓存里的 zes-* 技能，
+    确保走的是「技能清单存在」分支——否则沿用空清单会静默通过。
+    """
+    env, home = sandbox
+    src = make_source(tmp_path)
+    assert run_installer(src, env).returncode == 0
+
+    z = zcode(home)
+    cache_root = z / "cli" / "plugins" / "cache"
+    plugin_roots = [p for p in cache_root.rglob("zcode-expert-system")
+                    if p.is_dir() and (p / "SKILL.md").is_file()]
+    assert plugin_roots, "安装后未找到插件缓存根——夹具不成立"
+    plugin_root = plugin_roots[0]
+
+    # 造一个 vendored 技能 + 对应清单
+    skill_dir = plugin_root / "skills" / "zes-tdd"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("v\n", encoding="utf-8")
+    manifest = z / "expert-system" / "deployed-skills.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps({"skills": ["zes-tdd"]}), encoding="utf-8")
+
+    proc = run_installer(src, env, "--uninstall", "--domains", "frontend-client")
+    assert proc.returncode == 0, (proc.stderr or proc.stdout)[-600:]
+
+    assert skill_dir.is_dir(), (
+        "部分卸载删掉了缓存内的 vendored 技能，留下残缺缓存（P1）")
+    assert (skill_dir / "SKILL.md").is_file()
+    assert manifest.is_file(), "部分卸载不应删除技能清单"

@@ -11,6 +11,7 @@
 
 import json
 import os
+import pathlib
 import subprocess
 import sys
 
@@ -73,23 +74,39 @@ def test_self_check_rc_0():
         proc.returncode, proc.stdout + proc.stderr)
 
 
-def test_self_check_缺失资产即失败():
-    # 临时重命名一个 required 资产（baseline-test 对应的阶段规格文件）
-    target = os.path.join(PLUGIN_ROOT, "references", "stage-S4-env-baseline.md")
-    backup = target + ".bak-registry-test"
-    os.replace(target, backup)
-    try:
-        proc = subprocess.run([sys.executable, WORKFLOW_CHECK, "--self-check"],
-                              capture_output=True, text=True, cwd=PLUGIN_ROOT,
-                              encoding='utf-8', errors='replace')
-        assert proc.returncode != 0, \
-            "缺失 required 资产时 self_check 应非零退出，实际 %d" % proc.returncode
-        assert "stage-S4-env-baseline.md" in (proc.stdout + proc.stderr), \
-            "self_check 应点出缺失的资产文件"
-    finally:
-        os.replace(backup, target)
-    proc = subprocess.run([sys.executable, WORKFLOW_CHECK, "--self-check"],
-                          capture_output=True, text=True, cwd=PLUGIN_ROOT,
-                          encoding='utf-8', errors='replace')
+def test_self_check_缺失资产即失败(tmp_path):
+    """缺失 required 资产时 self_check 必须非零退出。
+
+    2026-12-08：改为在**临时副本**上操作。修前直接 os.replace 仓库里真实的
+    `references/stage-S4-env-baseline.md`，靠 finally 恢复——用例被 Ctrl-C /
+    超时中断时会让仓库永久缺一个 self_check 必需文件（违反「测试只碰 tmp」）。
+    """
+    import shutil as _sh
+    _root = pathlib.Path(PLUGIN_ROOT)
+    work = tmp_path / "work"
+    # self_check 会核对此表中的每一处 internal / scripts 路径，副本必须齐全，
+    # 否则失败原因会被「别的资产也缺」掩盖（实测缺 vendor/ 时就报了 4 条无关 DRIFT）。
+    for rel in ("config", "references", "templates", "vendor"):
+        _sh.copytree(_root / rel, work / rel)
+    work_scripts = work / "scripts"
+    _sh.copytree(_root / "scripts", work_scripts)
+    target = work / "references" / "stage-S4-env-baseline.md"
+    assert target.is_file(), "夹具不成立：副本缺 baseline 资产"
+    target.unlink()
+    proc = subprocess.run(
+        [sys.executable, str(work_scripts / "workflow_check.py"), "--self-check"],
+        capture_output=True, text=True, cwd=str(work),
+        encoding='utf-8', errors='replace')
+    assert proc.returncode != 0, \
+        "缺失 required 资产时 self_check 应非零退出，实际 %d" % proc.returncode
+    assert "stage-S4-env-baseline.md" in (proc.stdout + proc.stderr), \
+        "self_check 应点出缺失的资产文件"
+    # 恢复副本后应重新通过（验证失败原因确实是缺文件）
+    target.write_text("## Baseline\nx\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(work_scripts / "workflow_check.py"), "--self-check"],
+        capture_output=True, text=True, cwd=str(work),
+        encoding='utf-8', errors='replace')
     assert proc.returncode == 0, "恢复后 self_check 应返回 0，实际 %d：%s" % (
         proc.returncode, proc.stdout + proc.stderr)
+

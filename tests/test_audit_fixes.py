@@ -94,7 +94,13 @@ def test_dispatch_artifact_uses_project_root(tmp_path, guard_key):
     # canonical v2：project_hash + agent 同时进入签名（收口轮 9）
     assert len(data["project_hash"]) == 64
     assert data["agent"]
-    assert plan["ledger"]["marker"] == "<!-- plan_id: %s -->" % data["plan_id"]
+    # P1（2026-12-08）：标记带 task 绑定；agent 段仅在计划确有 agent 时出现
+    ledger = plan["ledger"]
+    assert ledger["task_hash"] == wf.anchor_task_hash(plan["task"])
+    assert ledger["marker"].startswith(
+        "<!-- plan_id: %s task: %s" % (data["plan_id"], ledger["task_hash"]))
+    if ledger.get("agent"):
+        assert (" agent: %s " % ledger["agent"]) in ledger["marker"]
 
 
 def test_nonreadonly_writes_implementer_and_reviewer_artifacts(tmp_path, guard_key):

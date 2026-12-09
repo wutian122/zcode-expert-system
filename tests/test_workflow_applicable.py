@@ -10,7 +10,8 @@
     不写 dispatch.json 锚点、不派 reviewer（T-4.3）
   - 工作流域 stages/trim 不变（T-4.3）
   - 工作流检查函数 workflow_applicable_for，主控覆写优先（T-4.4）
-  - workflow_check --workflow-domain：非 6 域 SKIP rc=0，非法 slug rc=2（T-4.5）
+  - workflow_check 工作流适用域：判定只由账本 Triage 分类推导；参数仅核对，
+    与分类冲突/无分类均 FAIL；非法 slug rc=2（T-4.5 / P0-C 修复）
   - openspec_engine 非工作流域 change 产物报 skipped（T-4.5）
   - conflict_rulings W11/W12 条文存在性（T-4.6）
   - hook/SKILL/AGENTS 只读不降级 general-purpose 文案（T-4.7）
@@ -35,6 +36,9 @@ from scripts import workflow_check as wc  # noqa: E402
 
 WORKFLOW_PATH = os.path.join(_PROJECT_ROOT, "config", "workflow.json")
 CATEGORIES_PATH = os.path.join(_PROJECT_ROOT, "config", "categories.json")
+# 2026-12-08：`lambda: set()` 不再表示「缺失」（缺失由 _load_installed_domains
+# 自己兜底为全集）；显式全装用这个常量。
+CATEGORY_KEYS = set(json.load(open(CATEGORIES_PATH, encoding="utf-8")).keys())
 SKILL_PATH = Path(_PROJECT_ROOT) / "SKILL.md"
 AGENTS_PATH = Path(_PROJECT_ROOT) / "AGENTS.md"
 HOOK_PATH = Path(_PROJECT_ROOT) / "hooks" / "prepend-global-rules-reminder.mjs"
@@ -141,7 +145,7 @@ def test_workflow_domains_cross_domain_rule_is_best_category_then_override():
 def test_workflow_applicable_for_ignores_two_spec_fields(monkeypatch):
     """P1-3：workflow_applicable_for 只读 applies_to，不读 default_when_registry_missing
     / cross_domain_rule（改这两个字段不影响判定，行为不变）。"""
-    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set())
+    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set(CATEGORY_KEYS))
     assert wf.workflow_applicable_for("frontend-client") is True
     assert wf.workflow_applicable_for("data-database") is False
     orig = wf.load_workflow()
@@ -191,7 +195,7 @@ def test_self_check_detects_invalid_applies_to_member():
 @pytest.mark.parametrize("domain,task", list(WINNER_TASKS.items()))
 def test_workflow_applicable_true_for_workflow_domain(domain, task, monkeypatch):
     """6 域任务：注册表缺失=全量兼容，workflow_applicable 应为 True。"""
-    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set())
+    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set(CATEGORY_KEYS))
     plan = wf.build_dispatch_plan(task)
     # 前提：分类 winner 确实落在该领域
     assert (plan.get("domain") or {}).get("category") == domain, \
@@ -221,14 +225,14 @@ def test_workflow_applicable_false_when_domain_not_installed(monkeypatch):
 
 def test_workflow_applicable_for_function_default_all_installed(monkeypatch):
     """workflow_applicable_for：注册表缺失（传入 None）→ 6 域 True、非 6 域 False。"""
-    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set())
+    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set(CATEGORY_KEYS))
     assert wf.workflow_applicable_for("frontend-client") is True
     assert wf.workflow_applicable_for("data-database") is False
 
 
 def test_workflow_applicable_for_function_installed_override(monkeypatch):
     """workflow_applicable_for：显式 installed 集合，主控覆写以该集合重算。"""
-    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set())
+    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set(CATEGORY_KEYS))
     installed = {"backend-architecture"}
     assert wf.workflow_applicable_for("frontend-client", installed=installed) is False
     assert wf.workflow_applicable_for("backend-architecture", installed=installed) is True
@@ -257,7 +261,7 @@ def test_triage_json_contains_workflow_applicable():
 
 @pytest.mark.parametrize("domain,task", list(NON_WORKFLOW_TASKS.items()))
 def test_non_workflow_domain_stages_trim_empty(domain, task, monkeypatch):
-    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set())
+    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set(CATEGORY_KEYS))
     plan = wf.build_dispatch_plan(task)
     assert plan.get("workflow_applicable") is False
     assert plan.get("stages") == [], plan.get("stages")
@@ -268,7 +272,7 @@ def test_non_workflow_domain_stages_trim_empty(domain, task, monkeypatch):
 
 @pytest.mark.parametrize("domain,task", list(NON_WORKFLOW_TASKS.items()))
 def test_non_workflow_domain_no_plan_id(domain, task, monkeypatch):
-    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set())
+    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set(CATEGORY_KEYS))
     plan = wf.build_dispatch_plan(task)
     ledger = plan.get("ledger") or {}
     assert ledger.get("plan_id") is None, ledger
@@ -278,7 +282,7 @@ def test_non_workflow_domain_no_plan_id(domain, task, monkeypatch):
 @pytest.mark.parametrize("domain,task", list(NON_WORKFLOW_TASKS.items()))
 def test_non_workflow_domain_no_dispatch_json(domain, task, tmp_path, monkeypatch):
     """非工作流域不写 dispatch.json 锚点（绕过 .git 探测，写到 tmp）。"""
-    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set())
+    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set(CATEGORY_KEYS))
     monkeypatch.setattr(wf, "find_project_root", lambda p=None: str(tmp_path))
     plan = wf.build_dispatch_plan(task, root=str(tmp_path))
     dispatch_dir = tmp_path / ".superpowers" / "sdd"
@@ -289,7 +293,7 @@ def test_non_workflow_domain_no_dispatch_json(domain, task, tmp_path, monkeypatc
 @pytest.mark.parametrize("domain,task", list(NON_WORKFLOW_TASKS.items()))
 def test_non_workflow_domain_no_reviewer(domain, task, monkeypatch):
     """非工作流域非只读：dispatches 不含 reviewer 行。"""
-    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set())
+    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set(CATEGORY_KEYS))
     plan = wf.build_dispatch_plan(task)
     reviewer_rows = [d for d in plan.get("dispatches", []) if d.get("role") == "reviewer"]
     assert not reviewer_rows, reviewer_rows
@@ -373,9 +377,32 @@ def _tmp_project_with_change(tmp_path, slug="wf-change", workflow_applicable=Non
     return cdir
 
 
+def _tmp_project_with_ledger(tmp_path, domain, slug="wf-change"):
+    """在 tmp_path 下建 change 目录 + 含 Triage 分类的账本（P0-C 新契约）。
+
+    适用性判定只认账本 Triage 的领域值，所以「非工作流域」的测试必须先有
+    一份带分类结论的账本——这正是修复的意图：没有分类就不豁免。
+    """
+    _tmp_project_with_change(tmp_path, slug=slug)
+    ledger_dir = tmp_path / ".superpowers" / "sdd" / "p"
+    ledger_dir.mkdir(parents=True)
+    (ledger_dir / "progress.md").write_text(
+        "# SDD ledger — plan: p\n\n"
+        "## Triage\n"
+        "| 项 | 值 |\n"
+        "|---|---|\n"
+        "| 领域（category） | %s |\n"
+        "| 专家（name/basis） | 某专家（semantic） |\n" % domain,
+        encoding="utf-8")
+
+
 def test_workflow_check_workflow_domain_non_workflow_skip(tmp_path):
-    """--workflow-domain 非 6 域：所有阶段 SKIP，rc=0。"""
-    cdir = _tmp_project_with_change(tmp_path)
+    """账本分类非 6 域（参数与分类一致）：所有阶段 SKIP，rc=0。
+
+    P0-C 修复后的契约变更：修复前 `--workflow-domain data-database` 单独就能
+    rc=0 全 SKIP（自述豁免）；现在必须账本 Triage 的分类结果同为非 6 域。
+    """
+    _tmp_project_with_ledger(tmp_path, "data-database")
     _last_report.clear()
     rc = wc.main(["--workflow-domain", "data-database",
                   "--change", "wf-change", "--root", str(tmp_path)])
@@ -386,6 +413,18 @@ def test_workflow_check_workflow_domain_non_workflow_skip(tmp_path):
         assert i["reason"].startswith("inapplicable:"), i
 
 
+def test_workflow_check_workflow_domain_arg_alone_is_fail(tmp_path):
+    """P0-C：没有账本分类时，--workflow-domain 单独不得豁免（旧后门）。"""
+    _tmp_project_with_change(tmp_path)
+    _last_report.clear()
+    rc = wc.main(["--workflow-domain", "data-database",
+                  "--change", "wf-change", "--root", str(tmp_path)])
+    assert rc == 1, "参数单独触发了豁免；rc=%r" % rc
+    fails = [i for i in last_report_items() if i["status"] == "FAIL"]
+    assert any(i["reason"] == "unverifiable:workflow_domain_unverified"
+               for i in fails), [i["reason"] for i in fails]
+
+
 def test_workflow_check_workflow_domain_invalid_slug(tmp_path):
     """非法 slug → rc=2（参数错误）。"""
     rc = wc.main(["--workflow-domain", "no-such-domain"])
@@ -393,8 +432,8 @@ def test_workflow_check_workflow_domain_invalid_slug(tmp_path):
 
 
 def test_workflow_check_workflow_domain_workflow_domain_normal(tmp_path):
-    """--workflow-domain 6 域：正常执行阶段检查，不因域而 SKIP。"""
-    cdir = _tmp_project_with_change(tmp_path)
+    """账本分类为 6 域 + 参数一致：正常执行阶段检查，不因域而 SKIP。"""
+    _tmp_project_with_ledger(tmp_path, "frontend-client")
     _last_report.clear()
     rc = wc.main(["--workflow-domain", "frontend-client",
                   "--change", "wf-change", "--root", str(tmp_path)])
@@ -512,3 +551,52 @@ def _patched_add(self, gate, check, status, detail="", id=None, reason=None):
 
 
 _wc_mod.Report.add = _patched_add
+
+
+def test_empty_registry_means_none_installed_not_missing(monkeypatch):
+    """空注册表 = 「一个都没装」，不得被当作「注册表缺失→全量」。
+
+    修前 `not installed or category in installed` 把空集与缺失混为一谈：
+    `domains: []` 会让 workflow_applicable_for 放行全部 6 适配域，而域路由
+    侧把同一份注册表当作「全部未装」并阻断所有专家——两条链路语义相反。
+    """
+    monkeypatch.setattr(wf, "_load_installed_domains", lambda: set())
+    assert wf.workflow_applicable_for("frontend-client") is False, \
+        "空注册表不得放行任何领域"
+    assert wf.workflow_applicable_for("backend-architecture") is False
+
+
+def test_load_installed_domains_reads_real_registry(tmp_path, monkeypatch):
+    """`_load_installed_domains` 必须真能读到注册表，而不是静默兜底全集。
+
+    修前本模块只把 BASE_DIR 插入 sys.path，而 installed_domains 在 scripts/ 下
+    → 永远 ImportError → 静默兜底为全集 32：「按领域安装」对工作流适用域判定
+    完全失效（装 1 个域与装 32 个域行为相同）。
+
+    本用例**不替被测代码插 sys.path**（上一版自己插了 SCRIPTS_DIR，等于替它
+    做了该做的事，回退修复后仍通过），只重定向 HOME 并写一份真实注册表，
+    端到端断言行为：回退 SCRIPTS_DIR 修复后 installed 会变回 32，本用例即红。
+    """
+    home = tmp_path / "home"
+    reg_dir = home / ".zcode" / "expert-system"
+    reg_dir.mkdir(parents=True)
+    (reg_dir / "installed-domains.json").write_text(
+        json.dumps({"version": "3.4.3", "host": "zcode",
+                    "domains": ["frontend-client"]}), encoding="utf-8")
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(home))
+    monkeypatch.setenv("HOMEDRIVE", home.drive or "C:")
+    monkeypatch.setenv("HOMEPATH", str(home)[len(home.drive):])
+    # 安装器/域路由侧写入后会失效缓存；这里显式失效，避免读到上一个用例的值
+    monkeypatch.setattr(wf, "_load_installed_domains", wf.__dict__["_load_installed_domains"])
+    try:
+        import installed_domains as _idm
+        _idm.invalidate_installed_domains()
+    except Exception:
+        pass
+    installed = wf._load_installed_domains()
+    assert installed == {"frontend-client"}, (
+        "未读到真实注册表（得到 %d 个域，疑似 ImportError 兜底为全集）" % len(installed))
+    assert wf.workflow_applicable_for("frontend-client") is True
+    assert wf.workflow_applicable_for("backend-architecture") is False
+

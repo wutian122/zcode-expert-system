@@ -262,3 +262,123 @@ def test_npm_pack_contains_installed_domains():
     listing = {f["path"].replace("\\", "/") for f in entry.get("files", [])}
     for rel in ("scripts/installed_domains.py", "scripts/installed-domains.js"):
         assert rel in listing, "npm pack 产物缺 %s" % rel
+
+def test_manifests_no_hardcoded_expert_count():
+    """三份发布清单的 description 不得写死专家数量（2026-12-08）。
+
+    修前 `package.json`、`.zcode-plugin/plugin.json`、
+    `.claude-plugin/marketplace.json` 都写「331 specialist agents」。专家清单
+    一旦变化，npm 搜索页、ZCode 插件市场条目就会同步失真，而没有任何测试守卫
+    这三处（`SKILL.md` / `README_CN.md` 早就有守卫）。
+    """
+    import json as _json
+    files = ["package.json", ".zcode-plugin/plugin.json",
+             ".claude-plugin/marketplace.json"]
+    for rel in files:
+        raw = _read(rel)
+        data = _json.loads(raw)
+        texts = []
+        if isinstance(data.get("description"), str):
+            texts.append(data["description"])
+        i18n = data.get("description_i18n")
+        if isinstance(i18n, dict):
+            texts.extend(v for v in i18n.values() if isinstance(v, str))
+        for plug in (data.get("plugins") or []):
+            if isinstance(plug, dict) and isinstance(plug.get("description"), str):
+                texts.append(plug["description"])
+        for t in texts:
+            assert not re.search(r"\b331\b", t), (
+                "%s 的 description 写死了专家数量：%r" % (rel, t[:120]))
+            assert "331 位专家" not in t, (
+                "%s 的 description 写死了专家数量：%r" % (rel, t[:120]))
+
+
+def test_dual_manifest_identical():
+    """`.zcode-plugin/plugin.json` 与 `.claude-plugin/plugin.json` 必须内容一致。
+
+    ZCode 官方示例插件（`example-plugin/0.3.0`）双写这两份清单且内容完全相同。
+    修前本仓库只有 `.zcode-plugin/plugin.json`，`.claude-plugin/` 下只有
+    `marketplace.json`——缺少单插件直装形态所需的 `plugin.json`。
+    """
+    import json as _json
+    a = _json.loads(_read(".zcode-plugin/plugin.json"))
+    b = _json.loads(_read(".claude-plugin/plugin.json"))
+    assert a == b, (
+        "两份 plugin.json 内容不一致：差异键 %r"
+        % sorted(set(a) ^ set(b) | {k for k in set(a) & set(b) if a[k] != b[k]}))
+
+
+def test_skill_dir_sku_matches_root_skill_md():
+    """`skills/<name>/SKILL.md` 必须与根 `SKILL.md` 逐字节一致。
+
+    插件清单声明 `"skills": "skills"`，而 ZCode 按 `<root>/skills/<name>/SKILL.md`
+    发现技能。仓库根必须真的存在这个目录（修前没有——只有安装器运行时才创建）。
+    两份内容一旦漂移，直接加载与经安装器加载会得到不同的技能描述。
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    root_md = (root / "SKILL.md").read_bytes()
+    skill_md = (root / "skills" / "zcode-expert-system" / "SKILL.md").read_bytes()
+    assert root_md == skill_md, (
+        "skills/zcode-expert-system/SKILL.md 与根 SKILL.md 不一致——"
+        "改其中一个时必须同步另一个（或用脚本生成）")
+
+
+def test_manifest_skills_dir_exists():
+    """清单里声明的 skills/commands/agents 目录必须真实存在。"""
+    import json as _json
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    data = _json.loads(_read(".zcode-plugin/plugin.json"))
+    for key in ("skills", "commands", "agents"):
+        if key in data:
+            target = root / data[key]
+            assert target.is_dir(), (
+                "清单声明 %r → %r，但该目录不存在" % (key, data[key]))
+
+
+def test_skills_dir_is_not_gitignored():
+    """仓库根的 `skills/` 必须可入库——`.gitignore` 的 `/skills/` 只该忽略部署产物。
+
+    复核实测（2026-12-08）：补了 `skills/zcode-expert-system/SKILL.md` 后，
+    `.gitignore:18` 的 `/skills/` 把它一并忽略——`git status` 只显示 `?? skills/`
+    在 ignored 之外看不到，文件永远进不了版本库与 npm 包。
+    这类「加了文件却没检查是否被忽略」的问题只有机械核对能抓住。
+    """
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    target = root / "skills" / "zcode-expert-system" / "SKILL.md"
+    assert target.is_file(), "skills/zcode-expert-system/SKILL.md 不存在"
+    p = subprocess.run(["git", "check-ignore", "-q", "skills/zcode-expert-system/SKILL.md"],
+                       cwd=str(root), capture_output=True)
+    if p.returncode == 128:
+        pytest.skip("不是 git 仓库，跳过忽略规则检查")
+    assert p.returncode != 0, (
+        "skills/zcode-expert-system/SKILL.md 被 .gitignore 忽略——"
+        "它永远不会进版本库与 npm 包（检查 .gitignore 的 /skills/ 规则需加 !/skills/ 例外）")
+
+
+def test_license_declarations_are_consistent():
+    """LICENSE 与两份 README 的许可声明不得互相矛盾（2026-12-08）。
+
+    修前实测：`LICENSE` 的第三方声明说 agents/ 来自 **Apache License 2.0** 的上游，
+    而 `README.md` / `README_CN.md` 都说该上游是 **MIT** —— 同一事实三处矛盾。
+    上游实为作者自有项目（与本仓库同 MIT），已统一。
+
+    判据（保守）：全仓不得出现「同一上游被声称成两种不同许可」。这里用最小
+    可判定形式——`LICENSE` 若不含 Apache，README 也不得声称 Apache。
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    lic = (root / "LICENSE").read_text(encoding="utf-8")
+    for rel in ("README.md", "README_CN.md"):
+        txt = (root / rel).read_text(encoding="utf-8")
+        if "Apache" not in lic:
+            assert "Apache" not in txt, (
+                "%s 声称 Apache，但 LICENSE 未声明 Apache —— 两份声明互相矛盾" % rel)
+    # 三方许可文件必须齐备（Superpowers + OpenSpec）
+    assert (root / "vendor" / "skills" / "LICENSE").is_file(), \
+        "缺 vendor/skills/LICENSE（Superpowers 上游许可全文）"
+    assert (root / "vendor" / "skills" / "LICENSE-openspec").is_file(), \
+        "缺 vendor/skills/LICENSE-openspec（OpenSpec 上游许可全文）"

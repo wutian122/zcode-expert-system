@@ -1844,3 +1844,166 @@ def test_self_check_malformed_internal_no_indexerror():
     errors = wc.self_check(wf)
     assert any("畸形" in e for e in errors), (
         "self_check 未报告畸形 internal；errors=%s" % errors)
+
+
+# ===========================================================================
+# I. P0-C —— 工作流适用域**不得**由自述豁免（2026-12-08 复核发现）
+#
+# 修前实测（A/B，真实文件）：
+#   A 组 正常 medium 项目              → rc=1，13 条 FAIL
+#   B 组 账本加一行「工作流适配：否」  → rc=0，10 个阶段全部 SKIP
+#   C 组 --workflow-domain legal-compliance → rc=0，同样全 SKIP
+#
+# 病灶：`non_workflow` 的判据是**被检查者自己写的字**（账本文本）或调用方
+# 自报的参数。门禁把「是否适用」的决定权交给了被检查方——与设计文档已承认
+# 的「--scale 是调用方自报」同构，且路径更短（连参数都不用传）。
+#
+# 新契约：适用性只由**分类结果**（账本 Triage 的领域值）推导；参数降级为
+# 核对声明，与分类冲突即 FAIL；缺分类不豁免（交 S0.DOMAIN 判）。
+# ===========================================================================
+
+TRIAGE_WORKFLOW = (
+    "## Triage\n"
+    "| 项 | 值 |\n"
+    "|---|---|\n"
+    "| 领域（category） | backend-architecture |\n"
+    "| 专家（name/basis） | 软件架构师（semantic） |\n\n")
+
+
+def _ledger_with_triage(triage):
+    return (LEDGER_HEAD + triage + DISPATCHES +
+            "independence: L0\nTask 1: complete (abc123)\n")
+
+
+def _skips(rep):
+    return [i for i in rep.items if i["status"] == wc.SKIP]
+
+
+def _fails(rep):
+    return [i for i in rep.items if i["status"] == wc.FAIL]
+
+
+def test_workflow_domain_self_declaration_cannot_skip_gates(proj):
+    """账本写「工作流适配：否」不得触发全阶段 SKIP（修前的 P0 后门）。
+
+    修前实测：加这一行后 rc 从 1 变 0，十个阶段全部 SKIP——一行字换掉整套门禁。
+    """
+    build(proj, ledger=_ledger_with_triage(TRIAGE_WORKFLOW) + "工作流适配：否\n")
+    rep, _ = runp(proj)
+    assert rep.has_fail(), (
+        "「工作流适配：否」仍被当作豁免依据——P0-C 后门未堵；实际 SKIP=%d"
+        % len(_skips(rep)))
+
+
+def test_workflow_domain_arg_overrides_classification_is_fail(proj):
+    """--workflow-domain 与账本分类冲突 → FAIL（参数不得覆盖分类结果）。"""
+    build(proj, ledger=_ledger_with_triage(TRIAGE_WORKFLOW))
+    rep, _ = wc.run(change="demo", plan=PLAN_REL, scale="medium",
+                    root=str(proj), workflow_domain="legal-compliance")
+    hit = [i for i in rep.items if i["id"] == "S0.WORKFLOW_DOMAIN_MISMATCH"]
+    assert hit, "参数覆盖分类未被拦截；checks=%s" % [i["check"] for i in rep.items]
+    assert hit[0]["status"] == wc.FAIL, hit[0]
+    assert hit[0]["reason"] == "malformed:workflow_domain_mismatch", hit[0]
+
+
+def test_non_workflow_classification_still_skips(proj):
+    """真实非工作流域（分类 ∉ applies_to）仍须正常 SKIP（不得改成一律不放行）。"""
+    triage = TRIAGE_WORKFLOW.replace("backend-architecture", "legal-compliance")
+    build(proj, ledger=_ledger_with_triage(triage))
+    rep, _ = runp(proj)
+    dom_skips = [i for i in _skips(rep) if i["reason"] == "inapplicable:workflow_domain"]
+    assert len(dom_skips) == 9, (
+        "非工作流域应九阶段全 SKIP，实际 %d 条：%s"
+        % (len(dom_skips), [i["id"] for i in dom_skips]))
+    assert not rep.has_fail(), (
+        "非工作流域不该有 FAIL；实际：%s"
+        % [(i["id"], i["reason"]) for i in _fails(rep)])
+
+
+def test_missing_triage_classification_does_not_exempt(proj):
+    """缺 Triage 分类 → 不豁免（交给 S0.DOMAIN 判），不得默认全 SKIP。"""
+    build(proj, ledger=LEDGER_HEAD + DISPATCHES +
+          "independence: L0\nTask 1: complete (abc123)\n")
+    rep, _ = runp(proj)
+    dom_skips = [i for i in _skips(rep) if i["reason"] == "inapplicable:workflow_domain"]
+    assert not dom_skips, (
+        "缺分类时不得产出 workflow_domain SKIP（等于默认豁免）；实际 %d 条"
+        % len(dom_skips))
+    assert rep.has_fail(), "缺分类应由 S0.DOMAIN 判 FAIL"
+
+
+def test_workflow_domain_arg_consistent_is_not_mismatch(proj):
+    """参数与分类一致时不得误报 mismatch（合法用法不能被误伤）。"""
+    triage = TRIAGE_WORKFLOW.replace("backend-architecture", "legal-compliance")
+    build(proj, ledger=_ledger_with_triage(triage))
+    rep, _ = wc.run(change="demo", plan=PLAN_REL, scale="medium",
+                    root=str(proj), workflow_domain="legal-compliance")
+    assert not [i for i in rep.items if i["id"] == "S0.WORKFLOW_DOMAIN_MISMATCH"], \
+        "一致时误报了 mismatch"
+    assert not rep.has_fail(), (
+        "一致的非工作流域不该有 FAIL；实际：%s"
+        % [(i["id"], i["reason"]) for i in _fails(rep)])
+
+
+def test_triage_domain_value_parsing():
+    """_triage_domain_value 只读 Triage 段内的领域格，且不把空值当值。"""
+    assert wc._triage_domain_value(TRIAGE_WORKFLOW) == "backend-architecture"
+    assert wc._triage_domain_value("## Triage\n| 领域（category） |  |\n") is None
+    assert wc._triage_domain_value("## Other\n| 领域（category） | x |\n") is None
+    assert wc._triage_domain_value("") is None
+    assert wc._triage_domain_value(None) is None
+
+
+def test_unknown_domain_value_does_not_exempt(proj):
+    """账本写非法领域值（非 categories.json key）→ FAIL，且不得触发 SKIP。
+
+    修前同类风险：判据若只做 `value not in applies_to`，写一个不存在的 slug
+    就能拿到「非工作流域」豁免——垃圾值同样是自述豁免。
+    """
+    triage = TRIAGE_WORKFLOW.replace("backend-architecture", "no-such-domain-xyz")
+    build(proj, ledger=_ledger_with_triage(triage))
+    rep, _ = runp(proj)
+    bad = [i for i in rep.items if i["id"] == "S0.WORKFLOW_DOMAIN_UNKNOWN"]
+    assert bad, "非法领域值未被拦截；checks=%s" % [i["check"] for i in rep.items]
+    assert bad[0]["status"] == wc.FAIL, bad[0]
+    assert bad[0]["reason"] == "malformed:unknown_domain", bad[0]
+    assert not [i for i in _skips(rep)
+                if i["reason"] == "inapplicable:workflow_domain"], \
+        "非法领域值不得触发 workflow_domain SKIP（等于自述豁免）"
+
+
+def test_workflow_domain_arg_without_classification_is_unverifiable(proj):
+    """传了 --workflow-domain 但账本无分类 → FAIL（无法核验的声明不放行）。"""
+    build(proj, ledger=LEDGER_HEAD + DISPATCHES +
+          "independence: L0\nTask 1: complete (abc123)\n")
+    rep, _ = wc.run(change="demo", plan=PLAN_REL, scale="medium",
+                    root=str(proj), workflow_domain="legal-compliance")
+    hit = [i for i in rep.items if i["id"] == "S0.WORKFLOW_DOMAIN_MISMATCH"]
+    assert hit, "无分类时的参数声明未被拦截"
+    assert hit[0]["status"] == wc.FAIL, hit[0]
+    assert hit[0]["reason"] == "unverifiable:workflow_domain_unverified", hit[0]
+
+
+def test_workflow_domain_arg_alone_cannot_skip(proj):
+    """只有 --workflow-domain、账本无分类时，不得全阶段 SKIP。"""
+    build(proj, ledger=LEDGER_HEAD + DISPATCHES +
+          "independence: L0\nTask 1: complete (abc123)\n")
+    rep, _ = wc.run(change="demo", plan=PLAN_REL, scale="medium",
+                    root=str(proj), workflow_domain="legal-compliance")
+    assert not [i for i in rep.items
+                if i["reason"] == "inapplicable:workflow_domain"], \
+        "参数单独触发了全阶段 SKIP——P0-C 后门仍在"
+
+
+def test_resolve_category_key_accepts_real_world_forms():
+    """账本领域值接受 slug / 中文名 / 带注释 slug 三种真实写法。"""
+    entries = wc._category_entries()
+    assert entries, "categories.json 应可读"
+    key = "backend-architecture"
+    cn = entries[key]["name"]
+    assert wc._resolve_category_key(key) == key
+    assert wc._resolve_category_key(cn) == key
+    assert wc._resolve_category_key("%s（语义覆写）" % key) == key
+    assert wc._resolve_category_key("no-such-domain-xyz") is None
+    assert wc._resolve_category_key("") is None
+    assert wc._resolve_category_key(None) is None

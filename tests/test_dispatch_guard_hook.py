@@ -8,6 +8,7 @@ permissionDecision（audit §4.5）。方向①：白名单为主门，dispatch.
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -18,8 +19,11 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 GUARD = ROOT / "hooks" / "guard-dispatch.mjs"
 
+# 2026-12-08：改用 shutil.which 而不是 subprocess.run(["node","--version"])。
+# 修前在无 node 的机器上会抛 FileNotFoundError（**收集期** ERROR，整文件红），
+# 而不是按契约 skip——与 CLAUDE.md「用 shutil.which("node") 跳过」的写法不一致。
 pytestmark = pytest.mark.skipif(
-    subprocess.run(["node", "--version"], capture_output=True).returncode != 0,
+    shutil.which("node") is None,
     reason="node 不可用",
 )
 
@@ -1203,3 +1207,99 @@ def test_installed_domains_unrequirable_fails_closed(tmp_path, monkeypatch):
     assert p.returncode == 2 and decision == "deny", (
         p.returncode, decision, p.stdout.decode("utf-8", "replace"),
         p.stderr.decode("utf-8", "replace"))
+
+
+# ---------------------------------------------------------------------------
+# P1（2026-12-08）：白名单加载失败必须是「结构化 fail-closed + 有审计」
+#
+# 修前实测：`loadWhitelist()` 在 installed-domains.js 不可 require 时 `return null`，
+# main() 直接读 `whitelist.ok` 抛 TypeError → 顶层 .catch()：
+#   · shadow 下静默放行且**零审计**（违背 shadow 应记 would_deny）；
+#   · enforce 下虽 deny，但 reason 退化成「未预期异常」且**不写审计行**。
+# ---------------------------------------------------------------------------
+
+def _run_guard_without_installed_domains(tmp_path, mode):
+    """复制一份插件到临时目录并删掉 installed-domains.js，再跑守卫。"""
+    import shutil
+    plug = tmp_path / "plug"
+    plug.mkdir()
+    for name in ("config", "scripts", "hooks"):
+        shutil.copytree(ROOT / name, plug / name)
+    (plug / "scripts" / "installed-domains.js").unlink()
+    home = tmp_path / "home"
+    home.mkdir()
+    log = tmp_path / ("log-" + mode)
+    payload = json.dumps(tool("Agent", {"subagent_type": "幽灵专家"}, tmp_path)).encode()
+    p = subprocess.run(
+        ["node", str(plug / "hooks" / "guard-dispatch.mjs")],
+        input=payload, capture_output=True, cwd=str(tmp_path),
+        env={**os.environ, "ZES_GUARD_MODE": mode,
+             "ZES_GUARD_LOG_DIR": str(log),
+             "ZES_GUARD_KEY_FILE": str(home / "k"),
+             "HOME": str(home), "USERPROFILE": str(home)},
+        timeout=60)
+    rows = []
+    audit = log / "guard-audit.jsonl"
+    if audit.is_file():
+        rows = [json.loads(x) for x in
+                audit.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return p, rows
+
+
+def test_whitelist_unavailable_shadow_still_audits(tmp_path):
+    """installed-domains.js 不可加载时，shadow 必须记 would_deny（不得零审计）。"""
+    p, rows = _run_guard_without_installed_domains(tmp_path, "shadow")
+    assert p.returncode == 0, "shadow 不应真正拦截"
+    assert rows, "shadow 下白名单失败必须留审计行（修前为零审计）"
+    row = rows[-1]
+    assert row["decision"] == "shadow_would_deny", row
+    assert row["reason_code"] == "whitelist_installed_domains_unavailable", row
+
+
+def test_whitelist_unavailable_enforce_denies_with_specific_reason(tmp_path):
+    """enforce 下必须 deny，且 reason_code 精确（不得退化成 guard_exception）。"""
+    p, rows = _run_guard_without_installed_domains(tmp_path, "enforce")
+    assert p.returncode == 2, p.stdout
+    assert rows, "enforce 下必须写审计行（修前落在顶层 catch，无审计）"
+    row = rows[-1]
+    assert row["decision"] == "deny", row
+    assert row["reason_code"] == "whitelist_installed_domains_unavailable", row
+    assert "installed-domains.js" in p.stdout.decode("utf-8", "replace"), \
+        "拒绝原因应可读地指出缺哪个模块"
+
+
+# ---------------------------------------------------------------------------
+# P1（2026-12-08）：锚点与账本标记的 task 绑定
+# ---------------------------------------------------------------------------
+
+def test_ledger_task_mismatch_denies(tmp_path):
+    """账本标记的 task 与签名锚点的 task 不一致 → 拒绝降级。"""
+    plan_id = write_signed_anchor(tmp_path, "light")
+    marker = "<!-- plan_id: %s task: %s -->" % (plan_id, "0" * 32)
+    d = tmp_path / ".superpowers" / "sdd" / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "progress.md").write_text(
+        "# SDD ledger\n\n%s\n\n## Scale\n轻量\n" % marker, encoding="utf-8")
+    rc, decision, out = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 2 and decision == "deny", out
+
+
+def test_ledger_task_match_allows(tmp_path):
+    """账本 task 与锚点一致 → 放行（绑定不得误伤合法路径）。"""
+    import zcode_dev_workflow as wf
+    plan_id = write_signed_anchor(tmp_path, "light")
+    anchor = None
+    for p in (tmp_path / ".superpowers" / "sdd").glob("dispatch-*/dispatch.json"):
+        anchor = json.loads(p.read_text(encoding="utf-8"))
+    marker = "<!-- plan_id: %s task: %s -->" % (
+        plan_id, wf.anchor_task_hash(anchor["task"]))
+    d = tmp_path / ".superpowers" / "sdd" / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "progress.md").write_text(
+        "# SDD ledger\n\n%s\n\n## Scale\n轻量\n" % marker, encoding="utf-8")
+    rc, decision, out = run_guard(
+        tool("Task", {"subagent_type": "general-purpose"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 0 and decision is None, out
