@@ -488,6 +488,12 @@ def _router_meta_hit(text):
 # 高分）完整保留；主控仍必须做语义精判。
 SINGLE_KEYWORD_STRONG_TERMS = {
     "network-engineering": ("路由", "交换"),
+    # 2026-12-09：MCP 是 3 字符 ASCII 缩写，此前不受 weak_single 封顶
+    # （top_score<=1.0 只覆盖 2 字词），单命中一个 "mcp" 就给 0.75 置信度，
+    # 导致「重启后 MCP 全没、恢复配置」也被自信派给 MCP 构建器。
+    # 白名单 + 开发类语境（搭建/开发/构建…）才允许单独作强证据；
+    # 「配置/接入/恢复」不算——那通常属于运维而非 MCP 开发。
+    "agent-governance": ("mcp",),
     "security-compliance": ("渗透", "漏洞", "密钥", "凭据", "红队", "等保", "越权"),
     "legal-compliance": ("法律", "诉讼", "专利", "商标", "法务", "法规", "律所"),
     "finance-tax": ("财务", "会计", "发票", "报销", "税务", "纳税", "对账", "融资", "簿记"),
@@ -517,6 +523,12 @@ SINGLE_KEYWORD_STRONG_TERMS = {
     "business-support": ("酒店", "零售", "养殖"),
 }
 SINGLE_KEYWORD_CONTEXT = {
+    # MCP 单独作强证据的语境：**开发类**动词。刻意不含「配置/接入/恢复」——
+    # 那些语境里 MCP 只是被操作的对象，任务实质是运维/配置管理。
+    "agent-governance": (
+        "搭建", "开发", "构建", "实现", "编写", "创建", "自建",
+        "服务端", "server", "工具调用", "智能体", "agent",
+    ),
     "network-engineering": (
         "静态", "动态", "策略", "协议", "汇总", "重分发", "重分布", "选路",
         "掩码", "子网", "网关", "端口", "设备", "交换机", "路由器", "路由表",
@@ -683,6 +695,48 @@ def _single_keyword_strong(category, keyword, text):
                for c in SINGLE_KEYWORD_CONTEXT.get(category, ()))
 
 
+# 跨领域歧义的短 ASCII 缩写：单命中时不足以确定领域，必须走 weak_single。
+# 刻意**不用**「所有 ≤3 字符 ASCII」的规则——BGP/OSPF 这类网络专用缩写
+# 单独命中就是强证据（既有回归测试钉住 BGP=0.75 / OSPF=1.0），
+# 收窄为显式名单，避免误伤无歧义的专业术语。
+# mcp: 既是「MCP 开发」（agent-governance），也是「MCP 配置/接入/恢复」（运维）
+# sre/cli/db/api/ops: 跨前后端/运维/数据多域
+AMBIGUOUS_SHORT_ASCII = frozenset({"mcp", "sre", "cli", "db", "api", "ops"})
+
+# ---- MCP 语境分派（2026-12-09 老板裁定）-----------------------------------
+# 老板原话：「MCP 配置/接入/恢复这类任务，我们只路由到 DevOps 自动化师」。
+# MCP 只是被操作的技术对象，不决定领域：
+#   · 开发类语境（搭建/开发/构建…）→ agent-governance（MCP 构建器）
+#   · 配置/接入/恢复类语境        → devops-operations（DevOps 自动化师）
+# 无任何语境（裸 "MCP"）→ 走原路径，单缩写仍是弱证据，阻断澄清。
+MCP_DEV_CONTEXT = (
+    "搭建", "开发", "构建", "实现", "编写", "创建", "自建",
+    "服务端", "智能体", "工具调用",
+)
+MCP_OPS_CONTEXT = (
+    "配置", "接入", "恢复", "迁移", "部署", "安装", "重启",
+    "本地", "服务器", "环境", "stdio", "集成", "数据目录", "配置文件",
+)
+
+
+def _mcp_ops_reroute(text):
+    """MCP 的配置/接入/恢复类语境 → devops-operations。
+
+    返回 None 表示不触发（无 MCP 信号，或开发类语境优先，或没有运维语境）。
+    命中 `@modelcontextprotocol/*` 也算 MCP 信号——这是 MCP server 的标准
+    包名，: 其中的 "mcp" 不是独立词，_keyword_hits 不会命中。
+    """
+    t = (text or "").lower()
+    mcp_like = _keyword_hits("mcp", t) or "modelcontextprotocol" in t
+    if not mcp_like:
+        return None
+    if any(w in t for w in MCP_DEV_CONTEXT):
+        return None
+    if any(w in t for w in MCP_OPS_CONTEXT):
+        return "devops-operations"
+    return None
+
+
 def _domain_intent(text):
     return any(w in (text or "") for w in DOMAIN_INTENT_WORDS)
 
@@ -702,6 +756,15 @@ def _confidence_from_scores(top, second, evidence, tied):
     if tied or margin < 0.15:
         conf = min(conf, 0.45)
     return round(conf, 4), round(margin, 4), round(abs_score, 4)
+
+
+# token_overlap 兜底的最低绝对分。低于此值 → 视为无信号（默认域 + 0 置信）。
+# 依据：2026-12-09 实测 6 个真实任务，所有 token_overlap 噪声分都在
+# 0.007~0.111 区间（「文件系统服务」误落法务 0.111 为最高值；「文件」
+# 已加入 STOP_TOKENS 后该例降至 0.028）。阈值取 0.08 以保住
+# 「合同/风险」这类真实但走 token_overlap 的 0.083 命中；
+# 正常 exact_keyword 命中不经过这条分支，不受影响。
+TOKEN_OVERLAP_MIN_SCORE = 0.08
 
 
 def classify_task_with_evidence(task_description):
@@ -726,6 +789,25 @@ def classify_task_with_evidence(task_description):
     text = task_description.lower()
     domain_intent = _domain_intent(text)
     router_meta = _router_meta_task(text)
+
+    # MCP 配置/接入/恢复类任务 → devops-operations（老板裁定，2026-12-09）。
+    # 置信度 0.75：MCP 对象 + 运维语境两类证据，高于单弱词封顶 0.5，
+    # 允许直接派发 DevOps 自动化师，不阻断。
+    mcp_route = _mcp_ops_reroute(text)
+    if mcp_route:
+        return mcp_route, 0.75, [], {
+            "evidence": "mcp_ops_context",
+            "top_score": 1.5,
+            "second_score": 0.0,
+            "margin": 1.0,
+            "matched_keywords": ["mcp"],
+            "weak_single": False,
+            "single_strong": False,
+            "ambiguous_ascii_single": False,
+            "tied": False,
+            "intent": "explain" if domain_intent else "other",
+            "intent_downgraded": False,
+        }
 
     # 退化一：精确关键词命中，按关键词长度加权，取最高证据分类。
     # ASCII 关键词必须整词匹配：中文用子串包含是对的（中文无词边界），
@@ -759,16 +841,24 @@ def classify_task_with_evidence(task_description):
         tied = bool(alternatives)
         confidence, margin, abs_score = _confidence_from_scores(
             top_score, second_score, "exact_keyword", tied)
-        # 单弱词（只有一个 2 字关键词）不得冒充高置信。
+        # 单弱词（单个 2 字关键词，或单个 ≤3 字符 ASCII 缩写）不得冒充高置信。
         # 例外：白名单强词 + 域内语境共现（见 SINGLE_KEYWORD_STRONG_TERMS）。
         matched_kws = cat_keywords.get(winner, [])
         single_strong = (
             len(matched_kws) == 1
             and _single_keyword_strong(winner, matched_kws[0], text)
         )
+        # 2026-12-09（老板实测反馈）：单命中一个**跨领域歧义的短 ASCII 缩写**
+        # （mcp/sre/cli/db/api/ops）同样是弱证据，但它的 `_keyword_weight` 是
+        # 1.5（3 字符），旧判据 `top_score<=1.0` 放它过去 → 单一个 "MCP" 就给
+        # 0.75 置信度，「重启后 MCP 全没、恢复配置」被自信派给 MCP 构建器。
+        # 只收窄歧义名单：BGP/OSPF 等无歧义专业缩写行为不变（有回归测试钉住）。
+        single_kw = len(matched_kws) == 1
+        ambiguous_ascii_single = bool(
+            single_kw and matched_kws[0] in AMBIGUOUS_SHORT_ASCII)
         weak_single = (
-            not tied and top_score <= 1.0
-            and len(matched_kws) == 1 and not single_strong
+            not tied and single_kw and not single_strong
+            and (top_score <= 1.0 or ambiguous_ascii_single)
         )
         if weak_single:
             confidence = min(confidence, 0.5)
@@ -791,6 +881,7 @@ def classify_task_with_evidence(task_description):
             "matched_keywords": sorted(cat_keywords.get(winner, [])),
             "weak_single": weak_single,
             "single_strong": single_strong,
+            "ambiguous_ascii_single": ambiguous_ascii_single,
             "tied": tied,
             "intent": "explain" if domain_intent else "other",
             "intent_downgraded": meta_only,
@@ -810,6 +901,26 @@ def classify_task_with_evidence(task_description):
 
         if scored:
             top_score = max(s for s, _ in scored)
+            # 2026-12-09（老板实测反馈）：token_overlap 的绝对分极低时，
+            # 胜者只是「描述里恰好有同一个常用词」，不是领域证据。
+            # 实测噪声全 <0.12：「接入 filesystem 服务」→法务（描述里有"文件"）、
+            # 「设计一个推荐算法」→HR、「修复上传头像 bug」→法务。
+            # 低于阈值一律回落默认域 + 0 置信度（fail-closed，必须澄清），
+            # 而不是带着一个无关领域名进阻断流程。
+            if top_score < TOKEN_OVERLAP_MIN_SCORE:
+                return DEFAULT_CATEGORY, 0.0, [], {
+                    "evidence": "none",
+                    "top_score": round(top_score, 4),
+                    "second_score": 0.0,
+                    "margin": 0.0,
+                    "matched_keywords": [],
+                    "below_threshold": True,
+                    "weak_single": False,
+                    "single_strong": False,
+                    "tied": False,
+                    "intent": "explain" if domain_intent else "other",
+                    "intent_downgraded": False,
+                }
             declared_order = list(KEYWORD_MAP)
             winners = sorted(
                 (cat for s, cat in scored if s == top_score),
@@ -942,6 +1053,12 @@ STOP_TOKENS = {
     "需求", "相关", "进行", "一个", "如何", "怎么", "帮我", "需要", "以及",
     "作流",  # 「工作流」的 bigram 残片：高频泛化词，不应决定专家排序
     "我们", "你们", "可以", "这个", "那个", "什么",
+    # 「文件」「用户」跨域泛化：2026-12-09 实测
+    # 「文件」把「接入 filesystem 服务」拉进法务（描述有"制度文件"），
+    # 「用户」把「修复用户上传头像失败的 bug」拉进法务（描述有"用户协议"）。
+    "文件", "用户",
+    # 「工作流修复」的 bigram 残片：任何「修复 X」任务都会命中 engineering 描述。
+    "修复",
 }
 
 # 泛化动作词的降权系数：在分类退化打分中，命中泛化词只按 1/4 计分。
@@ -1602,6 +1719,24 @@ def zcode_expert_system(task_description, task_id=None, persist=True):
         # 第三层：语义精判 —— basis 告诉我们精判是否真的发生
         selected_expert, selection_basis = llm_verdict(
             task_description, top_candidates, return_basis=True)
+
+        # 老板裁定（2026-12-09）：MCP 配置/接入/恢复类任务只派 DevOps 自动化师。
+        # 粗筛按词元打分时 SRE 常因提示词里出现「恢复/可靠性」胜出，与老板
+        # 明确的专家要求不符。命中 mcp_ops_context 时钉住该专家（仍在
+        # devops-operations 域内），selection_basis 记录规则来源，主控可复核。
+        if (confidence_detail or {}).get("evidence") == "mcp_ops_context":
+            _pinned = next(
+                (e for e in top_candidates if e.get("name") == "DevOps 自动化师"),
+                None)
+            if _pinned is None:
+                _pinned = next(
+                    (e for e in candidates if e.get("name") == "DevOps 自动化师"),
+                    None)
+                if _pinned is not None:
+                    top_candidates = [_pinned] + top_candidates[:4]
+            if _pinned is not None:
+                selected_expert = _pinned
+                selection_basis = "rule:mcp_ops_context"
 
         # 给每个候选补上评分明细，供主控审核 Python 的选择是否可信
         _task_tokens_for_score = _tokenize(task_description)

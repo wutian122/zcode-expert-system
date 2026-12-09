@@ -112,6 +112,11 @@ def test_tie_break_uses_declared_order_across_corpus():
         if not scored:
             continue
         best = max(s for s, _ in scored)
+        # 2026-12-09：低于 TOKEN_OVERLAP_MIN_SCORE 的并列按「无信号」处理
+        # （默认域 + 0 置信，见 test_classifier_short_ascii_single.py）。
+        # 本用例只覆盖阈值以上的真实平局，阈值以下的期望值就是 DEFAULT。
+        if best < zes.TOKEN_OVERLAP_MIN_SCORE:
+            continue
         tied = [c for s, c in scored if s == best]
         if len(tied) < 2:
             continue

@@ -2155,8 +2155,8 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
         (domain.get("confidence_detail") or {}).get("weak_single"))
     readonly_low_conf = _domain_low_confidence(domain)
     weak_single_suffix = (
-        "（weak_single 单弱词：只命中单个 2 字关键词，置信度恒封顶 0.5，"
-        "阈值判据看不见这条弱证据）" if domain_weak_single else "")
+        "（weak_single 单弱词：只命中单个 2 字关键词或 ≤3 字符 ASCII 缩写，"
+        "置信度恒封顶 0.5，阈值判据看不见这条弱证据）" if domain_weak_single else "")
 
     if scale["scale"] == "readonly":
         plan["note"] = "只读任务：直接分析输出，不进入实施流程"
