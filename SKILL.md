@@ -19,7 +19,7 @@ version: "3.5.0"
 
 ---
 
-## 一、入口判定（任何任务都先走这四步）
+## 一、入口判定（任何任务都先走这五步）
 
 | # | 步骤 | 命令 / 动作 |
 |---|---|---|
@@ -102,7 +102,7 @@ r["top_candidates"][0]["score_detail"]
 | 规模 | 走哪些阶段 |
 |---|---|
 | 只读 | S0（双轴分诊）→ 派 analyst → 输出 → 结束 |
-| 轻量 | S0 必（双轴分诊）→ S1 简 → S3 简 → S4 必 → S5 必（TDD 不可跳）→ S6 简 → S7 必 → S2/S8 条（当前等价于必，见 workflow-fusion-design.md 第三节） |
+| 轻量 | S0 必（双轴分诊）→ S1 简 → S3 简 → S4 必 → S5 必（TDD 不可跳）→ S6 简 → S7 必 → S2 条（未传 `--change` 时 SKIP，传了则按必核验）/ S8 条（无变更目录一律 SKIP）——其余「条」按实测几乎等价于「必」，不能当可跳 |
 | 中/大任务 | 九阶段完整 |
 | Bug | 先走 Bug 专项（根因→双确认→TDD），S1/S2/S3/S8 视影响范围 |
 
@@ -165,7 +165,7 @@ Agent(
 
 **专家名称可见性**：每次派发前，主控先在会话中显示一行
 `正在调用专家：<专家中文名>`；`Agent` / `Task` 的 `description` 使用
-`专家：<专家中文名>`。三平台统一使用中文裸名/限定名的 `subagent_type`，
+`专家：<专家中文名>`。仅适配 ZCode，统一使用中文裸名/限定名的 `subagent_type`，
 但可见标题必须显示专家名，不得只显示 Agent 或 general-purpose。
 
 ### Reviewer 独立性（三重保证）
@@ -218,7 +218,7 @@ Agent(
 
 ---
 
-## 七、冲突消解（关键 10 条，`workflow.json` → `conflict_rulings`）
+## 七、冲突消解（关键 12 条，`workflow.json` → `conflict_rulings`）
 
 | # | 裁决 |
 |---|---|
@@ -232,6 +232,8 @@ Agent(
 | W8 | PARKED 默认**禁归档**；「接受不修」必须迁出到新 change |
 | W9 | Agent 派发无 model 参数，用**专家粒度 + 任务颗粒度**控成本；「升档」= 换更专专家 |
 | W10 | 两轴强制串行：所有任务（含只读与机械任务）先规模后域，域路由不得跳过；豁免仅两级——闲聊/问候、老板明示且记 Ruling |
+| W11 | 工作流适用域：九阶段只对 `workflow_domains.applies_to` 的 6 个领域生效；其余领域不走九阶段、不产账本锚点、不强制审查独立性，仅保留域路由、语义精判与低置信阻断 |
+| W12 | 未安装领域处置：任务真实领域未安装时（`domain_not_installed=true`），不得用已安装领域的低置信兜底候选硬派；须建议安装对应领域或澄清。注册表缺失视为全量安装 |
 
 ---
 
@@ -247,7 +249,7 @@ python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/wo
 
 > **纯 Markdown 检查表一定会被跳过，所以必须机械可验。**
 
-### 守卫能力边界（v3.2.8，别把门槛当边界）
+### 守卫能力边界（v3.5.0，别把门槛当边界）
 
 - **是**：拦截「非注册专家名」的 `Agent`/`Task`/`Workflow` 派发；enforce 下空/坏 stdin 与
   审计不可用一律 fail-closed；`general-purpose` 需签名锚点 + 账本 `plan_id` 双链才降级。
@@ -386,7 +388,7 @@ out = build_dispatch_for_expert("后端架构师", "实现用户登录接口")
 - 若某专家名不在会话子代理清单 → 回退为「读取该专家提示词后代入人格执行」
 - **各领域总经理同样可派发**，用 **slug** `manager-<分类>`（如 `manager-backend-architecture`），
   用于本领域多专家协同的复杂任务。**总经理用 slug、专家用中文显示名**——
-  各平台安装链写入总经理部署文件的 `name:` 是 slug，写中文名会找不到代理。
+  ZCode 安装链写入总经理部署文件的 `name:` 是 slug，写中文名会找不到代理。
 
 ---
 
