@@ -99,6 +99,65 @@ def load_workflow():
         return json.load(f)
 
 
+_CATEGORY_KEYS_CACHE = {}
+
+
+def _category_entries():
+    """`config/categories.json` 的顶层对象；读不出返回 None。
+
+    返回 None 是「查不了」，与「合法但为空」（空 dict）区分——调用方对两者
+    都按 fail-closed 处理，但审计理由码不同（unverifiable vs malformed）。
+    结果进程内缓存：run() 每次核对都会用到，重复读盘无意义。
+    """
+    if "entries" in _CATEGORY_KEYS_CACHE:
+        return _CATEGORY_KEYS_CACHE["entries"]
+    entries = None
+    try:
+        with io.open(CATEGORIES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            entries = data
+    except (OSError, ValueError):
+        entries = None
+    _CATEGORY_KEYS_CACHE["entries"] = entries
+    return entries
+
+
+def _resolve_category_key(value):
+    """把账本里的领域值解析成 category key；无法解析返回 None。
+
+    接受三种写法（真实账本三种都出现过）：
+      1. 精确 slug：`backend-architecture`
+      2. 中文显示名：`后端与架构`（categories.json 的 name 字段）
+      3. 带注释的 slug：`backend-architecture（语义覆写）`——取单元格内的 slug
+
+    垃圾值（`no-such-domain-xyz`）解析不出 → 返回 None，调用方按
+    malformed:unknown_domain 判 FAIL 且**不豁免**。
+    """
+    if not value:
+        return None
+    entries = _category_entries()
+    if entries is None:
+        return None
+    text = str(value).strip()
+    if text in entries:
+        return text
+    for key, entry in entries.items():
+        if isinstance(entry, dict) and str(entry.get("name") or "").strip() == text:
+            return key
+    tokens = re.findall(r"[a-z][a-z0-9-]*", text)
+    for tok in sorted(tokens, key=len, reverse=True):
+        if tok in entries:
+            return tok
+    return None
+
+
+def _category_keys():
+    """合法 category key 集合；读不出返回 None（供 main() 的参数校验用）。"""
+    entries = _category_entries()
+    return None if entries is None else set(entries.keys())
+
+
 class Report(object):
     def __init__(self):
         self.items = []
@@ -705,6 +764,33 @@ def _triage_has_domain_rows(ltext):
         elif "专家" in first:
             expert_val = val
     return bool(domain_val) and bool(expert_val)
+
+
+def _triage_domain_value(ltext):
+    """从账本 `## Triage` 段取「领域（category）」的值；无则返回 None。
+
+    与 `_triage_has_domain_rows` 同源解析（同一表格、同一段内限定），但只
+    取领域这一格的值。两者故意分开：`_triage_has_domain_rows` 用于 S0.DOMAIN
+    判「两行是否齐备」，本函数用于工作流适用域判定——前者要求两行都非空，
+    后者只需要类别一格。
+
+    返回 None 表示「没写 / 读不出 / 行格式不符」，与「写了空值」同形；
+    调用方据此走 fail-closed（不豁免），不得把缺失当默认值。
+    """
+    body = section_body(ltext or "", "Triage")
+    if not body:
+        return None
+    val = None
+    for line in body.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        if "领域" in cells[0]:
+            val = cells[1]
+    return val or None
 
 
 def check_S0(ctx, rep, wf):
@@ -3197,22 +3283,82 @@ def run(change=None, plan=None, scale=None, root=None, expect_archive=False,
     stage_ids = [s["id"] for s in wf["stages"]]
     checkers = [(_BY_ID[sid], sid) for sid in stage_ids if sid in _BY_ID]
 
-    # T-4.5：工作流适用域判定——非工作域全阶段 SKIP（九阶段不适用）。
-    # 传入 --workflow-domain 时按该 slug 判；不传时从账本读「工作流适配：否」。
+    # T-4.5（P0-C 修复）：工作流适用域判定——**只能由分类结果推导**。
+    #
+    # 修前的破坏（实测 A/B）：账本里写一行「工作流适配：否」即可让九个阶段
+    # 全部 SKIP，rc 从 1 变 0；`--workflow-domain <非6域>` 亦同。判据是
+    # **被检查者自己写的字**，等于把门禁的开关交给了被锁的人——与设计文档
+    # 十一节已承认的「--scale 是调用方自报」同构，且路径更短（连参数都不用）。
+    #
+    # 新契约（四条）：
+    #   ① 适用性只来自分类结果：账本 `## Triage` 的「领域（category）」值，
+    #      且该值必须**是 categories.json 的合法 key** 才参与推导——垃圾值
+    #      不得成为豁免依据（否则写个不存在的 slug 就能跳过门禁）。
+    #   ② `--workflow-domain` **永不参与判定**，只做核对：与账本分类不一致
+    #      判 FAIL；账本没有可核对的分类时也判 FAIL（无法核验的声明不放行）。
+    #   ③ 缺 Triage 段/领域行时**不 SKIP**：交给 S0.DOMAIN 按规模判定
+    #      （非 readonly 缺域路由行本就是 FAIL），不做默认豁免。
+    #   ④ categories.json 读不出 → 无法验证分类值 → 不豁免（fail-closed）。
     _applies_to = set((wf.get("workflow_domains") or {}).get("applies_to") or [])
-    non_workflow = False
-    if workflow_domain is not None:
-        non_workflow = workflow_domain not in _applies_to
-    elif ctx.get("ledger"):
-        # 显式三态：read 返回 None（读不出）与空串（真空）不混同（P8 护栏）。
+    ledger_domain = None
+    if ctx.get("ledger"):
         _ltext = read(ctx["ledger"])
-        non_workflow = _ltext is not None and "工作流适配：否" in _ltext
+        # 显式三态：读不出（None）与真空（""）不混同（P8 护栏）——
+        # 读不出不豁免；读得出才取分类值。
+        if _ltext is not None:
+            ledger_domain = _triage_domain_value(_ltext)
+
+    # ① 分类值必须可解析为合法 category key；否则既不能豁免、也不能静默放行。
+    #    接受 slug / 中文名 / 带注释的 slug（见 _resolve_category_key）。
+    _cat_entries = _category_entries()
+    if ledger_domain is not None:
+        _resolved = _resolve_category_key(ledger_domain)
+        if _cat_entries is None:
+            rep.add(gate_label(wf, "S0"), "工作流适用域分类可核验", FAIL,
+                    "[unverifiable:categories_unreadable] 读不出 config/categories.json，"
+                    "无法验证账本 Triage 的领域值 %r——按 fail-closed 不承认该分类"
+                    % ledger_domain,
+                    id="S0.WORKFLOW_DOMAIN_UNKNOWN",
+                    reason="unverifiable:categories_unreadable")
+            ledger_domain = None
+        elif _resolved is None:
+            rep.add(gate_label(wf, "S0"), "工作流适用域分类可核验", FAIL,
+                    "[malformed:unknown_domain] 账本 Triage 的领域值 %r 无法解析为"
+                    " categories.json 的合法 key/中文名——不能据此判定工作流适用性"
+                    % ledger_domain,
+                    id="S0.WORKFLOW_DOMAIN_UNKNOWN",
+                    reason="malformed:unknown_domain")
+            ledger_domain = None
+        else:
+            ledger_domain = _resolved
+
+    # ② 调用方声明只做核对，不参与判定：任何无法核对/不一致都 FAIL。
+    if workflow_domain is not None:
+        if ledger_domain is None:
+            rep.add(gate_label(wf, "S0"), "工作流适用域声明可核对", FAIL,
+                    "[unverifiable:workflow_domain_unverified] 传入了 "
+                    "--workflow-domain=%r，但账本没有可核对的 Triage 分类结果——"
+                    "适用性只由分类结果推导，本参数不能替代分类，也无法被核验"
+                    % workflow_domain,
+                    id="S0.WORKFLOW_DOMAIN_MISMATCH",
+                    reason="unverifiable:workflow_domain_unverified")
+        elif workflow_domain != ledger_domain:
+            rep.add(gate_label(wf, "S0"), "工作流适用域声明一致", FAIL,
+                    "[malformed:workflow_domain_mismatch] --workflow-domain=%r 与账本"
+                    " Triage 分类 %r 不一致——适用性以分类结果为准，参数不得覆盖它；"
+                    "若分类确已改判，请先更新账本 Triage 段并记 Ruling"
+                    % (workflow_domain, ledger_domain),
+                    id="S0.WORKFLOW_DOMAIN_MISMATCH",
+                    reason="malformed:workflow_domain_mismatch")
+
+    # ③/④ 唯一判据：账本分类结果（无分类 = 不豁免）。
+    non_workflow = bool(ledger_domain) and ledger_domain not in _applies_to
 
     for fn, sid in checkers:
         if non_workflow:
             rep.add(gate_label(wf, sid), "阶段已裁剪（非工作流域）", SKIP,
-                    "[inapplicable:workflow_domain] %s ∉ workflow_domains.applies_to"
-                    % (workflow_domain or "账本:工作流适配=否"),
+                    "[inapplicable:workflow_domain] 分类 %r ∉ workflow_domains.applies_to"
+                    "（来源：账本 Triage）" % ledger_domain,
                     id="%s.WORKFLOW_DOMAIN" % sid,
                     reason="inapplicable:workflow_domain")
             continue
@@ -3399,7 +3545,9 @@ def main(argv=None):
                     help="把核对结果落盘为独立证据片段"
                          "（evidence/verify-<ts>.json），不改账本")
     ap.add_argument("--workflow-domain", metavar="<slug>",
-                    help="工作流适用域判定：传入 category slug；非 6 域则全 SKIP")
+                    help="核对工作流适用域分类：与账本 Triage 的领域值比对；"
+                         "不一致判 FAIL。适用性本身只由分类结果推导，"
+                         "本参数不能单独触发豁免（P0-C）")
     args = ap.parse_args(argv)
 
     # 非法 --scale 走参数错误（rc=2），与「内容不合格」（rc=1）区分开。

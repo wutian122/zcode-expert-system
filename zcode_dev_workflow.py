@@ -36,6 +36,9 @@ import sys
 from datetime import datetime, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# scripts/ 子目录：installed_domains 等辅助模块在此（2026-12-08：修前未加入
+# sys.path，导致 _load_installed_domains 永远 ImportError 并静默兜底为全集）。
+SCRIPTS_DIR = os.path.join(BASE_DIR, "scripts")
 WORKFLOW_PATH = os.path.join(BASE_DIR, "config", "workflow.json")
 
 # ---------------------------------------------------------------------------
@@ -411,14 +414,14 @@ WRITE_SIGNALS = (
     # NEW_BUILD_VERBS（能力词守卫）登记，唯本主表缺失——「搭建一个博客系统」
     # 「建设一个数据中台」被判只读，合规跳过 S1-S8 全部门禁。与 I-04「变更」
     # 同族：语境表/守卫表登记了动词、主表缺席（表间一致性校验已固化于
-    # test_p4_consistency.py，再缺主表必红）。刻意**不进 HARD_WRITE**：
-    # 「帮我看看这个搭建方案合理吗」是评审请求，HARD_WRITE 会短路
+    # test_p4_consistency.py，再缺主表必红）。刻意**不进强动作表 STRONG_WRITE_ACTIONS**：
+    # 「帮我看看这个搭建方案合理吗」是评审请求，强动作表会短路
     # readonly_hits 让它误落实施流程（守护反例已固化）。
     "搭建", "建设",
     # 「处理一下/处理下」只收**复合执行形态**（祈使句缓和词）。裸「处理」
     # 刻意不加：实测「怎么处理这个报错」（询问）会失守；「异常处理」
     # （名词语境）同。应急/事件响应是明确的执行任务（处置+复盘+整改），
-    # 同样刻意不进 HARD_WRITE（「应急响应预案帮我评估一下」须保持只读）。
+    # 同样刻意不进强动作表（「应急响应预案帮我评估一下」须保持只读）。
     "处理一下", "处理下", "应急响应", "事件响应",
     # I-2 处置复合形态（遗留-② 最小解）：与「处理一下/处理下」同族。
     # 裸「处置」实测误伤面大（「危废处置资质有哪些」名词语境、「怎么处置
@@ -428,7 +431,7 @@ WRITE_SIGNALS = (
     # A1（v3.2.8，D1=(a)）中文改动动词补缺：删掉/清空/格式化/注释掉/打开/关闭/
     # 重启/新增/做一个/改掉/去掉 此前或只在 NEW_BUILD_VERBS 登记、或完全缺席，
     # 「删掉旧的日志清理脚本」「重启订单服务」被判只读，合规跳过 S1-S8 全部门禁。
-    # 刻意**不进 HARD_WRITE**：「怎么打开这个配置」是询问，由只读语境与疑问
+    # 刻意**不进强动作表 STRONG_WRITE_ACTIONS**：「怎么打开这个配置」是询问，由只读语境与疑问
     # 语境（_is_question_only）兜住；「新增/做一个/做个」与 NEW_BUILD_VERBS
     # 对齐（表间一致性由 test_p4_consistency.py 盯住）。
     "删掉", "干掉", "移除掉", "去掉", "清掉", "清空", "格式化", "注释掉",
@@ -439,7 +442,7 @@ WRITE_SIGNALS = (
     # 「分析日志，然后发布到生产」「请分析这个方案，落地到生产」两拍句
     # 因第二拍无词表信号仍判只读（跳过 S1-S8 全部门禁）。
     # 「上线 / 启用」原已在表内，此处一并纳入回归锚（不得移除）。
-    # 同样**不进 HARD_WRITE**：名词化问句（「发布方案是什么」「上线流程
+    # 同样**不进强动作表**：名词化问句（「发布方案是什么」「上线流程
     # 有哪些」）靠后缀剥离仍判只读。
     "发布", "落地", "采用", "关掉",
 )
@@ -447,7 +450,7 @@ WRITE_SIGNALS = (
 # 英文写动作动词（A1）：此前 WRITE_SIGNALS 零英文动词，英文写任务全落只读。
 # 必须经 _word_hit **整词**匹配——裸子串会让 add 命中 address、fix 命中
 # prefix/fixture，把评审请求判成实施任务。刻意**只进写信号表、不进
-# HARD_WRITE**：HARD_WRITE 是中文硬写动词（会短路只读语境），英文词进去会
+# 强动作表**：强动作表只收中文硬写动词（会短路只读语境），英文词进去会
 # 让「看看 update 日志有什么风险」这类评审请求误落实施流程。
 # 多词动词（set up / tear down）不入表：未命中任何信号的新兜底是 light
 # （可升级不可降级），比硬塞一个会误伤的 `set` 更安全。
@@ -490,6 +493,10 @@ READONLY_CONTEXT = (
     "分析", "解释", "说明", "讲解", "评估", "审查", "评审", "看看", "看一下", "看下",
     "合理吗", "有没有问题", "有什么风险", "怎么理解", "是什么", "为什么",
     "对比", "比较", "调研", "排查一下原因", "诊断", "审计",
+    # 2026-12-08 补：实测「帮我审阅这份合同的风险点」「梳理一下现有接口的调用关系」
+    # 「这份需求文档写得怎么样」全部落到 light——它们都是纯理解型请求，但不含
+    # 上表任何词。以下四个词只作只读语境，不进强动作表（HARD_WRITE 早已不收它们）。
+    "审阅", "梳理", "怎么样", "写得",
 )
 
 # 解释/科普意图：这些任务在「讲一个概念」，不是「修一个故障」。
@@ -701,7 +708,7 @@ CLAUSE_SPLIT_RE = re.compile(r"[，。；、,.;\n：:—－（）()|]")
 # 分句校验里**不单独构成第二拍证据**的词：
 #   · 设计/规划/起草/制定/方案设计 —— 中文里同时是名词，与只读语境同句时
 #     既有契约按名词/定语用法处理（见 :757 对 `分析…并设计提高准确率` 的
-#     说明，`设计` 刻意不在 HARD_WRITE）；
+#     说明，`设计` 刻意不在强动作表）；
 #   · 「并」——同形连词。WRITE_SIGNALS 收它只为「拆并」类重构表述，
 #     出现在「并设计…」里是连词而非动作，不能凭一个「并」否决只读。
 CLAUSE_SOFT_VERBS = ("设计", "规划", "起草", "制定", "方案设计", "并")
@@ -780,11 +787,24 @@ def _is_nominal_occurrence(text, start, verb):
     两侧都要看：
       右侧后缀：`部署方式`/`删除流程` —— 动词做定语修饰后缀名词；
       左侧指示：`这个设计`/`这种部署` —— 动词被指示词指称为对象。
+
+    **2026-12-08 对抗验证修正**：修前只看「动词后是否紧跟后缀词」，于是
+    `审阅完就删除文档` 里的「删除文档」被当成名词化豁免——因为 `文档` 在
+    后缀表里。但这是**动宾结构**（删除的对象是文档），不是「删除文档的方式」。
+    判据补一条：动词后若先出现**完成态/体标记**（完/了/掉/好/成/过/起来/
+    下去），说明它已作谓语，不是定语 → 不算名词化。
     """
     tail = text[start + len(verb):]
+    # 完成态标记紧跟动词 → 已作谓语（`删除完文档`/`删除了文档`），非定语
+    if any(tail.startswith(m) for m in _ASPECT_MARKERS):
+        return False
+    # 左侧是衔接词/副词（就/然后/再/先/并/立刻/马上…）→ 该动词是谓语，
+    # 后缀词只是它的**宾语**，不是被修饰的中心词（`审阅完就删除文档`）。
+    head = text[:start]
+    if any(head.endswith(w) for w in _PREDICATE_LEADS):
+        return False
     if any(tail.startswith(suf) for suf in QUESTION_NOMINAL_SUFFIXES):
         return True
-    head = text[:start]
     for pre in WRITE_NOMINAL_PREFIXES:
         if not head.endswith(pre):
             continue
@@ -796,6 +816,16 @@ def _is_nominal_occurrence(text, start, verb):
             continue
         return True
     return False
+
+
+# 完成态/体标记（2026-12-08）：紧跟在动词后时，该动词已作谓语而非定语。
+_ASPECT_MARKERS = ("完", "了", "掉", "好", "成", "过", "着", "起来", "下去", "一下")
+
+# 谓语前导词（2026-12-08）：紧邻动词左侧出现时，该动词是谓语而非定语。
+# `审阅完就删除文档` 的「就」、`分析后然后生成方案` 的「然后」都属此类——
+# 后缀词（文档/方案）在这里是**宾语**，不是被修饰的中心词。
+_PREDICATE_LEADS = ("就", "然后", "再", "先", "并", "接着", "随后", "立刻",
+                    "马上", "立即", "之后", "后", "才", "便", "即")
 
 
 def _question_write_hits(text):
@@ -814,6 +844,185 @@ def _question_write_hits(text):
                 hits.append(h)
                 break
     return hits
+
+
+# 只读短路的「强写动作」表（P0-A 修复，2026-12-08）。
+#
+# 修前的破坏（实测）：只读语境分支只检查 12 个 HARD_WRITE 动词，而判写主表
+# WRITE_SIGNALS 有 60+ 词。`构建/搭建/训练/生成/导出/封装` 全在主表、全不在
+# 短路表，于是「搭建诊断平台」「构建代码审查系统」这类**明确写任务**被判
+# readonly——而 readonly 会跳过 S1-S8 全部门禁（fail-open）。
+#
+# 为什么不能简单用 `write_hits` 或把词全塞进 HARD_WRITE：
+#   · WRITE_SIGNALS 含「设计/规划/制定」——`分析并设计提高准确率` 是评审请求，
+#     测试明文锁定必须保持 readonly（tests/test_review_round5_fixes.py）；
+#   · 单字「改/加/写」在否定句（`不要修改任何文件`）里不是执行。
+# 因此本表只收**实施类**动词，且判定时逐处剥离名词化对象与否定语境
+# （`搭建方案` 不算、`搭建平台` 算；`不要删除` 不算、`删除流程` 不算）。
+STRONG_WRITE_ACTIONS = frozenset(
+    # 原 HARD_WRITE（解释位置判定也改用它之后，口径只此一处）
+    {"实现", "开发", "重构", "创建", "新建", "删除", "修复", "迁移",
+     "升级", "替换", "接入", "配置"}
+    | {
+        # P0-A 实测误判的实施类动词
+        "构建", "搭建", "建设", "训练", "生成", "导出", "封装",
+        "批量处理", "清洗", "补齐", "补全", "重写", "部署", "上线",
+        "新增", "优化", "跑一次", "跑一下", "做一个", "做个",
+        # 常见执行动词：与只读语境同句时同样是真实动作
+        "删掉", "清空", "重启", "启动", "停用", "启用",
+        # 单字动词不收——它们只在「量词/一下」形态（写一个/改一下/加个）
+        # 才算动作，见 STRONG_QUANTIFIED_ACTION_RE；裸「怎么改 X」保持只读。
+        #
+        # 2026-12-08 补：主表有、强动作表漏的实施类词（实测「写得不好的地方
+        # 改掉」被判只读——`改掉` 在主表却不在强动作表，只读短路识别不到）。
+        # 只收**明确实施**、名词化频率低的；`设计/规划/制定/起草/方案设计`
+        # 与单字/连词（并/写/加/改/拆/抽/挪）刻意保留在外（前者靠量词通道，
+        # 后者名词化太频繁）。
+        "修一下", "修下", "修掉", "改一下", "改下", "改成", "改掉",
+        "移除", "移除掉", "去掉", "清掉", "拆掉", "拆", "拆分", "合并",
+        "合并进", "抽取", "换到", "换成", "换掉", "替换成", "搬到", "挪走",
+        "补上", "填上", "加上", "对齐", "统一", "打通", "联通", "覆盖",
+        "覆盖掉", "注释掉", "格式化", "重命名", "改名",
+        "上架", "下架", "停机", "回滚", "发布", "落地", "采用",
+        "导入", "导出", "编译", "运行", "执行", "微调", "调整", "处理一下",
+        "处理下", "处置一下", "处置下",
+        # 「事件响应/应急响应」刻意**不收**：它们是名词短语（「应急响应预案」），
+        # 加入强动作表会让「应急响应预案帮我评估一下」误落 light（既有只读契约）。
+        "打开", "关闭", "开启", "关掉",
+    }
+)
+
+# 否定词：紧邻写动词（前 6 字内）出现时，该处不是执行动作。
+# 只收多字、无歧义的否定词——裸「别/勿」会命中「特别/区别/类别」。
+NEGATION_WORDS = ("不要", "禁止", "无需", "不必", "不得", "不准", "请勿", "勿要")
+
+# 量词/祈使形态的实施动作（P0-A）：`设计一个/一套 X`、`做一套 X`、
+# `写一个 X`、`改一下 X`、`加个 X` 是动作；`这个设计`、`分析并设计提高
+# 准确率`、`怎么改这个配置` 没有这些形态，保持既有的名词化豁免契约。
+STRONG_QUANTIFIED_ACTION_RE = re.compile(
+    r"(设计|规划|制定|起草|做|写|改|加)\s*"
+    r"(?:一个|一套|一种|一款|一份|一项|一下|个|套|下)")
+
+
+def _is_negated_occurrence(text, start, verb):
+    """该处写动词是否处于否定语境（`不要修改`/`禁止删除`）。"""
+    head = text[max(0, start - 6):start]
+    return any(n in head for n in NEGATION_WORDS)
+
+
+def _strong_write_hits(text):
+    """只读短路的强写动作命中：逐处剥离名词化与否定语境（P0-A）。
+
+    与 `_question_write_hits` 的区别只在词表：这里只认 STRONG_WRITE_ACTIONS，
+    避免「设计/规划/制定」这类名词化高频词把评审请求误落实施流程。
+
+    另加一条**量词形态**通道：`设计一个 X` / `做一套 X` 是动作，而
+    `帮我看看这个设计`、`分析并设计提高准确率` 是名词/定语——量词是区分
+    两者的最小证据。该通道只认动词+量词紧邻的形态，不放宽单字词表。
+
+    **2026-12-08 对抗验证修正**：量词通道此前不看宾语——`做一下分析`、
+    `写一下评审意见` 被判动作（旧版 readonly）。现在宾语含只读词时不计数。
+    """
+    hits = []
+    for h in _write_hits(text):
+        if h not in STRONG_WRITE_ACTIONS:
+            continue
+        for pos in _iter_write_occurrences(text, h):
+            if _is_nominal_occurrence(text, pos, h):
+                continue
+            if _is_negated_occurrence(text, pos, h):
+                continue
+            if _is_attributive_occurrence(text, pos, h):
+                continue
+            hits.append(h)
+            break
+    # 量词形态：`设计/规划/…/做/写/改/加 + 一个/一套/…`
+    for m in STRONG_QUANTIFIED_ACTION_RE.finditer(text):
+        verb = m.group(1)
+        if _is_negated_occurrence(text, m.start(1), verb):
+            continue
+        # 对抗验证修正：宾语是只读对象（分析/评估/审查/评审/审计/对比…）时
+        # 不算实施动作——`做一下分析`、`写一下评审意见` 是评审请求。
+        object_part = text[m.end():]
+        # 「做一套评估体系」是实施（宾语的中心词是「体系」），「做一下分析」
+        # 才是评审——只读词后面若紧跟的是实施对象名词，仍算动作。
+        if (any(object_part.startswith(w) for w in _READONLY_OBJECT_HEADS)
+                and not any(w + tail in object_part
+                            for w in _READONLY_OBJECT_HEADS
+                            for tail in _BUILD_OBJECT_TAILS)):
+            continue
+        if verb not in hits:
+            hits.append(verb)
+        break
+    return hits
+
+
+# 只读宾语头（2026-12-08）：量词通道后接这些词时，是「对某物做分析」的评审
+# 请求，不是实施动作。
+_READONLY_OBJECT_HEADS = (
+    "分析", "评估", "审查", "评审", "审计", "对比", "比较", "梳理",
+    "审阅", "总结", "报告", "说明", "调研", "诊断",
+)
+
+# 实施对象中心词：只读词 + 这些词 = 要构建的东西（评估体系、分析系统）。
+_BUILD_OBJECT_TAILS = (
+    "体系", "系统", "平台", "模块", "服务", "工具", "引擎", "管线", "管道",
+    "框架", "组件", "接口", "脚本", "程序", "应用", "产品", "功能",
+)
+
+
+def _is_attributive_occurrence(text, start, verb):
+    """该处动词是否作**定语**修饰紧随其后的名词（`部署架构`/`执行计划`）。
+
+    对抗验证实测的回归：强动作表扩充后，`部署架构是什么` 里的「部署」被
+    当作动作，叠加 LARGE_SIGNALS 的「架构」直接判 large——纯信息问句升级到
+    跑满九阶段。`执行计划`、`启动参数`、`优化建议`、`统一身份认证` 同族。
+
+    判据：动词后紧跟 `_ATTRIBUTIVE_TAILS` 之一，且其后不是完成态标记
+    （`部署完` 是谓语，`部署架构` 是定语）。
+    """
+    tail = text[start + len(verb):]
+    # 2026-12-08 复核补：单字写动词紧接疑问焦点（`执行计划怎么写` 的「写」在句尾、
+    # 后面是「怎么」）是提问，不是动作。裸单字 + 疑问标记 = 疑问焦点用法。
+    if len(verb) == 1 and (not tail or any(tail.startswith(m) for m in QUESTION_MARKERS)):
+        return True
+    # `回滚的风险`：动词 + 的 + 名词 = 定语（中间的「的」要跳过）
+    if tail.startswith("的"):
+        tail = tail[1:]
+    for t in _ATTRIBUTIVE_TAILS:
+        if not tail.startswith(t):
+            continue
+        rest = tail[len(t):]
+        # 2026-12-08 复核补：中心词后若紧跟**另一个中心词**（`身份认证`、
+        # `参数配置`），那是复合名词的一部分，不是「动词仍是谓语」的证据。
+        # 修前 `统一身份认证是什么` 因「身份」后面还有「认证」被判谓语，
+        # 从 HEAD 的 readonly 退化成 medium（我引入的回归）。
+        while True:
+            _nxt = next((x for x in _ATTRIBUTIVE_TAILS if rest.startswith(x)), None)
+            if _nxt is None:
+                break
+            rest = rest[len(_nxt):]
+        # 中心词之后必须是句子的**终点或疑问焦点**，才算「动词+中心词」
+        # 构成的完整名词短语：`部署架构是什么`、`执行计划有什么问题`。
+        # 若中心词后面还跟着别的词（`优化日志分析流程` 里 `日志` 之后还有
+        # `分析流程`），说明它只是多层定语的一层，动词仍是谓语。
+        if not rest or rest.startswith(("是什么", "有哪些", "有什么", "如何",
+                                        "怎么样", "怎样", "怎么", "的", "吗",
+                                        "呢", "。", "？", "?", "，", ",", "和",
+                                        "与", "及", "或")):
+            return True
+        return False
+    return False
+
+
+# 定语中心词（2026-12-08）：动词 + 这些词 = 名词短语（部署架构 / 执行计划）。
+_ATTRIBUTIVE_TAILS = (
+    "架构", "计划", "参数", "建议", "身份", "认证", "配置项", "策略",
+    "拓扑", "规范", "流程", "方案", "机制", "模型", "清单", "报表",
+    "日志", "文档", "说明", "指南", "手册", "标准", "口径", "体",
+    # 2026-12-08 对抗验证补：`评估一下回滚的风险`、`清理的边界` 同族
+    "风险", "问题", "影响", "成本", "边界", "范围", "条件", "前提",
+)
 
 
 def _split_clauses(text):
@@ -839,24 +1048,64 @@ def _has_execution_clause(text):
             if _has_sequential_handoff(clause):
                 return True
             continue
+        # 2026-12-08 对抗验证修正：此处原用 `_question_write_hits`，它**不剥离
+        # 否定语境**——`分析一下，不要合并这两个分支` 的「合并」被判执行分句，
+        # 而同一句去掉逗号后走 `_strong_write_hits`（剥离否定）判 readonly，
+        # 两条判据不一致。现在排除否定语境里的命中。
         hits = [h for h in _question_write_hits(clause)
-                if h not in CLAUSE_SOFT_VERBS]
+                if h not in CLAUSE_SOFT_VERBS
+                and not _is_negated_hit_in_clause(clause, h)]
         if hits:
             return True
     return False
 
 
+def _is_negated_hit_in_clause(clause, hit):
+    """该分句里 hit 的**所有**出现是否都在否定语境中（是则不算执行）。"""
+    positions = list(_iter_write_occurrences(clause, hit))
+    if not positions:
+        return True
+    return all(_is_negated_occurrence(clause, p, hit) for p in positions)
+
+
 def _is_question_only(text):
-    """解释型疑问且无写信号——兜底改 light 后仍判只读的疑问通道。
+    """解释型疑问且无**谓语用法的**写信号——兜底改 light 后仍判只读的疑问通道。
 
     三条件与：①命中解释型标记；②不含祈使标记；③无写信号（名词化对象态除外）。
+
+    **2026-12-08 复核修正**：修前第 ③ 条只看 `_question_write_hits`（剥名词化），
+    于是 `执行计划怎么写`、`启动参数有哪些`、`优化建议有哪些` 这类**纯信息问句**
+    被判 medium——因为它们不含任何 `READONLY_CONTEXT` 词（`有哪些`/`怎么写` 不在
+    那张表里），落到「有写信号 → 按文件数判中任务」。但句中的「执行/启动/优化」
+    都是**定语**（修饰「计划/参数/建议」），不是谓语。
+    现在：写信号若**全部**是定语/量词宾语用法，也视为「无有效写信号」。
     """
     t = text or ""
     if not any(m in t for m in QUESTION_MARKERS):
         return False
     if any(m in t for m in QUESTION_IMPERATIVE_MARKERS):
         return False
-    return not _question_write_hits(t)
+    if not _question_write_hits(t):
+        return True
+    # 还有写信号：只有当它们**全都**是定语用法时，才仍算「无有效写信号」
+    return _all_write_hits_attributive(t)
+
+
+def _all_write_hits_attributive(text):
+    """文本里每个写信号的**每一处**出现是否都是定语用法。
+
+    空文本或无语料时返回 False（保守：不因「找不到」而放行）。
+    只要有一处是谓语用法，就返回 False——保留写任务。
+    """
+    found_any = False
+    for h in _write_hits(text):
+        for pos in _iter_write_occurrences(text, h):
+            found_any = True
+            if _is_negated_occurrence(text, pos, h):
+                continue          # 否定语境不算谓语，跳过
+            if not _is_attributive_occurrence(text, pos, h):
+                return False
+    return found_any
 
 
 def _is_explain_intent(text):
@@ -1078,23 +1327,25 @@ def classify_scale(task_description, file_count=None):
     # _chinese_word_hit（等价裸子串），单字「改」会命中「修改」导致
     # 「不要修改任何文件，只做只读分析」被短路成 light。写判定由 write_hits
     # （WRITE_SIGNALS 含单字，走 _write_hits）兜住，移除单字不影响真实写动作
-    # 识别（「修改登录逻辑」仍命中 write_hits → light）。统一走 _word_hit 整词
-    # （对双字词与裸子串等价，对齐 :1050 注释契约）。
-    HARD_WRITE = ("实现", "开发", "重构", "创建", "新建", "删除",
-                  "修复", "迁移", "升级", "替换", "接入", "配置")
-    hard_write_hits = [s for s in HARD_WRITE if _word_hit(s, text)]
+    # 识别（「修改登录逻辑」仍命中 write_hits → light）。
+    #
+    # P0-A（2026-12-08）：短路判据从 12 词 HARD_WRITE 升级为
+    # _strong_write_hits——逐处剥离名词化对象与否定语境后的强动作命中。
+    # 修前「搭建诊断平台」「构建代码审查系统」等 15/20 个写任务被判只读，
+    # 合规跳过 S1-S8 全部门禁；修后 `搭建方案` 仍豁免、`搭建平台` 判写。
+    strong_write_hits = _strong_write_hits(text)
     # 解释意图只抑制「被解释的动词」，不能吞掉真正的实施动作。
     # 位置优先：`说明修复流程`（说明在前 → 只读） vs
     # `修改登录逻辑，并解释原因`（修改在前 → 仍是写任务）。
     explain_pos = min((text.find(w) for w in EXPLAIN_INTENT_WORDS
                        if text.find(w) != -1), default=None)
-    hard_pos = min((text.find(w) for w in hard_write_hits
+    hard_pos = min((text.find(w) for w in strong_write_hits
                     if text.find(w) != -1), default=None)
     explain_only = (
         explain_intent
         and (hard_pos is None or (explain_pos is not None and explain_pos < hard_pos))
     )
-    effective_hard_write = [] if explain_only else hard_write_hits
+    effective_hard_write = [] if explain_only else strong_write_hits
 
     # P1-2（修复轮 3）：只读语境分支必须校验「祈使 / 后续执行」。
     # 修前只判「无硬写动词」，而只读语境优先——「部署方案是什么？然后部署到 prod」
@@ -1688,8 +1939,15 @@ def _load_installed_domains(host=None):
     `_installed_domains` 兜底同义。空集虽在 workflow_applicable_for 里
     `not installed` 同义放行，但语义不一致会误导调用方（空集≠全集），
     统一为全集更安全向后兼容。
+
+    **P0（2026-12-08 修复）**：`installed_domains` 位于 `scripts/` 子目录，
+    而本模块只把 BASE_DIR 插入 sys.path —— 修前这里**永远 ImportError**，
+    静默兜底为全集 32：「按领域安装」对工作流适用域判定完全失效（装了 1 个域
+    与装了 32 个域行为相同）。现在显式把 SCRIPTS_DIR 加入搜索路径。
     """
     try:
+        if SCRIPTS_DIR not in sys.path:
+            sys.path.insert(0, SCRIPTS_DIR)
         from installed_domains import load_installed_domains as _lid
     except ImportError:
         return _all_categories()
@@ -1713,7 +1971,13 @@ def workflow_applicable_for(category, installed=None):
         return False  # "已装" ≠ "适配"：非 6 域永远不适配工作流
     if installed is None:
         installed = _load_installed_domains()
-    return not installed or category in installed
+    # 2026-12-08 修：修前是 `not installed or ...` —— 把**空集**与**缺失**
+    # 混为一谈。`domains: []`（显式空注册表，即「一个领域都没装」）会让
+    # 这里放行全部 6 适配域，而域路由侧把同一份注册表当作「全部未装」
+    # 并阻断所有专家——两条链路的语义正好相反。
+    # 现在 `not installed` 只表示「没有已装领域」，不放行；「缺失」由
+    # `_load_installed_domains()` 自己兜底为全集（保持向后兼容）。
+    return category in installed
 
 
 def build_dispatch_plan(task_description, scale=None, files=None, root=None):
@@ -1796,9 +2060,26 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
     # 时照抄，不再让「plan_id 从哪来」靠猜（缺失即 deny，方向是更严）。
     plan_id = _plan_id_for(plan)
     if plan.get("workflow_applicable"):
+        # P1（2026-12-08）全链路绑定：标记必须携带 task/agent，守卫据此把
+        # 降级授权绑定到「这个任务的这位 agent」——修前只有 plan_id，
+        # 项目里任意未过期锚点都能为任意 general-purpose 派发背书。
+        #
+        # agent 取**本计划实际会派发的 subagent_type**——锚点的 agent 字段
+        # 也由派发方写（_write_dispatch_artifact 的 dispatch.subagent_type），
+        # 两者必须同源。此处按「域路由产出的专家」推断；主控改判派发时，
+        # 用 build_dispatch_for_expert 重新生成标记即可（标记随计划走）。
+        _task_hash = anchor_task_hash(plan.get("task"))
+        _subagent = _qualified_subagent_type(
+            (plan.get("domain") or {}).get("expert_name"))
+        _marker_agent = normalize_agent_name(_subagent)
         plan["ledger"] = {
             "plan_id": plan_id,
-            "marker": "<!-- plan_id: %s -->" % plan_id,
+            "task_hash": _task_hash,
+            "agent": _marker_agent,
+            "marker": "<!-- plan_id: %s task: %s -->" % (plan_id, _task_hash)
+                      if not _marker_agent else
+                      "<!-- plan_id: %s task: %s agent: %s -->"
+                      % (plan_id, _task_hash, _marker_agent),
             "where": ".superpowers/sdd/<plan>/progress.md 首 60 行，与 `## Scale` 同批写入",
             # P1-2：锚点版本随规模走——readonly/light 带 degrade_scope 按 v3 签，
             # 其余仍 v2。恒写 v2 会让主控/审计读到与实际签名不符的版本。
@@ -2094,6 +2375,21 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
         "investigation": "parallel-allowed",
         "review": "parallel-allowed",
     }
+    # 2026-12-08：`config.roles.investigator` 声明 dispatchable=true，但
+    # build_dispatch_plan 从不派它——修前是「死契约」：契约文件与约束文本都在，
+    # 却没有任何地方提示何时该用。这里不伪造自动派发（Bug 专项流程本身由主控
+    # 按 references/workflow-tree.md 的 B2 路径手工执行），只把可用角色与触发
+    # 条件如实写到计划里，让主控知道有这个选项。
+    if plan.get("scale", {}).get("scale") == "bug":
+        plan.setdefault("optional_dispatches", []).append({
+            "role": "investigator",
+            "when": "Phase 1 根因调查需要并行取证时（多个无关失败分域取证、"
+                    "核实某行为是否真的发生、查历史变更）",
+            "subagent_type": "由域路由给出（investigator 是职责，专家是能力）",
+            "prompt_prefix": _role_contract_prefix("investigator"),
+            "note": "Investigator 交事实（是什么），Analyst 下判断（为什么/怎么办）；"
+                    "只读取证，不改生产代码",
+        })
     return plan
 
 
@@ -2335,11 +2631,22 @@ def _main(argv):
                     if domain.get("semantic_selection_required") else "",
                 ))
                 # T-4.2.2：工作流适配行（领域专家行后）。
-                print("  工作流适配：%s（%s %s 6 适配域）" % (
-                    "是" if res.get("workflow_applicable") else "否",
-                    domain.get("category"),
-                    "∈" if res.get("workflow_applicable") else "∉",
-                ))
+                # 2026-12-08 修正话术：`workflow_applicable=False` 有两种原因——
+                # (a) 该域本就不在 6 适配域；(b) 该域在适配域内但**未安装**。
+                # 修前一律打印「∉ 6 适配域」，把 (b) 说成 (a)：实测只装
+                # legal-compliance 时，「重构支付模块的架构」被判
+                # 「backend-architecture ∉ 6 适配域」——这是错的，它会误导老板
+                # 去改任务，而正确动作是补装 backend-architecture。
+                _applies_to = _workflow_applies_to()
+                if res.get("workflow_applicable"):
+                    _wf_line = "%s ∈ 6 适配域" % domain.get("category")
+                elif domain.get("category") in _applies_to:
+                    _wf_line = ("%s 属于 6 适配域，但该领域未安装——"
+                                "补装后可走九阶段" % domain.get("category"))
+                else:
+                    _wf_line = "%s ∉ 6 适配域" % domain.get("category")
+                print("  工作流适配：%s（%s）" % (
+                    "是" if res.get("workflow_applicable") else "否", _wf_line))
                 # P2-1：候选判平/路由告警必须在**文本**形态可见。conf=1.0 且
                 # 多个候选并列时，只打印 top1 会让主控把「声明序靠前」当成
                 # 「唯一结论」直接派发。判据复用 domain 已有字段（不新增

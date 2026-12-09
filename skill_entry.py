@@ -62,6 +62,13 @@ def handle_skill_invoke(task_description, context=None):
             "task_id": result.get("context", {}).get("task_id", ""),
             "category": result.get("category", ""),
             "confidence": result.get("confidence"),
+            # 2026-12-08：补 confidence_detail / domain_not_installed /
+            # not_installed_category。SKILL.md 要求主控做 margin<0.15 复核、
+            # 未装领域先安装——但修前包装层把这三个字段削掉，官方入口拿不到
+            # 判断依据，只能读 routing_warning 的散文。
+            "confidence_detail": result.get("confidence_detail"),
+            "domain_not_installed": result.get("domain_not_installed"),
+            "not_installed_category": result.get("not_installed_category"),
             "alternatives": result.get("alternatives"),
             "routing_warning": result.get("routing_warning"),
             "semantic_selection_required": result.get("semantic_selection_required"),
@@ -123,7 +130,7 @@ def get_skill_info():
     pkg = _load_json("package.json") or {}
     categories = _load_json(os.path.join("config", "categories.json")) or {}
     experts = _load_json(os.path.join("config", "experts.json")) or {}
-    version = pkg.get("version", "3.4.3")
+    version = pkg.get("version", "3.5.0")
     cat_names = list(categories.keys())
     manager_count = len(cat_names)
     expert_count = int(experts.get("total_experts", 0))

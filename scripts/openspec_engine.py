@@ -27,15 +27,27 @@ PRODUCTS = {
 # 一致——空框 [] 算未完成，仅 x/X 算完成（[ x ] 带空格同样算 x）。
 # mark 限单字符或空（P1-10）：排除 Markdown 普通链接 `- [文档](url)` 里的
 # 多字符 `[文档]`，避免被误当作未完成任务而阻断归档。
-_TASK_LINE_PATTERN = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s*\[(?:\s*([^\]\s]?)\s*)\]\s*(.*)$")
+# 任务行正则：**必须与 workflow_check._TASK_LINE_PATTERN 逐字符一致**。
+#
+# 修前有三处与真相源不一致（2026-12-08 复核实测）：
+#   ① 缺 `﻿?` → 带 BOM 的 tasks.md 首行 `- [ ]` 被静默丢弃，
+#      `set-status --set tasksCompleted=true` 的护栏因此**少算一个未完成任务**
+#      （实测 (1,0) vs 应为 (1,1)）——直接削弱归档门禁；
+#   ② `\d` 是 Unicode 感知的，全角编号 `１. [x]` 被计入，而真相源不计（分母虚增）；
+#   ③ 缺 `(?![([])` 负向断言 → `- [x](./doc.md)` 这类单字符 Markdown 链接
+#      被当成任务行。
+# 现在整条复制 workflow_check 的实现（含 `\s+\]` 分支），两侧口径由
+# tests/test_openspec_engine.py::test_count_task_checkboxes_matches_workflow_check 钉住。
+_TASK_LINE_PATTERN = re.compile(
+    r"^﻿?\s*(?:[-*+]|[0-9]{1,9}[.)])\s*\[(?:\s*([^\]\s]?)\s*\](?![([])|\s+\])\s*(.*)")
 
 
 def count_task_checkboxes(text):
     """统计 tasks.md 勾选：返回 (done, todo)。
 
     空框 [] 算 todo（未完成）；x/X（含 [ x ] 带空格）算 done。
-    与 workflow_check.count_checkboxes 的 done/todo 口径一致，但 I-05
-    只需二分判定，不单独拆 other（异形标记 [~] 等按未完成处理，更保守）。
+    口径与 `workflow_check.count_checkboxes` **逐字符一致**（见上方正则注释），
+    但此处只做二分判定，不单独拆 other（异形标记 [~] 等按未完成处理，更保守）。
     """
     done = todo = 0
     for line in (text or "").splitlines():
@@ -224,6 +236,61 @@ def cmd_status(args) -> int:
     return 0
 
 
+def _instructions_rules_snapshot(wf_path=None):
+    """合并规则快照（P1，2026-12-08）。
+
+    `references/stage-S8-sync-archive.md` 要求「第一次主 spec 写入前取一次
+    `instructions specs` 的 rules 快照，失败即停」，但 `instructions` 从未返回
+    `rules` 字段——文档承诺的字段不存在，调用方无处可取。
+
+    这里从 `config/workflow.json` 读**已声明**的规则源（不新造规则）：
+      · workflow 适用域 `applies_to`
+      · 归档条件键（ARCHIVE_CONDITIONS 的 camelCase 名）
+      · 必备段清单（templates/plan-sections.md 存在时的 `## ` 标题）
+    读不出时返回 `{"available": False, "reason": ...}` —— 调用方据此决定是否
+    「失败即停」，而不是拿到一个空对象误以为拿到了规则。
+    """
+    base = Path(__file__).resolve().parent.parent
+    wf_path = Path(wf_path) if wf_path else base / "config" / "workflow.json"
+    out = {"available": False}
+    try:
+        wf = json.loads(wf_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        out["reason"] = "读不到 config/workflow.json：%s" % exc
+        return out
+    # P1 复核：合法 JSON 但顶层不是对象（list/str/number）时，下面的 .get 会
+    # AttributeError 崩栈。这里显式判类型，并按「不可用」返回而不是硬撑。
+    if not isinstance(wf, dict):
+        out["reason"] = ("config/workflow.json 顶层不是对象（实际 %s）——"
+                         "无法作为规则源" % type(wf).__name__)
+        return out
+    wd = wf.get("workflow_domains")
+    if wd is not None and not isinstance(wd, dict):
+        out["reason"] = ("workflow_domains 不是对象（实际 %s）" % type(wd).__name__)
+        return out
+    out["available"] = True
+    applies = (wd or {}).get("applies_to")
+    out["workflow_domains"] = [str(x) for x in applies] if isinstance(applies, list) else []
+    out["archive_conditions"] = [c for c, _s, _l in ARCHIVE_CONDITIONS]
+    # 计划必备段：从模板的实际 `## ` 标题提取（围栏外的才算）
+    sections = []
+    plan_tpl = base / "templates" / "plan-sections.md"
+    try:
+        text = plan_tpl.read_text(encoding="utf-8")
+        in_fence = False
+        for line in text.split("\n"):
+            s = line.strip()
+            if s.startswith("```") or s.startswith("~~~"):
+                in_fence = not in_fence
+                continue
+            if not in_fence and s.startswith("## "):
+                sections.append(s[3:].strip())
+    except (OSError, UnicodeDecodeError):
+        pass
+    out["plan_sections"] = sections
+    return out
+
+
 def cmd_instructions(args) -> int:
     root = Path(args.root).resolve()
     try:
@@ -239,12 +306,29 @@ def cmd_instructions(args) -> int:
     if args.id == "apply":
         tasks_path = cdir / "tasks.md"
         specs_dir = cdir / "specs"
+        # P1：补齐文档承诺的 progress / sourcePath / rules。
+        progress = {
+            "done": 0, "todo": 0, "total": 0,
+        }
+        if tasks_path.is_file():
+            try:
+                text = tasks_path.read_text(encoding="utf-8")
+                done, todo = count_task_checkboxes(text)
+                progress = {"done": done, "todo": todo, "total": done + todo}
+            except (OSError, UnicodeDecodeError):
+                # P1 复核：GBK 编码的 tasks.md（中文 Windows 用户手改）会抛
+                # UnicodeDecodeError（ValueError 子类，**不是** OSError）——
+                # 只捕 OSError 会让 instructions/set-status 崩栈。
+                pass
         result = {
             "template": "apply",
             "resolvedOutputPath": str(tasks_path),
             "required": False,
             "exists": tasks_path.is_file(),
             "contextFiles": [str(tasks_path)] if tasks_path.is_file() else [],
+            "sourcePath": str(tasks_path),
+            "progress": progress,
+            "rules": _instructions_rules_snapshot(),
             "specsDir": str(specs_dir),
             "note": "实施模式：按 tasks.md 逐任务最小改动并立即勾选；无计划文档、"
                     "不建 progress.md、账本即 tasks.md 勾选",
@@ -262,6 +346,8 @@ def cmd_instructions(args) -> int:
         "resolvedOutputPath": str(target),
         "required": True,
         "exists": exists,
+        "sourcePath": str(target),
+        "rules": _instructions_rules_snapshot(),
     }
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -365,6 +451,156 @@ def _find_change_specs(cdir: Path):
     return out
 
 
+def _unified_diff(before, after, filename):
+    """`before`→`after` 的 unified diff 文本；无差异返回空字符串。
+
+    仅用于 `--dry-run` 预演（P1，2026-12-08）：让调用方在不写盘的前提下看到
+    将要发生什么。diff 文本按行比较，不做上下文折叠——spec 文件通常只有几百行。
+    """
+    if (before or "") == (after or ""):
+        return ""
+    import difflib
+    return "".join(difflib.unified_diff(
+        (before or "").splitlines(keepends=True),
+        (after or "").splitlines(keepends=True),
+        fromfile="a/" + filename, tofile="b/" + filename))
+
+
+def _merge_section_idempotent(dst, lines):
+    """把 delta 段落并入已有段落，**按 requirement 块去重**（P1 幂等，2026-12-08）。
+
+    修前的破坏（实测）：ADDED/MODIFIED/RENAMED 一律 `dst.extend(lines)`，
+    同一 delta 连续合并两次，`### Requirement: Foo` 就会出现两条、三次三条；
+    而 `references/stage-S8-sync-archive.md` 与 `commands/wf/archive.md` 都明写
+    「幂等」——文档承诺与实现相反。
+
+    **块边界只认 `### `（恰好三级）**：`#### Scenario:` 是块内子标题，不是块边界。
+    第一版实现用 `startswith("###")`，把 `#### Scenario` 也当标题——两个
+    Requirement 下同名的「成功」场景会互相覆盖，**首轮合并就静默丢场景**。
+    这是复核时实测发现的回归，已由 `_is_block_header` 修正。
+
+    合并语义（三条，均为「不丢数据」优先）：
+      · 新块 → 追加到段尾；
+      · 同名块 → **逐行合并**：先保留主 spec 的全部行（含 delta 未提及的
+        场景与细节），再把 delta 中主 spec 没有的行按序补上。这样既幂等
+        （第二次没有新行可补），又满足 stage-S8「MODIFIED 保留 delta 未提及
+        的既有场景」；
+      · 无 `### ` 标题的段落 → 行级去重追加（兼容行级 delta）。
+
+    **前导文字保留**：delta 段内第一个 `### ` 之前的说明行同样并入（第一版
+    直接丢弃，属回归）——行级去重，不重复。
+    """
+    incoming = list(lines or [])
+    if not any(_is_block_header(ln) for ln in incoming):
+        # 行级 delta：逐行去重追加（顺序保持，首次出现的为准）
+        _append_lines_dedup(dst, incoming)
+        return
+
+    lead, existing = _split_blocks(dst)
+    new_lead, new_blocks = _split_blocks(incoming)
+
+    # 前导文字：并入 lead（行级去重），不再丢弃
+    _append_lines_dedup(lead, new_lead)
+
+    by_title = {title: i for i, (title, _b) in enumerate(existing)}
+    for title, block_lines in new_blocks:
+        _strip_trailing_blanks(block_lines)
+        if title in by_title:
+            # 逐行合并：主 spec 的内容一行不丢，只补 delta 里的新行
+            _append_lines_dedup(existing[by_title[title]][1], block_lines)
+        else:
+            by_title[title] = len(existing)
+            existing.append((title, list(block_lines)))
+
+    rebuilt = list(lead)
+    for _title, block_lines in existing:
+        rebuilt.extend(block_lines)
+    dst[:] = rebuilt
+
+
+def _remove_blocks(lines, removed):
+    """按块删除：REMOVED 点名的行若处于某个 `### Requirement:` 块内，整块删除。
+
+    三种命中形态（对抗验证实测补充）：
+      1. REMOVED 直接点名块标题（`### Requirement: Foo`）→ 整块删；
+      2. REMOVED 点名块内的某一行（`- desc`）→ **连同所属块一起删**
+         （修前只删那一行，遗留 `#### Scenario` 与步骤行）；
+      3. REMOVED 点名非块内的普通行 → 只删该行。
+    """
+    # 先定位：哪些块被 REMOVED 波及
+    hit_blocks = set()
+    cur_title = None
+    for ln in lines:
+        s = str(ln).strip()
+        if _is_block_header(ln):
+            cur_title = s
+            if s in removed:
+                hit_blocks.add(s)
+        elif cur_title is not None and s and s in removed:
+            # 块内某行被点名 → 整块删除
+            hit_blocks.add(cur_title)
+
+    out = []
+    skip = False
+    for ln in lines:
+        s = str(ln).strip()
+        if _is_block_header(ln):
+            skip = s in hit_blocks
+            if not skip:
+                out.append(ln)
+            continue
+        if skip:
+            continue
+        if s and s in removed:
+            continue
+        out.append(ln)
+    while out and not str(out[-1]).strip():
+        out.pop()
+    return out
+
+
+def _is_block_header(line):
+    """是否 requirement 块标题：`### ` 恰好三级（`#### ` 是块内子标题）。"""
+    s = str(line).lstrip()
+    return s.startswith("### ") or s.rstrip() == "###"
+
+
+def _strip_trailing_blanks(lines):
+    while lines and not str(lines[-1]).strip():
+        lines.pop()
+
+
+def _append_lines_dedup(dst, incoming):
+    """按行去重追加：已出现的非空行不再重复；空行只在必要时补一个。"""
+    seen = {str(ln).strip() for ln in dst if str(ln).strip()}
+    for ln in incoming:
+        s = str(ln).strip()
+        if s and s in seen:
+            continue
+        # 连续空行折叠为一个（防「每轮多一行」的非幂等膨胀）
+        if not s and dst and not str(dst[-1]).strip():
+            continue
+        dst.append(ln)
+        if s:
+            seen.add(s)
+
+
+def _split_blocks(all_lines):
+    """→ (前导行, [(块标题, [块内行])])。块边界只认 `### `。"""
+    lead, blocks = [], []
+    cur = None
+    for ln in all_lines:
+        if _is_block_header(ln):
+            cur = (str(ln).strip(), [ln])
+            blocks.append(cur)
+        elif cur is None:
+            lead.append(ln)
+        else:
+            cur[1].append(ln)
+    return lead, blocks
+    dst[:] = rebuilt
+
+
 def _merge_delta_into_main(main_text: str, delta_text: str,
                            capability: str = None) -> str:
     """把 delta spec 合并进主 spec（行级/段落级规则）。
@@ -407,6 +643,19 @@ def _merge_delta_into_main(main_text: str, delta_text: str,
             result_order.append(header)
         return result[header]
 
+    # 同一 delta 里 MODIFIED 段的块标题（2026-12-08）。
+    #
+    # 文档约定「ADDED 已存在 → 视为隐式 MODIFIED」，但修前 delta 里同时出现
+    # `## ADDED Requirements / ### Requirement: S` 与
+    # `## MODIFIED Requirements / ### Requirement: S` 时，两段各留一份同名块，
+    # 主 spec 出现两条同名需求——归档复验与后续合并都会看到重复。
+    # 现在：ADDED 遇到 MODIFIED 里出现过的同名块就跳过（交给 MODIFIED 处理）。
+    _modified_titles = set()
+    for _h, _lines in delta_secs:
+        if _h and _h.startswith("MODIFIED"):
+            _lead, _blocks = _split_blocks(_lines)
+            _modified_titles.update(t for t, _b in _blocks)
+
     for h, lines in delta_secs:
         if h is None:
             continue
@@ -420,29 +669,37 @@ def _merge_delta_into_main(main_text: str, delta_text: str,
                 if s and s not in dst:
                     dst.append(s)
         elif h.startswith("ADDED"):
-            dst = _ensure(h)
-            dst.extend(lines)
+            # 同名块已在 MODIFIED 段声明 → 本次按「隐式 MODIFIED」处理，跳过
+            _lead, _blocks = _split_blocks(lines)
+            _kept = []
+            for _t, _b in _blocks:
+                if _t in _modified_titles:
+                    continue
+                _kept.extend(_b)
+            _merge_section_idempotent(_ensure(h), _kept + _lead)
         elif h.startswith("MODIFIED"):
-            dst = _ensure(h)
-            dst.extend(lines)
+            _merge_section_idempotent(_ensure(h), lines)
         elif h.startswith("REMOVED"):
             # P2-1（老板批准 2026-11-18）：REMOVED 整块移除（stage-S8:29/125）。
-            # delta 中 REMOVED 段落列出的条目从主 spec 的 Requirements 中移除；
-            # REMOVED 段本身不写入主 spec（归档复验要求「REMOVED 消失」）。
-            # 旧实现 dst.extend(lines) 把 REMOVED 连同条目一起追加——语义相反。
-            dst = result.get("Requirements")
-            if dst is not None:
-                removed = {line.strip() for line in lines if line.strip()}
-                dst[:] = [ln for ln in dst if ln.strip() not in removed]
+            #
+            # 修前两处缺陷（2026-12-08 对抗验证实测）：
+            #   ① 只取 `result.get("Requirements")`——而本引擎把需求写进
+            #      `## ADDED Requirements` / `## MODIFIED Requirements` 段，
+            #      REMOVED 对自身产物**永远不生效**；
+            #   ② 按行精确匹配删除——块形态（`### Requirement: Foo` 带
+            #      `- desc` 与 `#### Scenario: S`）只删得掉标题与描述行，
+            #      遗留孤儿 Scenario 与步骤行，破坏规格结构。
+            # 现在：遍历所有段，**按块**删除；REMOVED 段本身不写入主 spec
+            # （归档复验要求「REMOVED 消失」）。
+            removed = {ln.strip() for ln in lines if ln.strip()}
+            if removed:
+                for header in list(result_order):
+                    result[header] = _remove_blocks(result[header], removed)
+
         elif h.startswith("RENAMED"):
-            dst = _ensure(h)
-            dst.extend(lines)
+            _merge_section_idempotent(_ensure(h), lines)
         else:
-            if h not in result:
-                result[h] = list(lines)
-                result_order.append(h)
-            else:
-                result[h].extend(lines)
+            _merge_section_idempotent(_ensure(h), lines)
 
     if not main_has_purpose:
         if any(line.strip() for line in delta_purpose):
@@ -461,6 +718,11 @@ def _merge_delta_into_main(main_text: str, delta_text: str,
     if leading:
         out.extend(leading)
     for h in result_order:
+        # 跳过被清空的段（2026-12-08）：ADDED 里的同名块交给 MODIFIED 之后，
+        # ADDED 段可能一行不剩——留一个空段头是无意义的残留（`## ADDED
+        # Requirements` 后面直接跟下一个段头）。
+        if not any(str(ln).strip() for ln in result[h]):
+            continue
         out.append(f"## {h}")
         out.extend(result[h])
     return "\n".join(out).rstrip("\n") + "\n"
@@ -501,21 +763,50 @@ def cmd_sync_specs_change(args) -> int:
                         else ("delta" if delta_has_purpose else "placeholder"))
         merged = _merge_delta_into_main(main_text, delta_text, capability)
         if args.dry_run:
+            # 2026-12-08：补上文档承诺的「将要写入的差异」。
+            #
+            # 修前 dry-run 只给 target 路径，调用方无法据此预判合并结果——
+            # docstring 与 `set-status` 的 `--dry-run` 都写着「只打印差异」。
+            # 现在给 `changed`（是否真有变化）+ `diff`（unified diff 文本）：
+            # 幂等时 diff 为空字符串，调用方可据此判断「这次 sync 什么也不会改」。
+            diff_text = _unified_diff(main_text, merged, main_path.name)
             results.append({
                 "change": args.change,
                 "capability": capability,
                 "dry_run": True,
                 "target": str(main_path),
+                "changed": bool(diff_text),
+                "diff": diff_text,
                 "purpose": purpose_mode,
                 "purpose_placeholder": purpose_mode == "placeholder",
             })
             continue
         backup_path = None
-        if main_path.is_file():
+        merged_bytes = merged.encode("utf-8")
+        # 2026-12-08：**合并没有改变主 spec 就不备份**。
+        #
+        # 修前每次 sync 都无条件新建一份 .bak-<ts>，从不清理——重复执行 N 次
+        # 就在工作区堆 N 个备份（只被 .gitignore 挡住，不进版本库，但仍在）。
+        # 幂等的含义正是「重复执行不产生新东西」：内容没变，就没有可回滚的
+        # 状态变化，不该留下备份。
+        if main_path.is_file() and main_path.read_bytes() != merged_bytes:
+            # 只保留最近一份备份：先清掉同一主 spec 的历史 .bak-*，再写新的。
+            # 备份是「上一次合并前」的回滚点，保留多份只会无限增长。
+            for old_bak in main_path.parent.glob(main_path.name + ".bak-*"):
+                try:
+                    old_bak.unlink()
+                except OSError:
+                    pass
             ts = datetime.now().strftime("%Y%m%d-%H%M%S%f")
             backup_path = main_path.with_name(f"{main_path.name}.bak-{ts}")
-            backup_path.write_text(main_text, encoding="utf-8")
-        main_path.write_text(merged, encoding="utf-8")
+            # 逐字节复制（2026-12-08 对抗验证）：修前是
+            # `backup_path.write_text(main_text)` —— 重新序列化会在 Windows 上
+            # 把 LF 全转成 CRLF，备份与原文**不逐字节等价**，「可回滚」承诺
+            # 因此失效。copy2 保留原始字节与 mtime。
+            shutil.copy2(str(main_path), str(backup_path))
+        # 写回也走二进制：merged 内部用 \n 拼接，text 模式在 Windows 会转 CRLF，
+        # 与仓库 .gitattributes 的 eol=lf 冲突（每次 sync 都产生虚假 diff）。
+        main_path.write_bytes(merged_bytes)
         results.append({
             "change": args.change,
             "capability": capability,
@@ -542,6 +833,153 @@ def _status_flag(status: dict, *keys) -> bool:
     return False
 
 
+# 七个归档条件（P0-B）：camelCase ←→ snake_case 两种写法都认（历史账本混用），
+# 与 archive-change 的 required 表同源，禁止第二份清单。
+ARCHIVE_CONDITIONS = (
+    ("tasksCompleted", "tasks_completed", "所有必须完成的任务已完成"),
+    ("specsConsistent", "specs_consistent", "规格与实现一致"),
+    ("testsPassed", "tests_passed", "测试验证通过"),
+    ("reviewPassed", "review_passed", "代码审查通过"),
+    ("noBlockers", "no_blockers", "无未解决阻断问题"),
+    ("gitStatusOk", "git_status_ok", "Git 状态符合要求"),
+    ("docsUpdated", "docs_updated", "必要文档已更新"),
+)
+
+
+def _load_status(cdir: Path):
+    """读 .status.json；缺失/损坏返回 (None, 错误消息)。"""
+    status_path = cdir / ".status.json"
+    if not status_path.is_file():
+        return None, f".status.json not found: {cdir}"
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return None, f".status.json invalid: {exc}"
+    if not isinstance(data, dict):
+        return None, f".status.json must be an object: {cdir}"
+    return data, None
+
+
+def cmd_set_status(args) -> int:
+    """set-status <name>：归档条件的唯一写入通道（P0-B）。
+
+    修前的破坏：`new-change` 把四个条件写死为 false，而引擎**没有任何**
+    命令能把它们置 true，文档也没教手工改 `.status.json`——按文档流程走，
+    `archive-change` 永久拒绝归档（死锁）。用户只能手改元数据，等于绕过工具。
+
+    本命令的契约（不放松归档校验，只补上写入侧）：
+      1. 只写 `.status.json`，不碰 tasks.md / specs —— 那些是别的门禁的产物；
+      2. `--set k=v` 可重复；键必须是七个条件之一（或 `parked`）；
+         值只认 true/false（也接受 1/0/yes/no），其余报错；
+      3. `--clear` 把指定键恢复为「未声明」（从文件里删除该键），
+         用于「我确实不知道」而不是假装 false；
+      4. **一致性护栏**：`tasksCompleted=true` 时若 tasks.md 仍有未勾选任务，
+         直接拒绝写入（不许把声明写成与事实相反）；
+      5. `--dry-run` 只打印将要写入的差异，不落盘。
+    """
+    root = Path(args.root).resolve()
+    try:
+        cdir = _ensure_within_changes(root, change_dir(root, args.name))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not cdir.exists():
+        print(f"error: change not found: {cdir}", file=sys.stderr)
+        return 1
+
+    status, err = _load_status(cdir)
+    if status is None:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+
+    known = {camel for camel, _snake, _label in ARCHIVE_CONDITIONS}
+    truthy = ("true", "1", "yes", "y", "on")
+    falsy = ("false", "0", "no", "n", "off")
+
+    updates = {}
+    clears = set()
+
+    def _canonical(key):
+        """把 snake_case/大小写变体收敛到 camelCase；未知键返回 None。"""
+        for camel, snake, _label in ARCHIVE_CONDITIONS:
+            if key in (camel, snake, camel.lower(), snake.lower()):
+                return camel
+        if key in ("parked", "PARKED"):
+            return "parked"
+        return None
+
+    for raw in args.set or []:
+        if "=" not in raw:
+            print(f"error: --set 需要 k=v 形式，收到 {raw!r}", file=sys.stderr)
+            return 2
+        k, v = raw.split("=", 1)
+        key = _canonical(k.strip())
+        if key is None:
+            print("error: 未知条件 %r；可选：%s（或 parked）"
+                  % (k.strip(), "|".join(sorted(known))), file=sys.stderr)
+            return 2
+        val = v.strip().lower()
+        if val in truthy:
+            updates[key] = True
+        elif val in falsy:
+            updates[key] = False
+        else:
+            print("error: %s 的值必须是 true/false（也接受 1/0/yes/no），收到 %r"
+                  % (key, v), file=sys.stderr)
+            return 2
+
+    for raw in args.clear or []:
+        key = _canonical(str(raw).strip())
+        if key is None:
+            print("error: 未知条件 %r（--clear）" % raw, file=sys.stderr)
+            return 2
+        clears.add(key)
+
+    if not updates and not clears:
+        print("error: 没有要修改的条件（用 --set k=v 或 --clear k）", file=sys.stderr)
+        return 2
+
+    # 护栏：声明 tasksCompleted=true 必须与 tasks.md 事实一致。
+    if updates.get("tasksCompleted") is True:
+        tasks_path = cdir / "tasks.md"
+        if tasks_path.is_file():
+            try:
+                tasks_text = tasks_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                print(f"error: tasks.md read failed: {exc}", file=sys.stderr)
+                return 1
+            done, todo = count_task_checkboxes(tasks_text)
+            if todo > 0:
+                print("error: tasksCompleted=true 与事实不符：tasks.md 仍有 %d 项"
+                      "未勾选（已完成 %d）——先完成任务再声明归档条件"
+                      % (todo, done), file=sys.stderr)
+                return 1
+
+    new_status = dict(status)
+    for key, val in updates.items():
+        new_status[key] = val
+    for key in clears:
+        new_status.pop(key, None)
+
+    if args.dry_run:
+        print(json.dumps({
+            "change": args.name,
+            "dry_run": True,
+            "before": status,
+            "after": new_status,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    write_status(cdir, new_status)
+    print(json.dumps({
+        "change": args.name,
+        "updated": sorted(updates),
+        "cleared": sorted(clears),
+        "status": new_status,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_archive_change(args) -> int:
     """archive-change <name>：七条件逐条检查后归档到 archive/YYYY-MM-DD-<change>。
 
@@ -557,14 +995,9 @@ def cmd_archive_change(args) -> int:
     if not cdir.exists():
         print(f"error: change not found: {cdir}", file=sys.stderr)
         return 1
-    status_path = cdir / ".status.json"
-    if not status_path.is_file():
-        print(f"error: .status.json not found, archive blocked: {cdir}", file=sys.stderr)
-        return 1
-    try:
-        status = json.loads(status_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
-        print(f"error: .status.json invalid: {exc}", file=sys.stderr)
+    status, err = _load_status(cdir)
+    if status is None:
+        print(f"error: {err}", file=sys.stderr)
         return 1
 
     # W8：存在 PARKED 任务，默认禁止归档
@@ -572,19 +1005,12 @@ def cmd_archive_change(args) -> int:
         print(f"error: PARKED tasks present, archive prohibited (W8): {cdir}", file=sys.stderr)
         return 1
 
-    required = [
-        ("tasksCompleted", "tasks_completed", "所有必须完成的任务已完成"),
-        ("specsConsistent", "specs_consistent", "规格与实现一致"),
-        ("testsPassed", "tests_passed", "测试验证通过"),
-        ("reviewPassed", "review_passed", "代码审查通过"),
-        ("noBlockers", "no_blockers", "无未解决阻断问题"),
-        ("gitStatusOk", "git_status_ok", "Git 状态符合要求"),
-        ("docsUpdated", "docs_updated", "必要文档已更新"),
-    ]
-    failed = [label for camel, snake, label in required
+    failed = [label for camel, snake, label in ARCHIVE_CONDITIONS
               if not _status_flag(status, camel, snake)]
     if failed:
         print(f"error: archive conditions not met: {', '.join(failed)}", file=sys.stderr)
+        print("      提示：用 `openspec_engine.py set-status %s --set <条件>=true` "
+              "逐项声明（引擎不提供其它写入通道）" % args.name, file=sys.stderr)
         return 1
 
     # I-05：七标志全 true 只是手工维护的元数据，必须与 tasks.md 实际勾选
@@ -594,7 +1020,8 @@ def cmd_archive_change(args) -> int:
     if tasks_path.is_file():
         try:
             tasks_text = tasks_path.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
+            # P1 复核：GBK tasks.md 抛 UnicodeDecodeError（非 OSError），必须一并捕
             print(f"error: tasks.md read failed: {exc}", file=sys.stderr)
             return 1
         done, todo = count_task_checkboxes(tasks_text)
@@ -740,11 +1167,25 @@ def cmd_list_changes(args) -> int:
                     pass
             # products 状态
             products = {name_: product_state(cdir, name_) for name_ in PRODUCTS}
+            # 2026-12-08：补 totalTasks / completedTasks（文档与 commands/wf/archive.md
+            # 都要求这两个字段，修前 list 从不返回）。计数复用 count_task_checkboxes，
+            # 与归档门禁同一口径（同一正则、同一 BOM/全角/链接处理）。
+            done = todo = 0
+            tasks_path = cdir / "tasks.md"
+            if tasks_path.is_file():
+                try:
+                    done, todo = count_task_checkboxes(
+                        tasks_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError):
+                    # 读不出按 0/0（与「无 tasks.md」同形），由调用方按需再查
+                    done = todo = 0
             changes.append({
                 "name": name,
                 "path": str(cdir),
                 "status": status,
                 "products": products,
+                "completedTasks": done,
+                "totalTasks": done + todo,
             })
     print(json.dumps({
         "changes": changes,
@@ -765,11 +1206,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="读取变更状态")
     p_status.add_argument("--change", required=True, help="change 名")
+    # 2026-12-08：--json 是兼容开关（输出本就是 JSON）。修前 argparse 直接拒，
+    # 而 vendor/skills/zes-openspec-* 与部分文档按 `status --json` 调用。
+    p_status.add_argument("--json", action="store_true",
+                          help="兼容开关：输出本就是 JSON，此参数不改变行为")
     p_status.set_defaults(func=cmd_status)
 
+    p_setstatus = sub.add_parser(
+        "set-status",
+        help="写入归档条件（唯一写入通道；tasksCompleted 与 tasks.md 交叉校验）")
+    p_setstatus.add_argument("name", help="change 名")
+    p_setstatus.add_argument("--set", action="append", metavar="KEY=VALUE",
+                             help="置条件（可重复），如 tasksCompleted=true")
+    p_setstatus.add_argument("--clear", action="append", metavar="KEY",
+                             help="删除该键（恢复「未声明」，可重复）")
+    p_setstatus.add_argument("--dry-run", action="store_true",
+                             help="只打印前后差异，不落盘")
+    p_setstatus.set_defaults(func=cmd_set_status)
+
     p_instr = sub.add_parser("instructions", help="读取产物模板 + resolvedOutputPath")
-    p_instr.add_argument("id", help="产物 id（proposal/design/tasks/specs）")
+    p_instr.add_argument("id", help="产物 id（proposal/design/tasks/specs/apply）")
     p_instr.add_argument("--change", required=True, help="change 名")
+    # P1（2026-12-08）：`--json` 是**兼容开关**——本命令输出本来就是 JSON，
+    # 加上它不应报错。修前 argparse 直接拒（rc=2），而
+    # references/workflow-tree.md:48 按 `instructions apply --change X --json` 调用，
+    # 文档给的命令跑不通。
+    p_instr.add_argument("--json", action="store_true",
+                         help="兼容开关：输出本就是 JSON，此参数不改变行为")
     p_instr.set_defaults(func=cmd_instructions)
 
     p_validate = sub.add_parser("validate", help="验证 change 四件产物完整")
@@ -797,6 +1260,8 @@ def build_parser() -> argparse.ArgumentParser:
     # 显式传 `list --root X` 时仍生效；两者都不传时由 cmd_list_changes 用 getattr 兜底 cwd。
     p_list.add_argument("--root", default=argparse.SUPPRESS,
                         help="仓库根目录（优先于顶层 --root；缺省用顶层 --root 或 cwd）")
+    p_list.add_argument("--json", action="store_true",
+                        help="兼容开关：输出本就是 JSON，此参数不改变行为")
     p_list.set_defaults(func=cmd_list_changes)
 
     return parser

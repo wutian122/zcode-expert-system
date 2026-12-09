@@ -16,8 +16,9 @@
   都无 → unknown。ZCode 会话会同时注入 `CLAUDE_PROJECT_DIR` 等 CLAUDE_* 变量，
   它们**不是**宿主信号。
   **不触碰** `_qualified_subagent_type` 旧契约。
-- `load_installed_domains()` 用 `functools.lru_cache(maxsize=4)` 按宿主键缓存；
-  安装/卸载写注册表后调 `invalidate_installed_domains()` 失效。
+- `load_installed_domains()` 用 `functools.lru_cache` 按 `(宿主, 注册表文件指纹)` 缓存；
+  注册表文件一变缓存自动失效（含被外部进程直接改写），写入 API 另会调
+  `invalidate_installed_domains()` 主动清空。
 
 本模块为纯读写 + 宿主解析工具，不修改 `zcode_expert_system.py` 任何既有函数。
 """
@@ -101,8 +102,27 @@ def installed_registry_path(host: str) -> str:
     return os.path.join(_home(), ".zcode", "expert-system", "installed-domains.json")
 
 
-@lru_cache(maxsize=4)
-def _load_installed_domains_cached(host: str):
+def _registry_fingerprint(host: str):
+    """注册表文件的指纹 `(路径, st_mtime_ns, st_size)`；取不到 stat 时各分量退化为占位。
+
+    作为缓存键的一部分（2026-12-08）：修前缓存只按 host 键，**仅**由写入 API /
+    安装器失效。若第三方进程（手工编辑、另一个版本的安装器）在两次读取之间直接
+    覆写了注册表，本进程会一直读到旧值，直到有人调用
+    `invalidate_installed_domains()`——而「读侧」根本无从知道该调它。
+    现在把文件指纹并进键里：文件一变，键就变，旧缓存自然不再命中。
+    """
+    path = installed_registry_path(host)
+    try:
+        st = os.stat(path)
+        return (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        # 文件不存在 / 不可读：指纹只用路径。此时读侧会走「全量兼容」兜底；
+        # 之后文件若被创建，stat 成功 → 指纹变化 → 重新读取。
+        return (path, None, None)
+
+
+@lru_cache(maxsize=16)
+def _load_installed_domains_cached(host: str, fingerprint):
     path = installed_registry_path(host)
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -126,12 +146,13 @@ def load_installed_domains(host=None) -> set:
     """读取已安装领域集合。
 
     host=None 时按 `detect_host()` 解析。注册表缺失 / 损坏 → 返回全量 32 类全集。
-    结果按 host 键 `lru_cache(maxsize=4)` 缓存；写注册表后须调
-    `invalidate_installed_domains()` 失效。
+    结果按 `(host, 注册表文件指纹)` 缓存：注册表文件一变（无论经写入 API 还是
+    被外部进程直接改写），缓存自动失效；写入 API 仍会调
+    `invalidate_installed_domains()` 主动清空。
     """
     if host is None:
         host = detect_host()
-    return set(_load_installed_domains_cached(host))
+    return set(_load_installed_domains_cached(host, _registry_fingerprint(host)))
 
 
 def is_domain_installed(category: str, host=None) -> bool:
@@ -148,7 +169,7 @@ def _sync_warning(message: str) -> None:
         pass
 
 
-def write_installed_domains(domains, host=None, version="3.4.3") -> bool:
+def write_installed_domains(domains, host=None, version="3.5.0") -> bool:
     """原子写已安装领域注册表（tmp + os.replace）。
 
     格式与 `load_installed_domains` / Node 侧 `installed-domains.js` 同源：
@@ -157,7 +178,7 @@ def write_installed_domains(domains, host=None, version="3.4.3") -> bool:
     参数：
       - domains：领域 slug 可迭代对象（去重保序，仅保留 categories.json 合法键）。
       - host：None 时按 `detect_host()` 解析；'unknown' → 优雅跳过。
-      - version：注册表版本号，默认 "3.4.3"（须随 package.json 版本同步；
+      - version：注册表版本号，默认 "3.5.0"（须随 package.json 版本同步；
         调用方通常显式传入，但默认值过时会让未来的调用方写入旧版本号）。
 
     返回：

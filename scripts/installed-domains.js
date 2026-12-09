@@ -47,6 +47,32 @@ function installedRegistryPath(host) {
   return path.join(hostHomes()[0], 'expert-system', 'installed-domains.json');
 }
 
+/**
+ * 合法领域 slug 集合（config/categories.json 的顶层键），与 Python 侧
+ * `installed_domains.CATEGORIES` 同源。
+ *
+ * 2026-12-08：修前 `loadInstalledDomains` 只过滤非字符串、不校验是否为合法
+ * 领域——同一份含 "bogus" 的注册表，Python 侧读出 {frontend-client}，
+ * Node 侧读出 ["frontend-client", "bogus"]，两侧口径不同。守卫白名单与
+ * 安装器 stale 清理都依赖这份集合，口径不一致会让「未装领域」的判定在
+ * 两条链路上给出不同答案。
+ *
+ * 读不到 categories.json 时返回 null：此时**不做键校验**（只过滤非字符串），
+ * 保持向后兼容；不把「配置缺失」升级成「一个域都没装」。
+ */
+function _validDomainSet() {
+  try {
+    const file = path.join(__dirname, '..', 'config', 'categories.json');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      return new Set(Object.keys(data));
+    }
+  } catch {
+    /* 配置缺失/损坏 → null，调用方按不校验处理 */
+  }
+  return null;
+}
+
 /** 读注册表；缺失 / 损坏 / 结构异常 → null（调用方按全量兼容）。 */
 function loadInstalledDomains(host) {
   const file = installedRegistryPath(host);
@@ -54,7 +80,18 @@ function loadInstalledDomains(host) {
     const raw = fs.readFileSync(file, 'utf8');
     const data = JSON.parse(raw);
     if (data && Array.isArray(data.domains)) {
-      return data.domains.filter((d) => typeof d === 'string');
+      const valid = _validDomainSet();
+      const seen = new Set();
+      const out = [];
+      for (const d of data.domains) {
+        if (typeof d !== 'string') continue;
+        // 与 Python 侧同口径：只保留合法键，去重保序
+        if (valid && !valid.has(d)) continue;
+        if (seen.has(d)) continue;
+        seen.add(d);
+        out.push(d);
+      }
+      return out;
     }
     return null;
   } catch {
@@ -70,11 +107,11 @@ function loadInstalledDomains(host) {
  *
  * @param {string[]} domains 领域 slug 列表（去重保序）。
  * @param {string} host    宿主 id（仅 'zcode'）。
- * @param {string} [version='3.4.3'] 注册表版本号。默认值须随 package.json 版本同步：
+ * @param {string} [version='3.5.0'] 注册表版本号。默认值须随 package.json 版本同步：
  *   当前唯一调用方 `install.js` 显式传入，但默认值过时会让将来的调用方写入旧版本号。
  * @returns {boolean} 写入成功返回 true；host 非法 / 写入失败返回 false（不抛）。
  */
-function writeInstalledDomains(domains, host, version = '3.4.3') {
+function writeInstalledDomains(domains, host, version = '3.5.0') {
   let target;
   try {
     target = installedRegistryPath(host);

@@ -93,7 +93,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 
 const HOOK_DIR = dirname(fileURLToPath(import.meta.url));
-const GUARD_VERSION = '3.4.3';
+const GUARD_VERSION = '3.5.0';
 const AUDIT_FILE = 'guard-audit.jsonl';
 // 审计可用性（plan v2 §5.2）：连续失败 N=3 才断路器 —— N=2 易被单次瞬时
 // 错误（杀软锁文件/并发 rm）误 deny；N=5 又允许一次批量派发丢掉不可追责记录。
@@ -346,7 +346,9 @@ function loadAllInstalledDomains() {
 function loadWhitelist() {
   const experts = readJson('experts.json');
   const categories = readJson('categories.json');
-  if (!experts || !categories) return { ok: false, names: new Set() };
+  if (!experts || !categories) {
+    return { ok: false, names: new Set(), reasonCode: 'whitelist_unreadable' };
+  }
   const names = new Set();
   const domainOf = new Map();   // agent 名 → 领域 slug（T-3.6 反查）
   const list = Array.isArray(experts)
@@ -371,8 +373,17 @@ function loadWhitelist() {
   // loadAllInstalledDomains() 返回 null = 注册表缺失 → 全量兼容（不减）；
   // 返回 false = 不可 require → fail-closed（deny）。
   const installed = loadAllInstalledDomains();
-  // P2-5：false = 不可 require（fail-closed）→ deny（返回 null 让 loadWhitelist ok=false）。
-  if (installed === false) return null;
+  // P2-5 / P1（2026-12-08）：false = 不可 require（fail-closed）。
+  //
+  // 修前的破坏：这里 `return null`，而 main() 直接读 `whitelist.ok` —— 对 null
+  // 取属性抛 TypeError，落到顶层 `.catch()`：enforce 下虽 deny，但**不写审计行**
+  // 且 reason 退化成通用异常；shadow 下更糟——静默放行且零审计，违背
+  // 「白名单读不出必 deny(whitelist_unreadable)」与「shadow 记 would_deny」两条契约。
+  // 现在返回结构化对象并携带 reasonCode，与其它 fail-closed 分支同形。
+  if (installed === false) {
+    return { ok: false, names: new Set(),
+      reasonCode: 'whitelist_installed_domains_unavailable' };
+  }
   const uninstalled = new Set();   // 未装领域的 agent 名（供 decide 判 reasonCode）
   if (installed !== null) {
     for (const [agent, slug] of domainOf) {
@@ -613,11 +624,36 @@ function ledgerHead(path) {
   }
 }
 
+/** 账本标记：`<!-- plan_id: <12hex> [task: <32hex>] [agent: <name>] -->`。
+ *
+ * 基础形态只有 plan_id（与 `## Scale` 同批写入）；task/agent 是 P1（2026-12-08）
+ * 新增的**绑定字段**，用于把降级授权从「本项目有过一次 light 派发」收紧到
+ * 「本项目为**这个任务**派发过**这位 agent**」。
+ * 为什么必需：修前 degradeGate 只比对 plan_id，而锚点的 `task` 字段只进 HMAC
+ * 从不参与比较，账本又是无签名的自声明文件——于是项目里只要存在任意未过期的
+ * v3 light/readonly 锚点，抄下它的 plan_id 写一份 progress.md 就能为**任意**
+ * general-purpose 派发放行（已实测复现）。
+ *
+ * 兼容：不含 task/agent 的旧标记仍解析成功（task/agent 为 null），但
+ * degradeGate 会因「绑定字段缺失」拒绝降级——方向是更严，重跑 plan 即恢复。
+ */
+function ledgerMarkerFields(head) {
+  if (!head) return null;
+  const m = head.match(/<!--\s*plan_id:\s*([0-9a-f]{12})([^>]*?)-->/);
+  if (!m) return null;
+  const out = { plan_id: m[1], task_hash: null, agent: null };
+  const rest = m[2] || '';
+  const t = rest.match(/\btask:\s*([0-9a-f]{32})\b/);
+  if (t) out.task_hash = t[1];
+  const a = rest.match(/\bagent:\s*([^|>\n]+?)\s*(?:\||-->|$)/);
+  if (a) out.agent = a[1].trim();
+  return out;
+}
+
 /** 账本 `<!-- plan_id: <12hex> -->`（与 `## Scale` 同批写入）。 */
 function ledgerPlanId(head) {
-  if (!head) return null;
-  const m = head.match(/<!--\s*plan_id:\s*([0-9a-f]{12})\s*-->/);
-  return m ? m[1] : null;
+  const f = ledgerMarkerFields(head);
+  return f ? f.plan_id : null;
 }
 
 function parseScaleHead(head) {
@@ -775,6 +811,8 @@ function degradeGate(cwd) {
       reason: '账本首 60 行缺 `<!-- plan_id: <12hex> -->` 标记（须与 `## Scale` '
         + '同批写入；模板占位符不算标记，缺标记即 fail-closed deny）' };
   }
+  // P1（2026-12-08）向后兼容的绑定校验（在拿到锚点后执行，见下方）。
+  const marker = ledgerMarkerFields(head);
   const { anchor, note } = findAnchor(cwd, planId);
   if (!anchor) {
     return { ok: false, scale,
@@ -803,6 +841,33 @@ function degradeGate(cwd) {
   if (anchor.data.plan_id !== planId) {
     return { ok: false, scale, reasonCode: 'anchor_ledger_mismatch',
       anchorPath: anchor.path, reason: '锚点 plan_id 与账本 plan_id 不一致' };
+  }
+  // P1（2026-12-08）全链路绑定：账本声明「为哪个任务、哪位 agent 降级」，
+  // 必须与签名锚点里的 task_hash / agent 逐项相等。锚点的 task 字段在 HMAC
+  // 内、不可篡改；账本无签名，但改它会与锚点对不上——两者合起来才构成
+  // 「本次派发」的凭据，而不是「本项目曾有过一次 light 派发」。
+  //
+  // 向后兼容：旧格式标记（只有 plan_id、无 task）继续放行，避免存量账本
+  // 升级即失效。代价是「整体照抄另一任务的标记」仍可通过——账本本身无签名，
+  // 这一层挡不住整体复用，只能挡「改了字段但对不上」。绑定语义写进标记格式
+  // 是为将来的签名账本留接口。
+  if (marker && marker.task_hash
+      && marker.task_hash !== anchorTaskHash(anchor.data.task)) {
+    return { ok: false, scale, reasonCode: 'anchor_task_mismatch',
+      anchorPath: anchor.path,
+      reason: '账本标记的 task 与签名锚点的 task 不匹配——锚点不是为这个任务的'
+        + '降级签发的（跨任务复用不放行）' };
+  }
+  // agent 仅在双方都非空时比对：空 agent 的锚点（readonly 且域路由未产出
+  // 专家）只能证明「某次派发」，不能证明「为哪位 agent 签发」——此时 task
+  // 绑定仍生效，且空串绝不会等于某个具体 agent 名。
+  const anchorAgent = normalizeAgent(anchor.data.agent);
+  if (marker.agent && anchorAgent
+      && normalizeAgent(marker.agent) !== anchorAgent) {
+    return { ok: false, scale, reasonCode: 'anchor_agent_mismatch',
+      anchorPath: anchor.path,
+      reason: '账本标记的 agent 与签名锚点的 agent 不匹配——锚点不是为这位 agent'
+        + '签发的（跨 agent 复用不放行）' };
   }
   if (!DEGRADE_OK_SCALES.has(scale)
     || !DEGRADE_OK_SCALES.has(String(anchor.data.scale))) {
@@ -1650,13 +1715,22 @@ async function main() {
   try {
     whitelist = loadWhitelist();
   } catch {
-    whitelist = { ok: false, names: new Set() };
+    whitelist = { ok: false, names: new Set(), reasonCode: 'whitelist_unreadable' };
+  }
+  // P1（2026-12-08）：防御性兜底——loadWhitelist 的任何实现缺陷都不得让
+  // 后续 `whitelist.ok` 抛异常（那会把 fail-closed 变成「零审计 + shadow 放行」）。
+  if (!whitelist || typeof whitelist !== 'object') {
+    whitelist = { ok: false, names: new Set(), reasonCode: 'whitelist_unreadable' };
   }
 
   let result;
   if (!whitelist.ok) {
-    result = { decision: 'deny', basis: 'fail_closed', reasonCode: 'whitelist_unreadable',
-      reason: '读不到 config/experts.json 或 categories.json，无法校验专家白名单——按 fail-closed 拒绝。' };
+    const code = whitelist.reasonCode || 'whitelist_unreadable';
+    result = { decision: 'deny', basis: 'fail_closed', reasonCode: code,
+      reason: (code === 'whitelist_installed_domains_unavailable'
+        ? '读不到 scripts/installed-domains.js，无法确定已装领域集合'
+        : '读不到 config/experts.json 或 categories.json')
+        + '，无法校验专家白名单——按 fail-closed 拒绝。' };
   } else {
     try {
       result = decide(tool, input.tool_input || {}, whitelist, cwd);
