@@ -111,8 +111,12 @@ def test_high_confidence_heuristic_keeps_recheck_but_dispatches():
     派发（分类正确），但 semantic_recheck 动作与 blocking 必须存在，
     提醒主控复核 top_candidates 的 score_detail。
     """
-    # 选一个高置信度、heuristic 的典型任务：域路由确定但专家词元计数
-    task = "修复用户登录接口的鉴权 bug"
+    # 选一个高置信度、heuristic 的典型任务：域路由确定但专家词元计数。
+    # 2026-12-10（X5）：原「修复用户登录接口的鉴权 bug」的专家匹配是单词面
+    # 命中（name=0/desc=1），已被低置信闸门阻断；本用例改用专家证据充分的
+    # 任务，保留「高置信+heuristic 不阻断」的契约，「单词面命中阻断」由
+    # test_claude_agents_export.py::test_login_task_plan_is_blocked 覆盖。
+    task = "用 Unity 开发一个多人在线游戏"
     plan = plan_for(task)
     domain = plan.get("domain", {})
     assert domain.get("confidence", 0.0) >= 0.5, \
@@ -133,7 +137,9 @@ def test_independence_derived_from_actual_pairing():
     场景：实施者与审查者由 `_pick_reviewer` 决定，只要两者不是同一专家，
     且审查者是独立派发，才是 L0。
     """
-    plan = plan_for("实现用户登录接口", files=6)
+    # 2026-12-10（X5）：登录任务的专家匹配是单词面命中，会被阻断；改用
+    # 专家证据充分的 game-dev 任务（本用例只测独立性字段，与任务文本无关）。
+    plan = plan_for("用 Unity 开发一个多人在线游戏", files=6)
     rv = [d for d in plan["dispatches"] if d["role"] == "reviewer"][0]
     assert "independence" in rv, "reviewer 派发缺 independence 字段"
     assert rv["independence"] in ("L0", "L1", "L2"), (
@@ -156,7 +162,8 @@ def test_reviewer_type_differs_from_implementer():
     本用例改用 6 域写任务（backend-architecture / frontend-client / game-dev），
     以覆盖 I1 约束而不依赖非工作流域的派发行为。
     """
-    for task in ("实现用户登录接口", "用 React 写一个登录表单组件",
+    for task in ("编写 API 自动化测试脚本",
+                 "设计品牌视觉识别系统与配色规范",
                  "用 Unity 开发一个多人在线游戏"):
         plan = plan_for(task, files=6)
         impl = [d for d in plan["dispatches"] if d["role"] == "implementer"]
@@ -293,7 +300,9 @@ def test_blocking_plan_keeps_orchestrator_instruction(tmp_path):
 
 def test_non_blocking_plan_keeps_three_roles(tmp_path):
     """blocking=False 的正常输入仍必须含 orchestrator + implementer + reviewer。"""
-    plan = wf.build_dispatch_plan("给登录接口加缓存", files=1,
+    # 2026-12-10（X5）：原「给登录接口加缓存」的专家匹配可能单词面命中；
+    # 改用专家证据充分的任务（本用例只测三角色齐备）。
+    plan = wf.build_dispatch_plan("用 Unity 开发一个多人在线游戏", files=1,
                                   root=str(tmp_path))
     assert not plan.get("blocking"), (
         "正常输入不得置 blocking：%r" % (plan.get("blocking"),))

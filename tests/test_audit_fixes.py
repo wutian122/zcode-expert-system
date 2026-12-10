@@ -268,8 +268,9 @@ def test_reviewer_must_be_different_domain():
 
 
 def test_plan_and_dispatch_expose_expert_display_name(tmp_path):
+    # 2026-12-10（X5）：改用专家证据充分的任务（本用例只测字段展示）
     plan = wf.build_dispatch_plan(
-        "实现用户登录接口", files=6, root=str(tmp_path))
+        "用 Unity 开发一个多人在线游戏", files=6, root=str(tmp_path))
     implementer = [d for d in plan["dispatches"] if d["role"] == "implementer"][0]
     reviewer = [d for d in plan["dispatches"] if d["role"] == "reviewer"][0]
     assert implementer["display_name"] == implementer["subagent_type"]

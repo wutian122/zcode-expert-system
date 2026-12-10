@@ -1,0 +1,65 @@
+// 由 scripts/workflow_emit.py 从 templates/workflows/bug-solutions.js.tmpl 渲染
+// Bug 支路 Phase 3：方案会诊（2-3 位专家并行出方案）。双确认在 Workflow 外：
+// 老板先选 A/B/C，再给「执行/开始/修」级别的确认词后，才允许进入 TDD 实施。
+export const meta = {
+  name: 'zes-bug-solutions',
+  description: 'ZES Bug 方案会诊：多专家并行出 2-3 套修复方案（分级 + 副作用自查）',
+  phases: [
+    { title: 'Bug 方案会诊', detail: '多专家并行出方案（只读）' },
+  ],
+}
+
+const TASK = __TASK_JSON__
+const ROOT = __ROOT_JSON__
+const FINDINGS = __FINDINGS_JSON__
+const ROLE_PREFIX = __ROLE_PREFIX_JSON__
+const DEBUG_SKILL = __DEBUG_SKILL_JSON__
+
+const SOLUTION_SCHEMA = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', description: '方案名称（一句话）' },
+    approach: { type: 'string', description: '做法与改动范围' },
+    severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'], description: '缺陷分级' },
+    risks: { type: 'array', items: { type: 'string' }, description: '风险清单' },
+    side_effect_selfcheck: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '副作用自查：下游/行为反转/组合影响/阻断级风险，逐类给结论',
+    },
+    effort: { type: 'string', description: '工作量估计' },
+    test_strategy: { type: 'string', description: '失败测试怎么先写（RED）与如何验证 GREEN' },
+    rollback: { type: 'string', description: '回滚方式' },
+    why_best: { type: 'string', description: '为什么推荐/不推荐这套方案（对照其他方案）' },
+  },
+  required: ['name', 'approach', 'severity', 'risks', 'side_effect_selfcheck',
+             'effort', 'test_strategy', 'rollback', 'why_best'],
+}
+
+function buildPrompt(angle) {
+  return `${ROLE_PREFIX}\n---\n${DEBUG_SKILL}\n---\n\n` +
+    `Bug 任务：${TASK}\n项目根：${ROOT}\n` +
+    `根因调查结论（主控汇总，仅供参考；未核实的一律标推断）：\n${FINDINGS || '（未提供：以你自己的只读核对为准，结论带 file:line）'}\n\n` +
+    `你是方案会诊者（只读，不得实施任何修复、不得写任何文件）。从「${angle}」视角给出 1 套完整方案：\n` +
+    `1) 方案名、做法与改动范围；\n` +
+    `2) 缺陷分级（critical/high/medium/low）与依据；\n` +
+    `3) 副作用自查必须逐类回答：下游影响、行为反转、与其他改动的组合影响、阻断级风险；\n` +
+    `4) 工作量、测试策略（先写什么失败测试）、回滚方式；\n` +
+    `5) 明确说明与其他可能方案相比为什么推荐或不推荐。\n` +
+    `遵守调试技能的 Iron Law：无根因不修复；你的方案必须建立在已验证的根因上，根因未证实则如实标注。\n` +
+    `流程契约优先于专家人格。`
+}
+
+phase('Bug 方案会诊')
+const results = await parallel([
+__EXPERT_THUNKS__
+])
+
+const solutions = results.filter(Boolean)
+return {
+  task: TASK,
+  solutions,
+  expected: __EXPERT_COUNT__,
+  received: solutions.length,
+  note: '双确认（①老板选方案 A/B/C；②老板明确确认执行）在 Workflow 外由主控完成；未确认不得改码',
+}

@@ -419,6 +419,25 @@ node "<pluginRoot>/hooks/guard-dispatch.mjs" --doctor --host=zcode
 安装器把 `guard.key` 与 `mode.default` 写入 `~/.zcode/expert-system/guard/`
 一次，**重装不覆盖**（换密钥会让存量锚点全部失效，也会抹掉老板的手工模式选择）。
 
+## 🧩 Claude Code Desktop 编排适配层
+
+九阶段工作流与专家体系可以接入 Claude Code Desktop 的 Workflow（Ultracode）编排：Workflow 的 `agent()` 用 `agentType` 直接派发本仓库的注册专家。
+
+- **专家注册**：`node scripts/claude-agents.js install --domains <slug,...|all> --experts <id,...|all>`
+  把专家导出为项目级 `.claude/agents/<expert-id>.md`（ASCII id 作子代理名，中文名进 description）。
+  支持按域安装、域内专家级启用/禁用、按注册表清单卸载、`--dry-run` 零写入。
+- **Workflow 脚本生成**：`python scripts/workflow_emit.py <stage> ...` 渲染 8 类阶段脚本
+  （S1 设计 / S2 规格 / S5 实施 / S6 审查 / S8 归档 / Bug 调查 / Bug 方案会诊 / Bug 证据核对），
+  专家 id 以**字面量**写入 `agentType`，满足派发守卫的静态校验。
+- **门禁不变**：每段 Workflow 之后在主控侧跑 `scripts/workflow_check.py`，rc=0/1/2 语义不变；
+  账本、任务勾选与状态机仍由主控写入（唯一写者）。
+- **守卫（可选）**：`docs/claude-code-settings.example.json` 提供 Claude Code 的
+  PreToolUse（matcher `Agent|Task|Workflow`）挂载样例，先 shadow 观测再切 enforce。
+- **注意**：agent 注册表在会话启动时快照，部署后需**新开会话**；`.claude/agents/`、
+  `.claude/workflows/` 是本地部署产物（已在 `.gitignore`）。
+
+完整设计与取舍见 `docs/claude-code-ultracode-fusion.md`。
+
 ## 📄 许可证
 
 本项目基于 [MIT 许可证](LICENSE) 开源。

@@ -1,0 +1,70 @@
+// 由 scripts/workflow_emit.py 从 templates/workflows/bug-evidence.js.tmpl 渲染
+// Bug 证据核对：只读审校计划文档的 `## Bug Investigation` 段（G3 的 Bug 专项证据）。
+// 机械判定复用 scripts/workflow_check.py（bug 模式），本段只负责解释缺口与修复动作。
+export const meta = {
+  name: 'zes-bug-evidence',
+  description: 'ZES Bug 证据核对：跑 workflow_check 的 bug 模式，逐项给出 ## Bug Investigation 修复动作',
+  phases: [
+    { title: 'Bug 证据核对', detail: '只读核对 9 个证据位' },
+  ],
+}
+
+const TASK = __TASK_JSON__
+const PLAN = __PLAN_JSON__
+const ROOT = __ROOT_JSON__
+const TOOL_ROOT = __TOOL_ROOT_JSON__
+const REVIEW_PREFIX = __REVIEW_ROLE_JSON__
+const EVIDENCE_TOKENS = __EVIDENCE_TOKENS_JSON__
+
+const EVIDENCE_SCHEMA = {
+  type: 'object',
+  properties: {
+    ready: { type: 'boolean', description: '证据是否齐备（rc=0 或仅剩与本段无关的 WARN）' },
+    check_rc: { type: 'number', description: 'workflow_check.py --scale bug 的退出码' },
+    failed_items: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          detail: { type: 'string' },
+        },
+        required: ['id', 'detail'],
+      },
+      description: '与 S3.BUG_EVIDENCE 相关的 FAIL/WARN 项',
+    },
+    fixes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          token: { type: 'string', description: '对应证据位（入口分诊/根因/假设/…）' },
+          action: { type: 'string', description: '该补什么，带 file:line 或命令' },
+        },
+        required: ['token', 'action'],
+      },
+    },
+    notes: { type: 'string' },
+  },
+  required: ['ready', 'check_rc', 'failed_items', 'fixes', 'notes'],
+}
+
+phase('Bug 证据核对')
+const review = await agent(
+  `${REVIEW_PREFIX}\n---\n总任务：${TASK}\n计划文档：${PLAN}\n项目根：${ROOT}\n\n` +
+  `你是 Bug 证据的独立核对者，只读，不得修改任何文件。执行：\n` +
+  `1) 跑 python ${TOOL_ROOT}/scripts/workflow_check.py --scale bug --root ${ROOT} --plan ${PLAN} --json，记录退出码；\n` +
+  `2) 只筛选与 S3.BUG_EVIDENCE 相关的 FAIL/WARN（缺失证据/占位语/9 块同文）；其余阶段的失败不在本段职责内，忽略即可；\n` +
+  `3) 对照 9 个证据位（${EVIDENCE_TOKENS.join('、')}）逐项检查计划文档的 ## Bug Investigation 段，` +
+  `给出「该补什么」的具体动作（引用 file:line 或给出命令），不要笼统说「补充证据」；\n` +
+  `4) ready 仅在 rc=0（或仅剩与本段无关的 WARN）且 9 个证据位都有可核验内容时为 true。\n` +
+  `流程契约优先于专家人格。`,
+  {
+    agentType: '__EXPERT_ID__',
+    label: __EXPERT_LABEL_JSON__,
+    phase: 'Bug 证据核对',
+    schema: EVIDENCE_SCHEMA,
+  }
+)
+
+return { review, plan: PLAN, note: '证据修复由主控/实施者落盘，本段只读' }

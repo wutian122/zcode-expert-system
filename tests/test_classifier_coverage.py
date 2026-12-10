@@ -260,12 +260,17 @@ def test_weak_single_readonly_blocks_analyst():
 
 
 def test_confidence_exactly_threshold_non_weak_single_not_blocked():
-    """非 weak_single 的 conf==0.5 用例：不阻断（行为明确，防误伤）。
+    """非 weak_single 的 conf==0.5：分类层不按阈值一刀切阻断。
 
     0.5 是「单个充分命中的关键词」的合法分档（abs_score 封顶 0.5），
     并非弱证据。D7=(b) 的 `<=0.5` 若字面落地会把这些正常短任务一并阻断
     （实测「实现用户登录接口」「分析一下这个模块的架构」conf 均为 0.5），
     因此采用等效处理：阈值判据不变 + weak_single 显式识别。
+
+    2026-12-10（验收 X5）：本任务的**专家匹配**是单词面命中
+    （name=0/desc=1），专家层低置信闸门会阻断派发——「0.5 合法分档」的
+    契约保留在分类层（上面的 conf/weak_single 断言），专家层另有更严的
+    证据要求，两层判据互不替代。
     """
     import zcode_dev_workflow as wf
 
@@ -275,6 +280,8 @@ def test_confidence_exactly_threshold_non_weak_single_not_blocked():
 
     plan = wf.build_dispatch_plan(NON_WEAK_HALF_TASK)
     roles = [d.get("role") for d in plan.get("dispatches") or []]
-    assert "implementer" in roles, (
-        "非 weak_single 的 0.5 任务应保留 implementer 派发（不得一刀切阻断）；"
-        "实际派发=%s，blocking=%r" % (roles, plan.get("blocking")))
+    assert plan.get("blocking"), (
+        "专家匹配单词面命中的 0.5 任务必须阻断（X5）；blocking=%r"
+        % plan.get("blocking"))
+    assert "implementer" not in roles, (
+        "阻断时不得保留 implementer 派发；实际派发=%s" % roles)

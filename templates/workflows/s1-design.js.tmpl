@@ -1,0 +1,49 @@
+// 由 scripts/workflow_emit.py 从 templates/workflows/s1-design.js.tmpl 渲染
+// 阶段：S1 需求澄清与方案设计（G1，停老板）。本段只返回设计文本，不写任何文件（R3/W2）。
+export const meta = {
+  name: 'zes-s1-design',
+  description: 'ZES S1 设计会诊：多领域专家并行出方案，返回给主控分节展示给老板批准',
+  phases: [
+    { title: 'S1 设计', detail: '领域专家并行出方案' },
+  ],
+}
+
+const TASK = __TASK_JSON__
+const SCALE = __SCALE_JSON__
+const ROLE_PREFIX = __ROLE_PREFIX_JSON__
+const EXPECTED = __EXPERT_COUNT__
+
+const DESIGN_SCHEMA = {
+  type: 'object',
+  properties: {
+    approach: { type: 'string', description: '方案名称（一句话）' },
+    summary: { type: 'string', description: '方案摘要（3-5 句）' },
+    pros: { type: 'array', items: { type: 'string' }, description: '2-4 条优点' },
+    cons: { type: 'array', items: { type: 'string' }, description: '2-4 条缺点，与优点对照' },
+    acceptance: { type: 'array', items: { type: 'string' }, description: '可验收的验收标准' },
+    not_included: { type: 'array', items: { type: 'string' }, description: '明确不包含什么' },
+    risks: { type: 'array', items: { type: 'string' }, description: '主要风险' },
+  },
+  required: ['approach', 'summary', 'pros', 'cons', 'acceptance', 'not_included', 'risks'],
+}
+
+function buildPrompt(angle) {
+  return `${ROLE_PREFIX}\n---\n任务原文：${TASK}\n\n你从「${angle}」视角给出 1 套完整方案。硬性要求：\n1) 方案名称与一句话摘要；\n2) 2-4 条优点、2-4 条缺点（相互对照，不堆砌）；\n3) 可验收的验收标准（每条可机械或人工判定）；\n4) 明确「不包含什么」；\n5) 主要风险。\n\nS1 硬约束：不得写任何文件、不得开始实施；只返回结构化结果。流程契约优先于专家人格。`
+}
+
+phase('S1 设计')
+const results = await parallel([
+__EXPERT_THUNKS__
+])
+
+const designs = results.filter(Boolean)
+return {
+  task: TASK,
+  scale: SCALE,
+  designs,
+  expected: EXPECTED,
+  received: designs.length,
+  note: designs.length < EXPECTED
+    ? '部分专家未返回（被跳过或失败）：主控须补派或显式说明降级'
+    : null,
+}

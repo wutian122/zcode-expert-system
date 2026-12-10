@@ -251,7 +251,7 @@ python "${ZCODE_PLUGIN_ROOT:-$HOME/.zcode}/skills/zcode-expert-system/scripts/wo
 
 ### 守卫能力边界（v3.5.2，别把门槛当边界）
 
-- **是**：拦截「非注册专家名」的 `Agent`/`Task`/`Workflow` 派发；enforce 下空/坏 stdin 与
+- **是**：拦截「非注册专家名」的 `Agent`/`Task`/`Workflow` 派发；白名单同时接受专家中文 `name`（ZCode）与 ASCII `id`（Claude Code 适配层，2026-12-09）；已装领域优先读项目级 `.claude/agents/.zes-registry.json`（2026-12-10 验收 X2：与路由侧同源，守卫不再只看 ZCode 注册表）；Workflow 的 `scriptPath` 会读取文件做与内联 script 相同的静态校验（`name` 预设名仍拒绝）；`resumeFromRunId` 一律拒绝（含同时提供 script，X6）；enforce 下空/坏 stdin 与
   审计不可用一律 fail-closed；`general-purpose` 需签名锚点 + 账本 `plan_id` 双链才降级。
   账本标记可携带 `task:`（及可选 `agent:`）绑定：**声明了就必须与锚点一致**，否则 deny
   （`anchor_task_mismatch` / `anchor_agent_mismatch`）。旧格式（只有 `plan_id`）仍放行——

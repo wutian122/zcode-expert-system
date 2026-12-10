@@ -112,7 +112,7 @@ const SCALE_LABEL = {
 const DEGRADE_OK_SCALES = new Set(['readonly', 'light']);
 
 /** 宿主 id（与安装器 `--targets` 同词表）。v3.4.0 起仅适配 ZCode。 */
-const HOST_IDS = ['zcode'];
+const HOST_IDS = ['zcode', 'claude-code'];
 /** 宿主用户级目录（仅 ZCode）。 */
 const HOST_HOME_DIRS = ['.zcode'];
 /** 宿主自有 env 信号：有其一即视为「显式声明了宿主」。
@@ -124,6 +124,11 @@ const HOST_HOME_DIRS = ['.zcode'];
 const HOST_ENV_SIGNALS = [
   ['zcode', ['ZCODE_PLUGIN_ROOT', 'ZCODE_HOME', 'ZCODE_SESSION_ID',
              'ZCODE_RUNTIME_ENV', 'ZCODE_APP_VERSION']],
+  // 2026-12-10（验收 X-宿主）：Claude Code 会话此前被判 unknown → 审计记
+  // host=zcode/legacy，策略与审计误归属。AI_AGENT/CLAUDE_CODE_SESSION_ID 是
+  // Claude Code 运行时特有；ZCode 注入的 CLAUDE_PROJECT_DIR 等兼容变量不在名单。
+  // zcode 信号排前：两宿主变量同时出现时仍判 zcode（主宿主）。
+  ['claude-code', ['AI_AGENT', 'CLAUDE_CODE_SESSION_ID']],
 ];
 /** 无任何显式信号时的目录推断顺序（仅 zcode）。 */
 const HOST_INFER_ORDER = ['zcode'];
@@ -327,7 +332,7 @@ function installedDomainsModule() {
  * P2-5：installed-domains.js 不可 require → 返回 false（fail-closed，区别于 null=宿主缺失）。
  * 返回 Set<slug> 表示已装领域；false 表示不可 require（调用方须 deny）。
  */
-function loadAllInstalledDomains() {
+function loadAllInstalledDomains(cwd) {
   const mod = installedDomainsModule();
   if (!mod || typeof mod.loadAllInstalledDomains !== 'function') {
     try {
@@ -336,14 +341,14 @@ function loadAllInstalledDomains() {
     return false;
   }
   try {
-    return mod.loadAllInstalledDomains();
+    return mod.loadAllInstalledDomains(cwd);
   } catch {
     // P2-5：require 成功但调用异常同样 fail-closed。
     return false;
   }
 }
 
-function loadWhitelist() {
+function loadWhitelist(cwd) {
   const experts = readJson('experts.json');
   const categories = readJson('categories.json');
   if (!experts || !categories) {
@@ -353,13 +358,21 @@ function loadWhitelist() {
   const domainOf = new Map();   // agent 名 → 领域 slug（T-3.6 反查）
   const list = Array.isArray(experts)
     ? experts : (experts.experts || []);
+  // 2026-12-09（Claude Code 适配层）：同一注册表有两套派发标识——
+  //   ZCode：专家中文 name（如「后端架构师」）；
+  //   Claude Code：专家 ASCII id（如 expert-engineering-backend-architect，
+  //                Workflow 的 agentType 用它以规避非 ASCII 命名限制）。
+  // 两者都必须通过白名单主门；id 同样进 domainOf 供未装领域收窄。
+  const addName = (value, slug) => {
+    if (typeof value !== 'string' || !value.trim()) return;
+    const key = value.trim();
+    names.add(key);
+    if (typeof slug === 'string' && slug) domainOf.set(key, slug);
+  };
   for (const e of list) {
-    if (e && typeof e.name === 'string' && e.name.trim()) {
-      names.add(e.name.trim());
-      if (typeof e.category === 'string' && e.category) {
-        domainOf.set(e.name.trim(), e.category);
-      }
-    }
+    if (!e || typeof e !== 'object') continue;
+    addName(e.name, e.category);
+    addName(e.id, e.category);
   }
   for (const [slug, v] of Object.entries(categories)) {
     const mgr = v && typeof v === 'object' ? v.manager : '';
@@ -372,7 +385,10 @@ function loadWhitelist() {
   // T-3.6（§3.6.1）：全集减去「未装领域的 manager + expert_ids」。
   // loadAllInstalledDomains() 返回 null = 注册表缺失 → 全量兼容（不减）；
   // 返回 false = 不可 require → fail-closed（deny）。
-  const installed = loadAllInstalledDomains();
+  // 2026-12-10（验收 X2）：cwd 传入后优先读 Claude Code 项目级部署注册表
+  // `<cwd>/.claude/agents/.zes-registry.json`（存在即以其为准）——与路由侧
+  // zcode_expert_system._claude_installed_domains() 同源，消除双实现漂移。
+  const installed = loadAllInstalledDomains(cwd);
   // P2-5 / P1（2026-12-08）：false = 不可 require（fail-closed）。
   //
   // 修前的破坏：这里 `return null`，而 main() 直接读 `whitelist.ok` —— 对 null
@@ -1015,17 +1031,61 @@ function decide(tool, input, whitelist, cwd) {
     reason: denyReason(raw, whitelist.names) };
 }
 
+const MAX_WORKFLOW_SCRIPT_BYTES = 2 * 1024 * 1024;   // 2 MiB
+
+/** 读取 scriptPath 指向的脚本正文：只读、限大小、fail-closed。
+ *
+ * 2026-12-09（P3 · Claude Code 适配）：修前 scriptPath 一律拒绝；现在允许，
+ * 但读取文件后走与内联 script **完全相同**的静态校验——放行的是「文件里
+ * 每个 agent(...) 都是注册专家的字面量 agentType」这一事实，而不是
+ * 「提供了路径」。读取失败/非普通文件/超过大小上限一律 deny。 */
+function loadWorkflowScriptFile(scriptPath, cwd) {
+  try {
+    const abs = resolve(cwd || process.cwd(), String(scriptPath));
+    const st = statSync(abs);
+    if (!st.isFile() || st.size > MAX_WORKFLOW_SCRIPT_BYTES) {
+      return { ok: false, reasonCode: 'workflow_script_unreadable',
+        reason: `Workflow scriptPath 不是普通文件或超过 ${MAX_WORKFLOW_SCRIPT_BYTES} 字节：${scriptPath}` };
+    }
+    return { ok: true, script: readFileSync(abs, 'utf8') };
+  } catch (err) {
+    return { ok: false, reasonCode: 'workflow_script_unreadable',
+      reason: `Workflow scriptPath 无法读取（${(err && err.code) || 'read_error'}）：${scriptPath}` };
+  }
+}
+
 function decideWorkflow(input, whitelist, cwd) {
   if (!input || typeof input !== 'object') {
     return { decision: 'deny', basis: 'workflow', reasonCode: 'empty_input',
       reason: 'Workflow 调用缺 tool_input，无法判定。' };
   }
-  if (input.scriptPath || input.name) {
-    return { decision: 'deny', basis: 'workflow', reasonCode: 'workflow_script_path_or_name',
-      reason: 'Workflow 使用 scriptPath/name——无法读取脚本正文做静态校验，一律拒绝。'
-        + '请改用内联 script 并显式 agentType。' };
+  // 2026-12-10（验收 X6）：resume 判定提到脚本分支之前——修前
+  // resumeFromRunId + 合法 script 同时提供会走脚本分支直接放行，
+  // 而续跑实际沿用缓存、不重新执行被校验的脚本。
+  if (input.resumeFromRunId) {
+    return { decision: 'deny', basis: 'workflow', reasonCode: 'workflow_resume_unverifiable',
+      reason: 'Workflow 续跑（resumeFromRunId）无法回读原 run 的 agentType 集合做校验——'
+        + '按 fail-closed 拒绝（即使同时提供了 script：续跑走缓存，不重新执行脚本）。'
+        + '请去掉 resumeFromRunId，改用内联 script 并显式 agentType 重跑。' };
   }
-  const script = input.script;
+  // 预设 name 无法定位脚本文件，仍拒绝（可改用内联 script 或 scriptPath）。
+  if (input.name) {
+    return { decision: 'deny', basis: 'workflow', reasonCode: 'workflow_script_name_unverifiable',
+      reason: 'Workflow 使用预设 name——无法定位脚本文件做静态校验，一律拒绝。'
+        + '请改用内联 script 或 scriptPath（守卫会读取文件校验）。' };
+  }
+  // 内联 script 优先；否则读取 scriptPath 指向的文件，走同一套校验。
+  let script = input.script;
+  let scriptSource = 'inline';
+  if (!(typeof script === 'string' && script.length) && input.scriptPath) {
+    const file = loadWorkflowScriptFile(input.scriptPath, cwd);
+    if (!file.ok) {
+      return { decision: 'deny', basis: 'workflow', reasonCode: file.reasonCode,
+        reason: file.reason };
+    }
+    script = file.script;
+    scriptSource = 'file';
+  }
   if (typeof script === 'string' && script.length) {
     let gate = null;   // 懒算：脚本里没有 general-purpose 就不读盘
     const calls = script.split(/\bagent\s*\(/).slice(1);
@@ -1049,12 +1109,21 @@ function decideWorkflow(input, whitelist, cwd) {
             reason: `Workflow script 内 general-purpose 仅 light/readonly 且需签名锚点+账本 plan_id 双链：${gate.reason}。`,
             scale: gate.scale, anchorPath: gate.anchorPath };
         }
+      } else if (whitelist.uninstalled && whitelist.uninstalled.has(agent)) {
+        // 2026-12-10（验收 X3）：与 decide() 的 :1016-1021 同构——未装领域
+        // 必须报 domain_not_installed，而不是笼统的 unregistered_subagent。
+        // 修前 Workflow 路径漏了这条回查，审计 reason_code 失真、近似建议误导。
+        const slug = whitelist.domainOf ? whitelist.domainOf.get(agent) : '';
+        const cn = (whitelist.catName && whitelist.catName.get(slug)) || slug;
+        return { decision: 'deny', basis: 'workflow', reasonCode: 'domain_not_installed',
+          reason: `Workflow script 内领域「${cn}」未安装，拒绝派发 ${agent}。请先安装该领域。` };
       } else if (!whitelist.names.has(agent)) {
         return { decision: 'deny', basis: 'workflow', reasonCode: 'unregistered_subagent',
           reason: denyReason(m[2], whitelist.names) };
       }
     }
-    return { decision: 'allow', basis: 'workflow', reasonCode: 'workflow_literal_agent_type' };
+    return { decision: 'allow', basis: 'workflow', reasonCode: 'workflow_literal_agent_type',
+      reason: `Workflow 脚本（${scriptSource}）的 ${calls.length} 个 agent(...) 均为注册专家` };
   }
   if (input.resumeFromRunId) {
     // 续跑沿用「首次已校验脚本」的前提，守卫无法验证：dispatch.json 不记录
@@ -1079,6 +1148,13 @@ function auditDirInfo() {
   if (process.env.ZES_GUARD_LOG_DIR) {
     return { dir: process.env.ZES_GUARD_LOG_DIR, source: 'env' };
   }
+  // 2026-12-10（验收 X-宿主）：Claude Code 会话写自己的目录，不再落进
+  // ~/.zcode（否则审计与 doctor 的 AUDIT_DIR 误归属到 ZCode）。
+  try {
+    if (hostIdentity().host === 'claude-code') {
+      return { dir: join(homedir(), '.claude', 'zes-guard'), source: 'claude-code' };
+    }
+  } catch { /* 判定失败按 zcode 兜底 */ }
   return { dir: guardDirOfHost(), source: 'zcode' };
 }
 
@@ -1713,7 +1789,7 @@ async function main() {
     ? input.cwd : process.cwd());
   let whitelist;
   try {
-    whitelist = loadWhitelist();
+    whitelist = loadWhitelist(cwd);
   } catch {
     whitelist = { ok: false, names: new Set(), reasonCode: 'whitelist_unreadable' };
   }

@@ -45,15 +45,19 @@ __all__ = [
 ]
 
 # 显式宿主信号（与 hooks/guard-dispatch.mjs 的 HOST_ENV_SIGNALS 逐字一致）。
+# 2026-12-10：加 claude-code 信号（验收 X-宿主）——ZCode 注入的是
+# CLAUDE_PROJECT_DIR 等兼容变量（不在名单内）；AI_AGENT / CLAUDE_CODE_SESSION_ID
+# 是 Claude Code 运行时会话特有。zcode 排前，两宿主变量同时出现仍判 zcode。
 HOST_ENV_SIGNALS = (
     ("zcode", ("ZCODE_PLUGIN_ROOT", "ZCODE_HOME", "ZCODE_SESSION_ID",
                "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION")),
+    ("claude-code", ("AI_AGENT", "CLAUDE_CODE_SESSION_ID")),
 )
 
 # 无显式信号时的目录推断顺序（对齐 hooks/guard-dispatch.mjs 的 HOST_INFER_ORDER）。
 HOST_INFER_ORDER = ("zcode",)
 
-_HOST_IDS = ("zcode",)
+_HOST_IDS = ("zcode", "claude-code")
 
 
 def _home() -> str:

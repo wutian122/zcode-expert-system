@@ -405,7 +405,8 @@ def _plan_in(dirpath):
     orig = os.getcwd()
     try:
         os.chdir(str(dirpath))
-        p = wf.build_dispatch_plan("实现用户登录接口", files=5)
+        # 2026-12-10（X5）：改用专家证据充分的任务（本组用例只测 git 独立性）
+        p = wf.build_dispatch_plan("用 Unity 开发一个多人在线游戏", files=5)
         rev = [d for d in p["dispatches"] if d.get("role") == "reviewer"][0]
         return p, rev
     finally:

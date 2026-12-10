@@ -400,9 +400,12 @@ def test_audit_marks_explicit_host_source(sandbox):
     assert rec["mode"] == "shadow"
 
 
-@pytest.mark.parametrize("removed", ["claude-code", "qoder"])
+@pytest.mark.parametrize("removed", ["qoder"])
 def test_audit_ignores_removed_host_force(sandbox, removed):
-    """`ZES_GUARD_HOST=<已移除宿主>` 不生效：审计仍记 zcode、落 ~/.zcode。"""
+    """`ZES_GUARD_HOST=<不支持宿主>` 不生效：审计仍记 zcode、落 ~/.zcode。
+
+    2026-12-10：参数列表移除 claude-code——它已恢复为合法宿主（见下一条用例）。
+    """
     env, home = sandbox
     p = run_guard(unregistered_dispatch(), dict(env, ZES_GUARD_HOST=removed))
     assert p.returncode == 0
@@ -411,6 +414,18 @@ def test_audit_ignores_removed_host_force(sandbox, removed):
     assert rec["host_source"] == "legacy"
     assert not (home / ".claude" / "expert-system").exists()
     assert not (home / ".qoder" / "expert-system").exists()
+
+
+def test_audit_accepts_claude_code_host(sandbox):
+    """2026-12-10（验收 X-宿主）：claude-code 是合法宿主，审计落 ~/.claude/zes-guard。"""
+    env, home = sandbox
+    p = run_guard(unregistered_dispatch(), dict(env, ZES_GUARD_HOST="claude-code"))
+    assert p.returncode == 0
+    f = home / ".claude" / "zes-guard" / "guard-audit.jsonl"
+    assert f.is_file(), "claude-code 会话的审计应落 ~/.claude/zes-guard"
+    rec = json.loads(f.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["host"] == "claude-code"
+    assert rec["host_source"] == "explicit"
 
 
 def test_audit_marks_legacy_source_when_inferred(sandbox):

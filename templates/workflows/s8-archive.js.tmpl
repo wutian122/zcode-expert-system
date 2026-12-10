@@ -1,0 +1,70 @@
+// 由 scripts/workflow_emit.py 从 templates/workflows/s8-archive.js.tmpl 渲染
+// 阶段：S8 规格同步与归档（G8b，停老板）的**归档前只读审校**。
+// 机械动作（sync-specs / archive-change / set-status）由主控亲跑；本段只产出证据与阻断项。
+export const meta = {
+  name: 'zes-s8-archive',
+  description: 'ZES S8 归档前只读审校：delta 完整性、任务完成度、PARKED、归档冲突',
+  phases: [
+    { title: 'S8 归档审校', detail: '只读核对归档前置条件' },
+  ],
+}
+
+const TASK = __TASK_JSON__
+const CHANGE = __CHANGE_JSON__
+const PLAN = __PLAN_JSON__
+const ROOT = __ROOT_JSON__
+const TOOL_ROOT = __TOOL_ROOT_JSON__
+const STAGE_CONTRACT = __STAGE_CONTRACT_JSON__
+const REVIEW_PREFIX = __REVIEW_ROLE_JSON__
+
+const ARCHIVE_SCHEMA = {
+  type: 'object',
+  properties: {
+    ready_to_archive: { type: 'boolean', description: '是否满足归档前置条件（按证据判断）' },
+    blockers: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['tasks_incomplete', 'delta_unsynced', 'parked', 'archive_conflict', 'spec_inconsistent', 'unverifiable'] },
+          detail: { type: 'string' },
+          fix: { type: 'string', description: '建议的修复动作' },
+        },
+        required: ['kind', 'detail'],
+      },
+    },
+    checks: {
+      type: 'object',
+      properties: {
+        tasks_completed: { type: 'string', description: '形如 "12/12"（只认 x/X）' },
+        delta_paths: { type: 'array', items: { type: 'string' }, description: 'existingOutputPaths 的实际值' },
+        duplicate_blocks: { type: 'number', description: '主 spec 中疑似重复的 ### 块数量（sync 幂等性预检）' },
+        archive_target_exists: { type: 'boolean' },
+        parked_found: { type: 'boolean' },
+      },
+      required: ['tasks_completed', 'delta_paths', 'duplicate_blocks', 'archive_target_exists', 'parked_found'],
+    },
+    notes: { type: 'string' },
+  },
+  required: ['ready_to_archive', 'blockers', 'checks', 'notes'],
+}
+
+phase('S8 归档审校')
+const review = await agent(
+  `${REVIEW_PREFIX}\n---\n${STAGE_CONTRACT}\n---\n总任务：${TASK}\nOpenSpec change：${CHANGE}\n计划文档：${PLAN || '（未提供）'}\n项目根：${ROOT}\n\n` +
+  `你是归档前的独立审校者，只读，不得修改任何文件、不得执行 sync-specs / archive-change / set-status。\n` +
+  `引擎路径：python ${TOOL_ROOT}/scripts/openspec_engine.py（阶段契约里的占位路径以此为准）。按上面的 S8 阶段契约核对：\n` +
+  `1) openspec_engine.py list 的完成度（只认 x/X）与 status --change 的 existingOutputPaths；\n` +
+  `2) 每个 delta capability 与 openspec/specs/<capability>/spec.md 的差异（未同步/冲突/重复块）；\n` +
+  `3) 归档目标 openspec/changes/archive/<date>-${CHANGE}/ 是否已存在；\n` +
+  `4) PARKED 残留（账本/计划文档）与七条件证据是否可核。\n` +
+  `查不到的项如实记 unverifiable，不得猜测；ready_to_archive 只在证据齐备且无阻断时为 true。\n流程契约优先于专家人格。`,
+  {
+    agentType: '__EXPERT_ID__',
+    label: __EXPERT_LABEL_JSON__,
+    phase: 'S8 归档审校',
+    schema: ARCHIVE_SCHEMA,
+  }
+)
+
+return { review, change: CHANGE, note: '机械同步与归档由主控在 Workflow 外执行' }

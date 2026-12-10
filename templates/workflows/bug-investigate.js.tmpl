@@ -1,0 +1,52 @@
+// 由 scripts/workflow_emit.py 从 templates/workflows/bug-investigate.js.tmpl 渲染
+// Bug 支路 Phase 1/2：多视角并行只读取证（根因调查）。双确认在 Workflow 外。
+export const meta = {
+  name: 'zes-bug-investigate',
+  description: 'ZES Bug 根因调查：报错/复现/变更考古/调用链四视角并行只读取证',
+  phases: [
+    { title: 'Bug 根因调查', detail: '多视角并行只读取证' },
+  ],
+}
+
+const TASK = __TASK_JSON__
+const ROLE_PREFIX = __ROLE_PREFIX_JSON__
+
+const FINDING_SCHEMA = {
+  type: 'object',
+  properties: {
+    phase: { type: 'string', description: '对应 systematic-debugging 的阶段（根因调查/模式分析）' },
+    evidence: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          file: { type: 'string' },
+          line: { type: 'number' },
+          fact: { type: 'string' },
+        },
+        required: ['file', 'fact'],
+      },
+      description: '带 file:line 的事实证据',
+    },
+    root_cause_hypothesis: { type: 'string', description: '若你这一视角能定位根因，写单一假设「X 是根因因为 Y」；不能则写空串' },
+    repro: { type: 'string', description: '复现步骤/命令（若做了复现）' },
+    notes: { type: 'string' },
+  },
+  required: ['phase', 'evidence', 'root_cause_hypothesis', 'repro', 'notes'],
+}
+
+function buildPrompt(angle) {
+  return `${ROLE_PREFIX}\n---\nBug 任务：${TASK}\n\n你是根因调查者，只读，不得修改任何文件、不得实施修复。你负责「${angle}」这一视角：\n1) 收集带 file:line 的事实证据；\n2) 不做猜测式结论：不能复现就说需要更多数据；\n3) 若能定位，给出单一根因假设「X 是根因因为 Y」，并给出最小验证方法；\n4) 明确列出你的视角未能覆盖的部分。\n流程契约优先于专家人格。`
+}
+
+phase('Bug 根因调查')
+const findings = await parallel([
+__INVESTIGATOR_THUNKS__
+])
+
+const ok = findings.filter(Boolean)
+return {
+  task: TASK,
+  findings: ok,
+  note: 'Phase 3 假设验证与双确认由主控在 Workflow 外执行；本段只产出只读证据',
+}

@@ -78,6 +78,20 @@ python -m pytest tests/test_workflow_check_gates.py::test_xxx -q
 node hooks/guard-dispatch.mjs --doctor --host=zcode
 ```
 
+Claude Code Desktop 编排适配层（只写项目级 `.claude/agents/`，不碰 `~/.zcode`）：
+
+```bash
+node scripts/claude-agents.js install --domains backend-architecture --experts all   # 按域/按专家部署
+node scripts/claude-agents.js list                                                    # 查看已部署
+node scripts/claude-agents.js uninstall --domains backend-architecture --dry-run      # 按注册表清单卸载
+python scripts/workflow_emit.py s1-design --task "<任务>" --expert <专家id> --root <项目根>  # 渲染 Workflow 脚本
+python scripts/workflow_emit.py s2-spec --task "<任务>" --change <name> --author <id> [--reviewer <id>] --root <项目根>
+python scripts/workflow_emit.py s5-implement --task "<任务>" --implementer <id> --reviewer <id> --plan <plan.md> --root <项目根>
+python scripts/workflow_emit.py s8-archive --task "<任务>" --change <name> --expert <id> --root <项目根>
+python scripts/workflow_emit.py bug-solutions --task "<任务>" --expert <id> --expert <id> --root <项目根>
+python scripts/workflow_emit.py bug-evidence --task "<任务>" --plan <plan.md> --expert <id> --root <项目根>
+```
+
 ## 架构要点（读多个文件才能得到的）
 
 **规模轴判定顺序不可颠倒**（`classify_scale`）：Bug 优先 → readonly → large（架构信号优先于文件数）→ 中/轻量按文件数；**规模只能升级不能降级**（`scale_ratchet`）。Bug 判定要求「信号词 + 独立的故障语境」由**不同词**满足，否则「超时重试机制」会被误判成 Bug —— 这是 17/17 误判的结构性根因，`tests/test_bug_signals_word_boundary.py`、`test_scale_triage.py` 钉住。
@@ -115,9 +129,10 @@ node hooks/guard-dispatch.mjs --doctor --host=zcode
 | 路由 / 派发 | `zcode_expert_system.py`（`score_breakdown`、`build_dispatch_for_expert`）+ `config/experts.json` + `tests/test_semantic_selection.py`、`test_domain_routing_mandatory.py` |
 | 门禁 / 阶段 | `config/workflow.json` 优先；再改 `scripts/workflow_check.py` 的 `check_S0..S8`；`tests/test_workflow_check_gates.py`（用例最密）|
 | 安装 / 卸载 | `scripts/install.js` + `scripts/installed_domains.py`/`installed-domains.js`（双语言同能力，两侧都在用）+ `tests/test_p5_install_safety.py`；改完**必须跑全量** |
-| 守卫 | `hooks/guard-dispatch.mjs` + `tests/test_dispatch_guard_hook.py` + `tests/test_guard_anchor.py`；签名逻辑改动需同步 `zcode_dev_workflow.py` 与 `tests/test_guard_anchor.py` |
+| 守卫 | `hooks/guard-dispatch.mjs` + `tests/test_dispatch_guard_hook.py` + `tests/test_guard_anchor.py`；签名逻辑改动需同步 `zcode_dev_workflow.py` 与 `tests/test_guard_anchor.py`。Claude Code 适配（2026-12-09）：白名单同时接受专家 `id`（`addName(e.name)` + `addName(e.id)`）；`scriptPath` 允许但读取文件（≤2 MiB）做与内联 script 相同的静态校验，`name` 仍拒绝。验收修复（2026-12-10）：已装领域优先读 `<cwd>/.claude/agents/.zes-registry.json`（`installed-domains.js` 的 `loadAllInstalledDomains(cwd)`，与路由侧同源）；Workflow 路径回查 `uninstalled`（`domain_not_installed`）；`resumeFromRunId` 一律拒绝（含同时给 script）；`HOST_ENV_SIGNALS` 含 claude-code（`AI_AGENT`/`CLAUDE_CODE_SESSION_ID`，zcode 优先） |
 | 锚点签名版本 | readonly/light 用 v3（带 `degrade_scope`），其余 v2；验签失败一律按「无锚点」处理 |
 | 领域 / 专家清单 | `config/categories.json`、`config/experts.json`、`agents/*.md` 三处恒等式；`zcode_expert_system.CATEGORIES` 与 `llm_client.TASK_CATEGORIES` 两份手工副本 |
+| Claude Code 编排适配 | `scripts/claude-agents.js` + `scripts/workflow_emit.py` + `templates/workflows/` + `zcode_expert_system._claude_installed_domains`（及 `zcode_dev_workflow._load_installed_domains` 的同一分支）+ `tests/test_claude_agents_export.py`；设计同步 `docs/claude-code-ultracode-fusion.md` |
 | 发版版本号 | 以 `package.json` 为唯一真值，`tests/test_version_sync.py` 钉住这些位置：`package-lock.json`（顶层 + `packages.''`）、`config/workflow.json`、`config/experts.json`、`.zcode-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`SKILL.md`（frontmatter + 标题）、`README.md`、`README_CN.md`、`hooks/guard-dispatch.mjs` 的 `GUARD_VERSION`。`skill_entry.py` 运行时读 `package.json`，不写死版本 |
 
 ## 已知陷阱（实测）
@@ -125,6 +140,7 @@ node hooks/guard-dispatch.mjs --doctor --host=zcode
 - **宿主信号只认 `ZCODE_*`**：ZCode 会注入 `CLAUDE_PROJECT_DIR` 等 `CLAUDE_*` 兼容变量，它们**不是**宿主信号；误用会让审计落错目录、`--doctor` 误报 `MOUNTED=false`。
 - **`ZES_GUARD_MODE` 严格白名单**：拼错或非法值直接按 `enforce` 处理；有效模式 = strictest(env, 安装器写入的 `mode.default`)，`off` 不能把已写入的 `enforce` 降下来。
 - **`package.json.files` 里的 `scripts/*.js` 是 npm glob**：字面 `existsSync` 必然 false，属正常。
-- **只在 ZCode 适配**：Claude Code / Qoder 的部署分支、hooks 清单、安装脚本已于 2026-12-07 物理删除；旧文档/旧分支里的三宿主描述是历史。
+- **ZCode 仍是主宿主；Claude Code 只做编排适配层**：Claude Code / Qoder 的部署分支、hooks 清单、安装脚本已于 2026-12-07 物理删除；2026-12-09 新增的 Claude Code Desktop 适配层只做两件事——把专家导出为项目级 `.claude/agents/<expert-id>.md`（`scripts/claude-agents.js`）、把九阶段派发渲染成 Workflow 脚本（`scripts/workflow_emit.py`），**不写 `~/.zcode`、不恢复旧三宿主安装器**。设计见 `docs/claude-code-ultracode-fusion.md`。部署产物（`.claude/agents/`、`.claude/workflows/`、`.claude/worktrees/`）已加入 `.gitignore`，不入库。
+- **Claude Code 子代理 name 必须 ASCII**：用 `config/experts.json` 的 `id`（`expert-<domain>-<slug>`，全小写连字符），中文名只能进 `description`（`【专家：<中文名>】…`）与 Workflow 的 `label`。路由侧经 `zcode_expert_system._claude_installed_domains()` 优先读 `<cwd>/.claude/agents/.zes-registry.json`（存在即以其为已装领域）；测试把 `ZES_CLAUDE_AGENTS_REGISTRY` 指向不存在的隔离路径以禁用该分支（`tests/conftest.py` 已设；**不要用空串**——Windows 子进程会丢弃空值变量，分支反而被启用）。
 - **中文 Windows 编码**：**5 个 CLI 入口**（`zcode_dev_workflow.py`、`zcode_expert_system.py`、`scripts/workflow_check.py`、`scripts/openspec_engine.py`、`skill_entry.py`）都在入口处首步 `_force_utf8_stdout()`，否则 CP936 终端遇 emoji 抛 `UnicodeEncodeError` 导致 rc=1、stdout 全空。新增 CLI 入口要照做，且不要改 `ensure_ascii`（`tests/test_cli_encoding.py` 覆盖其中部分入口）。
 - **文档声称 ≠ 实盘（已修，保留为方法提醒）**：`SKILL.md` 的「相关文件」表曾长期写错数量，现已与实盘一致——5 份角色契约（`references/roles/`）、6 份 `stage-S*.md`（S1/S2/S3/S4/S5/S8，S6 与 S7 无独立规格）、4 份模板。**引用任何数量前仍先 `ls`**：本文档历史上多次写死行数与数量，每次改动后都会过期（2026-12-08 已把写死的行数全部移除）。

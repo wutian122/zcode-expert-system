@@ -34,15 +34,66 @@ if CONTEXT_DIR not in sys.path:
 from llm_client import classify_task_with_llm, select_expert_with_llm, load_experts
 
 
+CLAUDE_REGISTRY_ENV = "ZES_CLAUDE_AGENTS_REGISTRY"
+CLAUDE_REGISTRY_REL = os.path.join(".claude", "agents", ".zes-registry.json")
+
+
+def _claude_installed_domains():
+    """Claude Code 项目级部署注册表的已装领域集合（2026-12-09 融合适配）。
+
+    来源：`<cwd>/.claude/agents/.zes-registry.json`，由
+    `scripts/claude-agents.js install` 生成。
+
+    返回语义：
+      - 文件存在且可解析 → 注册表内的 category 集合（**可能为空集**：
+        装了 0 位专家就应阻断派发，而不是回退全量）；
+      - 文件不存在 / 不可读 / 损坏 → None（调用方回落到 ZCode 注册表语义）。
+
+    **为什么优先于 ZCode 注册表**：该文件只由 Claude Code 适配层显式部署
+    产生，是「本项目正在用 Claude Code 编排」的直接证据；而 ZCode 的
+    `installed-domains.json` 在 Claude 会话里要么缺失（契约=全量兼容，
+    会放行未部署的专家）要么为空（会把全部领域错误阻断），两种都会让
+    路由与真实可派发集合脱节。
+
+    测试隔离：环境变量 `ZES_CLAUDE_AGENTS_REGISTRY` 可指向专用路径；
+    设为空字符串则**显式禁用**本分支（`tests/conftest.py` 的 autouse
+    fixture 就用这种方式让测试与 cwd 里是否有部署文件无关）。
+    """
+    override = os.environ.get(CLAUDE_REGISTRY_ENV)
+    if override is not None:
+        if not override.strip():
+            return None
+        path = override
+    else:
+        path = os.path.join(os.getcwd(), CLAUDE_REGISTRY_REL)
+    try:
+        with io.open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    cats = set()
+    for a in data.get("agents") or []:
+        if isinstance(a, dict) and a.get("category"):
+            cats.add(a["category"])
+    return cats
+
+
 def _installed_domains() -> set:
     """已装领域集合来源（供 T-3.x 路由阻断与分类重算使用）。
 
-    复用第一波 `scripts/installed_domains.load_installed_domains`；
-    注册表缺失 / 损坏 → 全量 32 类（全量兼容，§1.2.3），即
-    `domain_not_installed=False`，不阻断。
+    优先级（2026-12-09）：
+      1. Claude Code 项目级部署注册表（见 `_claude_installed_domains`）——
+         存在即以其为准；
+      2. ZCode 注册表（复用 `scripts/installed_domains.load_installed_domains`）
+         ——注册表缺失/损坏按历史契约视为全量 32 类（向后兼容）。
 
     此函数可被测试 monkeypatch，避免触真实注册表。
     """
+    claude = _claude_installed_domains()
+    if claude is not None:
+        return claude
     try:
         from installed_domains import load_installed_domains as _lid
     except ImportError:
@@ -1091,7 +1142,16 @@ def is_low_confidence(confidence, detail=None):
         conf = 0.0
     if conf < LOW_CONFIDENCE_THRESHOLD:
         return True
-    return bool((detail or {}).get("weak_single"))
+    detail = detail or {}
+    if detail.get("weak_single"):
+        return True
+    # 2026-12-10（验收 X4）：未装领域回退重算（installed_fallback /
+    # fallback_from）的结论必须阻断——回退选出的「已装备选」是机器猜测，
+    # 不是领域判断。当前实现还对该结果把 confidence 封顶 0.45；本判据是
+    # 防御层：即使将来移除封顶，回退结论也不得越过低置信闸门。
+    if detail.get("fallback_from"):
+        return True
+    return False
 
 
 @lru_cache(maxsize=1)

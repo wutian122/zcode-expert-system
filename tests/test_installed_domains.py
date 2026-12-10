@@ -195,12 +195,18 @@ def test_detect_host_zes_guard_highest(sandbox, monkeypatch):
 
 
 def test_detect_host_zes_guard_rejects_removed_hosts(sandbox, monkeypatch):
-    """ZES_GUARD_HOST 只接受 zcode；已移除宿主的值不生效，回落到信号/目录推断。"""
+    """ZES_GUARD_HOST 只接受合法宿主（zcode / claude-code）；未知值不生效。
+
+    2026-12-10：claude-code 恢复为合法宿主（验收 X-宿主）。
+    """
     _clean_env(monkeypatch)
     monkeypatch.setenv("ZES_GUARD_HOST", "qoder")
     assert installed_domains.detect_host() == "unknown"
 
     monkeypatch.setenv("ZES_GUARD_HOST", "claude-code")
+    assert installed_domains.detect_host() == "claude-code"
+
+    monkeypatch.delenv("ZES_GUARD_HOST")
     monkeypatch.setenv("ZCODE_RUNTIME_ENV", "production")
     assert installed_domains.detect_host() == "zcode"
 
@@ -367,12 +373,12 @@ def test_python_node_host_tables_consistent():
                        capture_output=True, text=True, timeout=30)
     assert p.returncode == 0, p.stderr
     got = json.loads(p.stdout)
-    assert got["ids"] == ["zcode"]
+    # 2026-12-10：不硬编码宿主表——Python 与 Node 逐字一致即通过
+    # （claude-code 恢复为合法宿主后，硬编码 ["zcode"] 会与实现漂移）。
+    assert got["ids"] == list(installed_domains._HOST_IDS)
     assert got["infer"] == list(installed_domains.HOST_INFER_ORDER) == ["zcode"]
     py_signals = [[host, list(vars_)] for host, vars_ in installed_domains.HOST_ENV_SIGNALS]
-    assert got["signals"] == py_signals == [[
-        "zcode", ["ZCODE_PLUGIN_ROOT", "ZCODE_HOME", "ZCODE_SESSION_ID",
-                  "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION"]]]
+    assert got["signals"] == py_signals
 
 
 # ---------------------------------------------------------------------------

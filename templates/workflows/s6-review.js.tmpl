@@ -1,0 +1,59 @@
+// 由 scripts/workflow_emit.py 从 templates/workflows/s6-review.js.tmpl 渲染
+// 阶段：S6 验证审查（G6+G7）。只读、可并行（多位异域专家独立审查）。
+export const meta = {
+  name: 'zes-s6-review',
+  description: 'ZES S6 验证审查：多位异域专家并行只读审查，输出双结论与 findings',
+  phases: [
+    { title: 'S6 审查', detail: '异域专家并行审查' },
+  ],
+}
+
+const TASK = __TASK_JSON__
+const ROLE_PREFIX = __ROLE_PREFIX_JSON__
+const CHANGE = __CHANGE_JSON__
+const PLAN = __PLAN_JSON__
+const EXPECTED = __EXPERT_COUNT__
+
+const REVIEW_SCHEMA = {
+  type: 'object',
+  properties: {
+    spec_pass: { type: 'boolean', description: '实现是否符合规格（spec 符合性）' },
+    quality_pass: { type: 'boolean', description: '代码质量是否通过' },
+    independence: { type: 'string', enum: ['L0', 'L1', 'L2'], description: '独立性级别' },
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          severity: { type: 'string', enum: ['critical', 'important', 'minor'] },
+          file: { type: 'string' },
+          line: { type: 'number' },
+          issue: { type: 'string' },
+        },
+        required: ['severity', 'file', 'issue'],
+      },
+    },
+    summary: { type: 'string' },
+  },
+  required: ['spec_pass', 'quality_pass', 'independence', 'findings', 'summary'],
+}
+
+function buildPrompt(lens) {
+  return `${ROLE_PREFIX}\n---\n总任务：${TASK}\n变更：${CHANGE || '（无 OpenSpec change）'}｜计划：${PLAN || '（未提供计划路径）'}\n\n你从「${lens}」视角做独立只读审查：查规格符合性、查代码质量、查验证证据是否为本会话真实执行（不得采信实施者自评）。\n只读：不得改任何文件、不得改 index/HEAD。findings 必须带 file:line 与严重度。\n流程契约优先于专家人格。`
+}
+
+phase('S6 审查')
+const reviews = await parallel([
+__EXPERT_THUNKS__
+])
+
+const ok = reviews.filter(Boolean)
+return {
+  task: TASK,
+  reviews: ok,
+  expected: EXPECTED,
+  received: ok.length,
+  note: ok.length < EXPECTED
+    ? '部分审查者未返回：主控须补派或显式声明审查覆盖缺口'
+    : null,
+}

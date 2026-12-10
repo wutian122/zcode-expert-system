@@ -23,12 +23,17 @@ const os = require('os');
 const path = require('path');
 
 /** 宿主 id（与安装器 --targets、guard HOST_IDS 同词表）。 */
-const HOST_IDS = ['zcode'];
+const HOST_IDS = ['zcode', 'claude-code'];
 
-/** 宿主自有 env 信号（与 hooks/guard-dispatch.mjs 的 HOST_ENV_SIGNALS 逐字一致）。 */
+/** 宿主自有 env 信号（与 hooks/guard-dispatch.mjs 的 HOST_ENV_SIGNALS 逐字一致）。
+ *
+ *  2026-12-10：加 claude-code 信号。ZCode 注入的是 CLAUDE_PROJECT_DIR 等
+ *  兼容变量（**不在**名单内）；AI_AGENT / CLAUDE_CODE_SESSION_ID 是 Claude Code
+ *  运行时会话特有。zcode 信号排在前面，两宿主同时出现时仍判 zcode（主宿主）。 */
 const HOST_ENV_SIGNALS = [
   ['zcode', ['ZCODE_PLUGIN_ROOT', 'ZCODE_HOME', 'ZCODE_SESSION_ID',
              'ZCODE_RUNTIME_ENV', 'ZCODE_APP_VERSION']],
+  ['claude-code', ['AI_AGENT', 'CLAUDE_CODE_SESSION_ID']],
 ];
 
 /** 无显式信号时的目录推断顺序（与 hooks/guard-dispatch.mjs 一致）。 */
@@ -154,15 +159,62 @@ function writeInstalledDomains(domains, host, version = '3.5.2') {
   }
 }
 
+/** Claude Code 项目级部署注册表（相对 cwd）。 */
+const CLAUDE_REGISTRY_REL = path.join('.claude', 'agents', '.zes-registry.json');
+
 /**
- * 已安装领域（读 ZCode 注册表）。
+ * Claude Code 项目级部署注册表的已装领域（2026-12-10 · X2 修复）。
  *
- * 注册表缺失（loadInstalledDomains===null）→ 全量兼容 → 返回 null（不减）。
- * 可读 → 返回 Set<slug>。
+ * 来源：`scripts/claude-agents.js install` 生成的
+ * `<cwd>/.claude/agents/.zes-registry.json`。
+ *
+ * 返回语义（与 Python 侧 `zcode_expert_system._claude_installed_domains` 同构）：
+ *   - 文件存在且可解析 → Set<category>（**可能为空集**：装了 0 位专家就应阻断）；
+ *   - 文件不存在 / 不可读 / 损坏 → null（调用方回落到 ZCode 注册表语义）。
+ *
+ * 修前（验收 X2）：守卫只读 ZCode 注册表，Claude Code 会话里它要么缺失
+ * （全量兼容 → 放行未部署专家）、要么为空（误拒全部派发）。路由侧已接
+ * Claude 注册表而守卫侧没接，是典型的双实现漂移。
+ *
+ * `ZES_CLAUDE_AGENTS_REGISTRY` 可指向专用路径；**空字符串显式禁用**本分支
+ * （测试用；不要用空串模拟「不存在」——Windows 子进程会丢弃空值变量）。
+ */
+function loadClaudeInstalledDomains(cwd) {
+  const override = process.env.ZES_CLAUDE_AGENTS_REGISTRY;
+  let file;
+  if (override !== undefined) {
+    if (!String(override).trim()) return null;
+    file = override;
+  } else {
+    file = path.join(cwd || process.cwd(), CLAUDE_REGISTRY_REL);
+  }
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== 'object') return null;
+  const cats = new Set();
+  for (const a of data.agents || []) {
+    if (a && typeof a === 'object' && typeof a.category === 'string' && a.category) {
+      cats.add(a.category);
+    }
+  }
+  return cats;
+}
+
+/**
+ * 已安装领域。
+ *
+ * 优先级（2026-12-10）：Claude Code 项目级部署注册表（存在即以其为准）
+ * → ZCode 注册表（缺失 → null 全量兼容；可读 → Set<slug>）。
  *
  * 与 hooks/guard-dispatch.mjs 的同名逻辑同源（guard 侧下沉复用本函数）。
  */
-function loadAllInstalledDomains() {
+function loadAllInstalledDomains(cwd) {
+  const claude = loadClaudeInstalledDomains(cwd);
+  if (claude !== null) return claude;
   let doms = null;
   try { doms = loadInstalledDomains('zcode'); } catch { doms = null; }
   if (doms === null) return null;   // 注册表缺失 → 全量兼容
@@ -215,4 +267,5 @@ module.exports = {
   isDomainInstalled,
   detectHost,
   loadAllInstalledDomains,
+  loadClaudeInstalledDomains,
 };

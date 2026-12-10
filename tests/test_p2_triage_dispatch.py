@@ -214,7 +214,9 @@ def test_high_confidence_recheck_does_not_block_dispatch():
     既 blocking 又派发。新契约：高置信度只要求 semantic_recheck 动作；
     只有低置信度/低 margin 才 blocking 并阻断派发。
     """
-    p = plan_for("实现用户登录接口", files=5)
+    # 2026-12-10（X5）：登录任务的专家匹配是单词面命中，会被低置信闸门阻断；
+    # 本用例只测「高置信不阻断」，改用专家证据充分的任务。
+    p = plan_for("用 Unity 开发一个多人在线游戏", files=5)
     if not p["domain"].get("semantic_selection_required"):
         pytest.skip("本次路由恰好语义确定")
     assert p.get("semantic_recheck", {}).get("required") is True
@@ -267,7 +269,8 @@ def test_no_git_degrades_independence_to_l1(tmp_path, monkeypatch):
     账本记录与事实不符，且 W7 的降级纪律完全不可见。
     """
     monkeypatch.chdir(tmp_path)          # 干净目录，确定无 .git
-    p = wf.build_dispatch_plan("实现用户登录接口", files=5)
+    # 2026-12-10（X5）：改用专家证据充分的任务（登录任务会被词面巧合闸门阻断）
+    p = wf.build_dispatch_plan("用 Unity 开发一个多人在线游戏", files=5)
     reviewer = [d for d in p["dispatches"] if d.get("role") == "reviewer"][0]
     assert reviewer["independence"] == "L1", (
         "无 git 时 independence=%s（应 L1）" % reviewer["independence"])
@@ -287,7 +290,8 @@ def test_git_repo_keeps_l0(tmp_path, monkeypatch):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    p = wf.build_dispatch_plan("实现用户登录接口", files=5)
+    # 2026-12-10（X5）：改用专家证据充分的任务
+    p = wf.build_dispatch_plan("用 Unity 开发一个多人在线游戏", files=5)
     reviewer = [d for d in p["dispatches"] if d.get("role") == "reviewer"][0]
     assert reviewer["independence"] == "L0", (
         "有 git 时 independence=%s（应 L0）" % reviewer["independence"])
@@ -372,7 +376,7 @@ def test_git_detection_uses_root_not_cwd(tmp_path, monkeypatch):
     clean_dir = tmp_path / "clean"          # 非 git 目录
     clean_dir.mkdir()
     monkeypatch.chdir(fake_repo)            # cwd 在无关仓库内
-    p = wf.build_dispatch_plan("实现用户登录接口", files=5, root=str(clean_dir))
+    p = wf.build_dispatch_plan("用 Unity 开发一个多人在线游戏", files=5, root=str(clean_dir))
     reviewer = [d for d in p["dispatches"] if d.get("role") == "reviewer"][0]
     assert p["git"] is False, (
         "P2-4：root 在非 git 目录时 git 应 False，实际 %s（cwd 假阳性未修）"
@@ -391,7 +395,7 @@ def test_root_in_git_repo_keeps_l0(tmp_path, monkeypatch):
     clean_dir = tmp_path / "elsewhere"
     clean_dir.mkdir()
     monkeypatch.chdir(clean_dir)            # cwd 在非仓目录
-    p = wf.build_dispatch_plan("实现用户登录接口", files=5, root=str(real_repo))
+    p = wf.build_dispatch_plan("用 Unity 开发一个多人在线游戏", files=5, root=str(real_repo))
     reviewer = [d for d in p["dispatches"] if d.get("role") == "reviewer"][0]
     assert p["git"] is True, "P2-4：root 在真 git 仓时 git 应 True"
     assert reviewer["independence"] == "L0", (

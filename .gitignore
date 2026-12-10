@@ -21,6 +21,14 @@ npm-debug.log*
 plugins/
 /skills/
 
+# Claude Code runtime deployment artifacts (not source)
+# .claude/agents/ 由 scripts/claude-agents.js 按域生成（含 .zes-registry.json）；
+# .claude/workflows/ 是本地渲染/探针工作流；.claude/worktrees/ 是宿主工作树。
+# 只忽略这三个子目录，不忽略整个 .claude/：.claude/settings.json 等项目配置仍应可提交。
+.claude/agents/
+.claude/workflows/
+.claude/worktrees/
+
 # Required source artifacts that must be committed
 !.zcode-plugin/
 !.zcode-plugin/**

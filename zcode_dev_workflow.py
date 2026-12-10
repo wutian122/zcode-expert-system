@@ -1654,12 +1654,58 @@ def _domain_low_confidence(domain):
     为什么仍在函数内 import：与 _route_domain 同款取舍——zcode_expert_system
     顶层会拉起 llm_client/embedding 探测，上提会改变 CLI 冷启动与
     tests/test_domain_routing_mandatory.py 对「函数内 import」的打点契约（A3/A9）。
+
+    2026-12-10（验收 X4/X5）两处收紧：
+      - X4 未装领域回退重算（fallback_from）一律阻断——不依赖 confidence 封顶
+        是否仍在；回退专家是机器猜测。
+      - X5 Top1 专家仅靠**单个描述词**命中（name_hits=0、desc_hits<=1、
+        prompt_hits=0）一律按低置信处理。实测「实现用户登录接口」的 top1 是
+        飞书集成开发工程师（desc 命中「登录」，name_hits=0），conf=0.5 恰好
+        不触发阈值、blocking=None，dispatches 却已写入该专家——主控跳过精判
+        就会照派错误专家。词面巧合不得当作证据。
     """
+    detail = domain.get("confidence_detail") or {}
+    if detail.get("fallback_from"):
+        return True
     if not domain.get("semantic_selection_required"):
         return False
+    cands = domain.get("top_candidates") or []
+    if cands:
+        sd = cands[0].get("score_detail") or {}
+        name_hits = int(sd.get("name_hits") or 0)
+        desc_hits = int(sd.get("desc_hits") or 0)
+        # 无专家名命中、描述**恰好**命中 1 个词 → 词面巧合。
+        # 实测「实现用户登录接口」：name=0/desc=1/prompt=2（desc 只命中「登录」，
+        # prompt 里「接口/登录」凑数），conf=0.5 恰好绕过阈值——必须阻断。
+        # desc=0（只靠 prompt 命中，如 MCP 运维任务命中 DevOps 专家提示词）
+        # 与 desc>=2（多个描述词共同命中）都视为有语义证据，不触发本判据。
+        if name_hits == 0 and desc_hits == 1:
+            return True
     from zcode_expert_system import is_low_confidence
-    return bool(is_low_confidence(domain.get("confidence"),
-                                  domain.get("confidence_detail")))
+    return bool(is_low_confidence(domain.get("confidence"), detail))
+
+
+def _low_conf_reason(domain):
+    """低置信阻断的**判据来源**（2026-12-10，验收 X5 文案修复）。
+
+    阻断文案此前一律写「置信度 X < 0.5」，而单弱词 / 单词面命中 / 未装域回退
+    的置信度可能恰好是 0.5 或更高——文案与实际判据自相矛盾。本函数按
+    _domain_low_confidence 的判定顺序给出可读原因，供两处阻断文案引用。
+    """
+    detail = domain.get("confidence_detail") or {}
+    if detail.get("fallback_from"):
+        return "未装领域回退重算（fallback_from=%s）" % detail.get("fallback_from")
+    cands = domain.get("top_candidates") or []
+    if cands:
+        sd = cands[0].get("score_detail") or {}
+        name_hits = int(sd.get("name_hits") or 0)
+        desc_hits = int(sd.get("desc_hits") or 0)
+        if name_hits == 0 and desc_hits == 1:
+            return "专家匹配仅靠单个描述词命中（name=0/desc=1）"
+    if detail.get("weak_single"):
+        return "单弱词命中（weak_single）"
+    from zcode_expert_system import LOW_CONFIDENCE_THRESHOLD
+    return "分类置信度低于阈值 %s" % LOW_CONFIDENCE_THRESHOLD
 
 
 def _route_domain(task_description, persist=True):
@@ -1929,9 +1975,13 @@ def _all_categories():
 
 
 def _load_installed_domains(host=None):
-    """已装领域集合（复用第一波 scripts/installed_domains）。
+    """已装领域集合。
 
-    注册表缺失 / 不可读 / JSON 损坏 → 全量 32 类全集（§1.2.3 向后兼容），
+    优先级（2026-12-09）：Claude Code 项目级部署注册表
+    （`<cwd>/.claude/agents/.zes-registry.json`，见
+    `zcode_expert_system._claude_installed_domains`）→ ZCode 注册表。
+
+    ZCode 注册表缺失 / 不可读 / JSON 损坏 → 全量 32 类全集（§1.2.3 向后兼容），
     即「已装 ≠ 适配」时 6 域均视为已装，工作流只对 applies_to 的 6 域生效。
     本函数可被测试 monkeypatch，避免触真实注册表。
 
@@ -1945,6 +1995,13 @@ def _load_installed_domains(host=None):
     静默兜底为全集 32：「按领域安装」对工作流适用域判定完全失效（装了 1 个域
     与装了 32 个域行为相同）。现在显式把 SCRIPTS_DIR 加入搜索路径。
     """
+    try:
+        from zcode_expert_system import _claude_installed_domains
+        claude = _claude_installed_domains()
+        if claude is not None:
+            return set(claude)
+    except Exception:
+        pass
     try:
         if SCRIPTS_DIR not in sys.path:
             sys.path.insert(0, SCRIPTS_DIR)
@@ -2169,7 +2226,7 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
             plan["dispatches"].append({
                 "role": "orchestrator",
                 "action": "blocked_low_confidence",
-                "note": "只读任务分类置信度 %.3f 低于阈值 %s 且语义精判未完成："
+                "note": "只读任务未通过低置信闸门（置信度 %.3f，判据：%s）："
                         "分类本身不可靠，不按词元兜底专家（当前建议 %s）派 analyst。"
                         "复核 domain.top_candidates[].score_detail 后按白名单直派："
                         "zcode_expert_system.build_dispatch_for_expert(专家名, 任务) "
@@ -2177,15 +2234,15 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
                         "注意：改判后重跑 plan 不会产锚点（plan 无专家覆盖入参，"
                         "路由结果不变），本条按「无锚点直派」处理并在会话中说明。"
                         % (domain.get("confidence") or 0,
-                           LOW_CONFIDENCE_THRESHOLD,
+                           _low_conf_reason(domain),
                            expert_name),
             })
             plan.setdefault("blocking", (
-                "只读任务低置信度阻断（P2）：分类置信度 %.3f < %s 且语义精判未完成，"
-                "词元兜底专家「%s」与任务语义可能无关，不得直接派发。"
+                "只读任务低置信度阻断（P2）：置信度 %.3f，判据：%s；"
+                "语义精判未完成，词元兜底专家「%s」与任务语义可能无关，不得直接派发。"
                 "合规路径：①向老板澄清领域后重跑；②复核 score_detail 后按白名单直派"
                 "（build_dispatch_for_expert 取 subagent_type，无锚点，需在会话中说明）。%s"
-                % (domain.get("confidence") or 0, LOW_CONFIDENCE_THRESHOLD,
+                % (domain.get("confidence") or 0, _low_conf_reason(domain),
                    expert_name, weak_single_suffix)
             ))
             plan["clarify_options"] = (
@@ -2278,17 +2335,17 @@ def build_dispatch_plan(task_description, scale=None, files=None, root=None):
         plan["dispatches"].append({
             "role": "orchestrator",
             "action": "blocked_low_confidence",
-            "note": "分类置信度 %.3f 低于阈值且语义精判未完成：分类本身不可靠，"
+            "note": "置信度 %.3f，判据：%s；语义精判未完成：分类本身不可靠，"
                     "不按词元兜底专家派发。请向老板澄清任务领域，或用 "
                     "zcode_expert_system.build_dispatch_for_expert(专家名, 任务) "
                     "指定专家后重跑。"
-                    % (domain.get("confidence") or 0)
+                    % (domain.get("confidence") or 0, _low_conf_reason(domain))
         })
         plan.setdefault("blocking", (
-            "低置信度误派阻断（I-02）：分类置信度 %.3f < %s 且语义精判未完成，"
+            "低置信度误派阻断（I-02）：置信度 %.3f，判据：%s；语义精判未完成，"
             "词元兜底专家与任务语义无关，不得直接派发。须向老板澄清领域，"
             "或用 build_dispatch_for_expert(专家名, 任务) 指定后重跑。%s"
-            % (domain.get("confidence") or 0, LOW_CONFIDENCE_THRESHOLD,
+            % (domain.get("confidence") or 0, _low_conf_reason(domain),
                weak_single_suffix)
         ))
         plan["clarify_options"] = clarify_options

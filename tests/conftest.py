@@ -110,6 +110,23 @@ def isolate_installed_domains(tmp_path, monkeypatch):
     ):
         monkeypatch.setenv(key, value)
 
+    # 2026-12-09：Claude Code 项目级部署注册表（<cwd>/.claude/agents/.zes-registry.json）
+    # 同样不得影响测试——指向一个**不存在的隔离路径**，让「仓库根有没有部署文件」
+    # 与测试结果无关（否则绿色会随开发机状态漂移）。
+    #
+    # 注意不能用空字符串：Windows 的 CreateProcess 丢弃空值环境变量，
+    # 子进程（triage 用 subprocess 真跑 CLI）读到的会是 None，分支反而被启用
+    # ——实测导致 test_workflow_applicable 两条用例在推出试点部署后变红。
+    monkeypatch.setenv("ZES_CLAUDE_AGENTS_REGISTRY",
+                       str(tmp_path / "no-claude-agents-registry.json"))
+
+    # 2026-12-10：宿主判定新增 claude-code 信号（AI_AGENT / CLAUDE_CODE_SESSION_ID）。
+    # 在 Claude Code 会话里跑 pytest 时这些变量真实存在，会让守卫把 host 判成
+    # claude-code、审计落 ~/.claude——与「测试永不读真实宿主配置」的隔离契约冲突
+    # （实测 52 failed 的根因）。全局清掉，需要这些信号的用例自行设置。
+    for key in ("AI_AGENT", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+
     _invalidate_installed_domains_cache()
     yield home
     _invalidate_installed_domains_cache()

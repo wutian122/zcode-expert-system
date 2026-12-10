@@ -1,0 +1,50 @@
+// 由 scripts/workflow_emit.py 从 templates/workflows/s2-spec.js.tmpl 渲染
+// 阶段：S2 OpenSpec 规格规划（G2，停老板审产物）。作者可写 openspec/changes/<change>/ 下四件产物；
+// 审查者只读。主 spec（openspec/specs/）是 S8 的职责，本段不动。
+export const meta = {
+  name: 'zes-s2-spec',
+  description: 'ZES S2 规格规划：领域专家按 OpenSpec 格式写四件产物，可选只读规格审查',
+  phases: [
+    { title: 'S2 规格', detail: '专家编写 OpenSpec 产物' },
+    { title: 'S2 规格审查', detail: '只读七项规格审查' },
+  ],
+}
+
+const TASK = __TASK_JSON__
+const CHANGE = __CHANGE_JSON__
+const ROOT = __ROOT_JSON__
+const TOOL_ROOT = __TOOL_ROOT_JSON__
+const STAGE_CONTRACT = __STAGE_CONTRACT_JSON__
+
+const SPEC_SCHEMA = {
+  type: 'object',
+  properties: {
+    files_written: { type: 'array', items: { type: 'string' }, description: '实际写入的产物路径' },
+    summary: { type: 'string', description: '规格内容摘要（5-10 句）' },
+    open_questions: { type: 'array', items: { type: 'string' }, description: '留给主控/老板的待澄清项' },
+    status_rc: { type: 'number', description: '写完重跑 openspec status 的退出码' },
+    not_included: { type: 'array', items: { type: 'string' }, description: '明确不包含什么' },
+  },
+  required: ['files_written', 'summary', 'open_questions', 'status_rc', 'not_included'],
+}
+
+phase('S2 规格')
+const author = await agent(
+  `${STAGE_CONTRACT}\n---\n总任务：${TASK}\nOpenSpec change：${CHANGE}\n项目根：${ROOT}\n\n` +
+  `你是本 change 的规格作者（领域专家）。按上面的阶段契约执行（把契约里的 openspec_engine.py 路径替换为 ${TOOL_ROOT}/scripts/openspec_engine.py）：\n` +
+  `1) 先跑 python ${TOOL_ROOT}/scripts/openspec_engine.py status --change ${CHANGE} 读 artifactPaths，路径一律以 CLI 返回为准；\n` +
+  `2) 只写 openspec/changes/${CHANGE}/ 下的四件产物（proposal.md / design.md / specs/<capability>/spec.md / tasks.md）；\n` +
+  `3) 格式硬约束：proposal 含 ## Why（≥50 字）与 ## What Changes；delta spec 用 ## ADDED Requirements / ### Requirement: / #### Scenario: + WHEN/THEN/AND；tasks.md 每项为 "- [ ]" 且带验收条件；\n` +
+  `4) 写完每个产物后重跑 status；禁止新建整产物之外的目录、禁止改 openspec/specs/ 主 spec、禁止实施代码、禁止勾选 tasks.md；\n` +
+  `5) 任何 CLI 不可用或产物 blocked：如实报告，禁止伪造。\n流程契约优先于专家人格。`,
+  {
+    agentType: '__AUTHOR_ID__',
+    label: __AUTHOR_LABEL_JSON__,
+    phase: 'S2 规格',
+    schema: SPEC_SCHEMA,
+  }
+)
+
+__REVIEW_BLOCK__
+
+return __RETURN_BLOCK__

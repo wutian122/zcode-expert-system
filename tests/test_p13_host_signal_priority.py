@@ -68,15 +68,26 @@ def test_zcode_session_with_claude_signals_is_zcode(tmp_path):
 
 
 def test_claude_only_signals_are_not_a_host(tmp_path):
-    """只有 CLAUDE_*（ZCode 也会注入的兼容变量）不构成宿主信号：空 HOME → unknown。"""
+    """只有 CLAUDE_*（ZCode 也会注入的兼容变量）不构成宿主信号：空 HOME → unknown。
+
+    2026-12-10：CLAUDE_CODE_SESSION_ID 已改为 claude-code 的真实宿主信号
+    （见 test_claude_code_session_signals_are_claude_code），本用例只保留
+    ZCode 兼容变量。
+    """
     first, f = _doctor({
         "CLAUDE_PROJECT_DIR": "E:/proj",
         "CLAUDE_SESSION_ID": "sess_x",
-        "CLAUDE_CODE_SESSION_ID": "sess_x",
     }, tmp_path)
     assert f["TARGET_HOST"] == "unknown"
     assert first == "MOUNTED=false (host=unknown)"
     assert f["MOUNTED_BASIS"] == "host_unknown"
+
+
+def test_claude_code_session_signals_are_claude_code(tmp_path):
+    """2026-12-10（验收 X-宿主）：Claude Code 会话信号 → host=claude-code。"""
+    _, f = _doctor({"CLAUDE_CODE_SESSION_ID": "sess_x"}, tmp_path)
+    assert f["TARGET_HOST"] == "claude-code"
+    assert f["HOST_SOURCE"] == "explicit"
 
 
 def test_qoder_signals_are_not_a_host(tmp_path):
@@ -117,8 +128,11 @@ def test_host_arg_forces_zcode_when_undetectable(tmp_path):
 
 
 def test_explicit_host_rejects_removed_hosts(tmp_path):
-    """已移除宿主的强制值/`--host=` 参数都不生效：回落到判定结果（空 HOME → unknown）。"""
-    for removed in ("claude-code", "qoder"):
+    """已移除宿主的强制值/`--host=` 参数都不生效：回落到判定结果（空 HOME → unknown）。
+
+    2026-12-10：claude-code 已恢复为合法宿主，不再在排除列表内。
+    """
+    for removed in ("qoder",):
         _, f = _doctor({"ZES_GUARD_HOST": removed,
                         "CLAUDE_PROJECT_DIR": "E:/proj"}, tmp_path)
         assert f["TARGET_HOST"] == "unknown", removed

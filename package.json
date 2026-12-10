@@ -36,6 +36,8 @@
     "templates/",
     "commands/",
     "docs/workflow-fusion-design.md",
+    "docs/claude-code-ultracode-fusion.md",
+    "docs/claude-code-settings.example.json",
     "docs/ci-and-release.md",
     "context/context-manager.py",
     "SKILL.md",

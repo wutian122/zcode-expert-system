@@ -425,6 +425,27 @@ The installer writes `guard.key` and `mode.default` into
 (so a regenerated key does not invalidate existing anchors, and your manual mode
 choice survives reinstalling).
 
+## 🧩 Claude Code Desktop Orchestration Adapter
+
+The nine-stage workflow and expert library can drive Claude Code Desktop's Workflow (Ultracode) orchestration: `agent()` in a Workflow dispatches registered experts via `agentType`.
+
+- **Expert registration**: `node scripts/claude-agents.js install --domains <slug,...|all> --experts <id,...|all>`
+  exports experts to the project-level `.claude/agents/<expert-id>.md` (ASCII id as the subagent
+  name, Chinese display name kept in `description`). Per-domain install, per-expert selection,
+  registry-driven uninstall, `--dry-run`.
+- **Workflow script generation**: `python scripts/workflow_emit.py <stage> ...` renders 8 stage
+  scripts (S1 design / S2 spec / S5 implement / S6 review / S8 archive / Bug investigate /
+  Bug solutions / Bug evidence). Expert ids are baked in as **literal** `agentType` values,
+  satisfying the dispatch guard's static check.
+- **Gates unchanged**: run `scripts/workflow_check.py` after each Workflow segment (rc 0/1/2);
+  the ledger, task checkboxes and state machine stay with the orchestrator (sole writer).
+- **Guard (optional)**: `docs/claude-code-settings.example.json` is a PreToolUse
+  (matcher `Agent|Task|Workflow`) sample — observe in shadow before switching to enforce.
+- **Note**: the agent registry is snapshotted at session start, so open a new session after
+  deploying; `.claude/agents/` and `.claude/workflows/` are local artifacts (gitignored).
+
+Full design and trade-offs: `docs/claude-code-ultracode-fusion.md`.
+
 ## 📄 License
 
 Released under the [MIT License](LICENSE).

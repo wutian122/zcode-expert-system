@@ -1,0 +1,71 @@
+// 由 scripts/workflow_emit.py 从 templates/workflows/s5-implement.js.tmpl 渲染
+// 阶段：S5 代码实施（G5，每任务）。W1：无 worktree 即无实施并行——本段强制逐任务串行。
+export const meta = {
+  name: 'zes-s5-implement',
+  description: 'ZES S5 实施：逐任务串行 implementer→reviewer（无 worktree，禁止实施并行）',
+  phases: [
+    { title: 'S5 实施', detail: '逐任务串行实现（TDD）' },
+    { title: 'S5 审查', detail: '每任务独立审查（异域专家）' },
+  ],
+}
+
+const TASK = __TASK_JSON__
+const IMPL_PREFIX = __IMPL_ROLE_JSON__
+const REV_PREFIX = __REV_ROLE_JSON__
+const TASKS = __TASKS_JSON__
+
+function implPrompt(t) {
+  return `${IMPL_PREFIX}\n---\n总任务：${TASK}\n\n任务 ${t.n}：${t.title}\nbrief 路径：${t.brief}（先读它，严格按 brief 的文件范围实施）\n\n要求：TDD 先行（先写失败测试并见 RED 输出），最小实现，实际运行测试并记录命令+输出+退出码，把报告写到 ${t.report}。不得派子代理，不得改 brief 范围外文件，不得改 tasks.md / openspec / 账本。流程契约优先于专家人格。`
+}
+
+function reviewPrompt(t, impl) {
+  return `${REV_PREFIX}\n---\n总任务：${TASK}\n\n你是任务 ${t.n}（${t.title}）的独立审查者。只读审查，不得修改任何文件、不得改 index/HEAD。\n\n实施者报告（自评，只是待验证主张，不得直接采信）：\n---\n${impl}\n---\n\n请独立给出 spec 符合性与代码质量双结论，列出 findings（file:line + 严重度），并声明独立性级别（L0/L1；L2 禁止交付）。流程契约优先于专家人格。`
+}
+
+const REVIEW_SCHEMA = {
+  type: 'object',
+  properties: {
+    spec_pass: { type: 'boolean', description: '实现是否符合规格/任务要求' },
+    quality_pass: { type: 'boolean', description: '代码质量是否通过' },
+    independence: { type: 'string', enum: ['L0', 'L1', 'L2'], description: '审查独立性级别' },
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          severity: { type: 'string', enum: ['critical', 'important', 'minor'] },
+          file: { type: 'string' },
+          line: { type: 'number' },
+          issue: { type: 'string' },
+        },
+        required: ['severity', 'file', 'issue'],
+      },
+    },
+    summary: { type: 'string' },
+  },
+  required: ['spec_pass', 'quality_pass', 'independence', 'findings', 'summary'],
+}
+
+const results = []
+for (const t of TASKS) {
+  log(`任务 ${t.n}「${t.title}」：派发实施专家`)
+  const impl = await agent(implPrompt(t), {
+    agentType: '__IMPL_ID__',
+    label: __IMPL_LABEL_JSON__,
+    phase: 'S5 实施',
+  })
+  log(`任务 ${t.n}「${t.title}」：实施返回，派发审查专家（异域）`)
+  const review = await agent(reviewPrompt(t, impl), {
+    agentType: '__REV_ID__',
+    label: __REV_LABEL_JSON__,
+    phase: 'S5 审查',
+    schema: REVIEW_SCHEMA,
+  })
+  results.push({ task: t, implementer_report: impl, review })
+}
+
+return {
+  task: TASK,
+  results,
+  note: '账本 / tasks.md / 状态机由主控在 Workflow 外写入（主控唯一写者）',
+}

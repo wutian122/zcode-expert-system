@@ -53,9 +53,17 @@ def isolate_host_config(tmp_path_factory, monkeypatch):
         "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR",
         "ZCODE_PLUGIN_ROOT", "ZCODE_HOME",
         "ZCODE_SESSION_ID", "ZCODE_RUNTIME_ENV", "ZCODE_APP_VERSION",
+        # 2026-12-10：Claude Code 宿主信号（AI_AGENT / CLAUDE_CODE_SESSION_ID）
+        # 也必须清掉——本文件在 Claude Code 会话里跑 pytest 时这些变量真实存在，
+        # 不清会让「无信号 → 审计落 ~/.zcode」的用例判成 claude-code。
+        "AI_AGENT", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID",
         "ZES_GUARD_HOST", "ZES_GUARD_MODE", "ZES_GUARD_LOG_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
+    # Claude Code 部署注册表隔离：指向不存在的路径，测试不读 cwd 下真实部署
+    # （Windows 子进程会丢弃空值变量，不能用空串）。
+    monkeypatch.setenv("ZES_CLAUDE_AGENTS_REGISTRY",
+                       str(tmp_path_factory.mktemp("guard-no-claude") / "none.json"))
     return home
 
 
@@ -174,6 +182,74 @@ def test_manager_slug_allows(tmp_path):
     assert rc == 0 and decision is None
 
 
+def test_expert_id_allows(tmp_path):
+    """2026-12-09（Claude Code 适配层）：专家 ASCII id 同样进白名单主门。
+
+    ZCode 用中文 name 派发；Claude Code 的 Workflow agentType 用 expert id
+    （规避非 ASCII 命名限制）。同一注册表的两种标识都必须是注册专家。
+    """
+    rc, decision, _ = run_guard(
+        tool("Task", {"subagent_type": "expert-engineering-backend-architect"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 0 and decision is None
+
+
+# --- Claude Code 部署注册表（X2 验收，2026-12-10） ---------------------------
+
+def write_claude_registry(root, slugs):
+    """写项目级部署注册表（scripts/claude-agents.js 的产物形态）。"""
+    d = root / ".claude" / "agents"
+    d.mkdir(parents=True, exist_ok=True)
+    agents = []
+    experts = json.loads(
+        (ROOT / "config" / "experts.json").read_text(encoding="utf-8"))["experts"]
+    for e in experts:
+        if e["category"] in slugs:
+            agents.append({"id": e["id"], "name": e["name"],
+                           "category": e["category"], "file": e["id"] + ".md"})
+    (d / ".zes-registry.json").write_text(
+        json.dumps({"version": 1, "agents": agents}, ensure_ascii=False),
+        encoding="utf-8")
+
+
+def test_claude_registry_allows_deployed_expert(tmp_path, monkeypatch):
+    """X2：cwd 有部署注册表时，守卫以它为准——已部署域的专家 id 放行。"""
+    write_claude_registry(tmp_path, {"backend-architecture"})
+    monkeypatch.delenv("ZES_CLAUDE_AGENTS_REGISTRY", raising=False)
+    rc, decision, _ = run_guard(
+        tool("Task", {"subagent_type": "expert-engineering-backend-architect"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 0 and decision is None
+
+
+def test_claude_registry_blocks_uninstalled_domain(tmp_path, monkeypatch):
+    """X2：未部署域的合法专家 → 守卫按部署注册表收窄 → deny domain_not_installed。"""
+    write_claude_registry(tmp_path, {"backend-architecture"})
+    monkeypatch.delenv("ZES_CLAUDE_AGENTS_REGISTRY", raising=False)
+    log_dir = tmp_path / "log"
+    rc, decision, _ = run_guard(
+        tool("Task", {"subagent_type": "expert-engineering-frontend-developer"}, tmp_path),
+        cwd=tmp_path, log_dir=log_dir)
+    assert rc == 2 and decision == "deny"
+    rec = json.loads(
+        (log_dir / "guard-audit.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["reason_code"] == "domain_not_installed", rec
+
+
+def test_workflow_uninstalled_reports_domain_not_installed(tmp_path, monkeypatch):
+    """X3：Workflow 路径同样回查 uninstalled——修前误报 unregistered_subagent。"""
+    write_claude_registry(tmp_path, {"backend-architecture"})
+    monkeypatch.delenv("ZES_CLAUDE_AGENTS_REGISTRY", raising=False)
+    script = 'await agent({agentType: "expert-engineering-frontend-developer"});'
+    log_dir = tmp_path / "log"
+    rc, decision, _ = run_guard(tool("Workflow", {"script": script}, tmp_path),
+                                cwd=tmp_path, log_dir=log_dir)
+    assert rc == 2 and decision == "deny"
+    rec = json.loads(
+        (log_dir / "guard-audit.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["reason_code"] == "domain_not_installed", rec
+
+
 def test_unregistered_denies(tmp_path):
     rc, decision, out = run_guard(
         tool("Agent", {"subagent_type": "幽灵专家"}, tmp_path),
@@ -255,10 +331,42 @@ def test_general_purpose_no_ledger_denies(tmp_path):
 # --- Workflow ---------------------------------------------------------------
 
 def test_workflow_script_path_denies(tmp_path):
+    """scriptPath 指向不存在的文件 → fail-closed 拒绝。"""
     rc, decision, _ = run_guard(
         tool("Workflow", {"scriptPath": "x.js"}, tmp_path),
         cwd=tmp_path, log_dir=tmp_path / "log")
     assert rc == 2 and decision == "deny"
+
+
+def test_workflow_script_path_file_allows(tmp_path):
+    """P3：scriptPath 允许——读取文件后做与内联 script 相同的静态校验。"""
+    (tmp_path / "wf.js").write_text(
+        'export const meta = { name: "x" };\n'
+        'const r = await agent({agentType: "expert-engineering-backend-architect"});\n'
+        'return r;\n',
+        encoding="utf-8")
+    rc, decision, _ = run_guard(
+        tool("Workflow", {"scriptPath": "wf.js"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 0 and decision is None
+
+
+def test_workflow_script_path_unregistered_denies(tmp_path):
+    """P3：文件里出现未注册专家——放行的是文件内容，不是提供了路径。"""
+    (tmp_path / "wf.js").write_text(
+        'await agent({agentType: "幽灵专家"});\n', encoding="utf-8")
+    rc, decision, _ = run_guard(
+        tool("Workflow", {"scriptPath": "wf.js"}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 2 and decision == "deny"
+
+
+def test_workflow_expert_id_allows(tmp_path):
+    """Claude Code 适配层：内联 script 的 agentType 用专家 id 应放行。"""
+    script = 'await agent({agentType: "expert-engineering-backend-architect"});'
+    rc, decision, _ = run_guard(tool("Workflow", {"script": script}, tmp_path),
+                                cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 0 and decision is None
 
 
 def test_workflow_name_denies(tmp_path):
@@ -293,6 +401,18 @@ def test_workflow_resume_denies(tmp_path):
     rc, decision, _ = run_guard(tool("Workflow", {"resumeFromRunId": "abc"}, tmp_path),
                                 cwd=tmp_path, log_dir=tmp_path / "log")
     assert rc == 2 and decision == "deny"
+
+
+def test_workflow_resume_with_script_denies(tmp_path):
+    """X6（2026-12-10）：resumeFromRunId + 合法 script 同时提供也拒绝。
+
+    修前脚本分支先返回 allow，忽略了 resume——而续跑走缓存、不重新执行脚本。
+    """
+    script = 'await agent({agentType: "expert-engineering-backend-architect"});'
+    rc, decision, out = run_guard(
+        tool("Workflow", {"resumeFromRunId": "abc", "script": script}, tmp_path),
+        cwd=tmp_path, log_dir=tmp_path / "log")
+    assert rc == 2 and decision == "deny", out
 
 
 # --- 非派发工具与影子模式 ---------------------------------------------------
