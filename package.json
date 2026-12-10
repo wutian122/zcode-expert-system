@@ -1,6 +1,6 @@
 {
   "name": "zcode-expert-system",
-  "version": "3.5.2",
+  "version": "3.6.0",
   "description": "Expert routing for ZCode: specialist agents across 32 domains via two-axis dispatch - scale selects the nine-stage workflow, domain selects the expert. Per-domain install, dispatch guard, zero dependencies.",
   "icon": "https://cdn.jsdelivr.net/gh/wutian122/zcode-expert-system@main/icon.png",
   "main": "bin/cli.js",

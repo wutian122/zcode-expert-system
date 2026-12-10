@@ -1,6 +1,6 @@
 {
   "name": "wutian122-expert-system",
-  "version": "3.5.2",
+  "version": "3.6.0",
   "description": "Local marketplace providing the zcode-expert-system plugin listing with its icon.",
   "owner": {
     "name": "wutian122",
@@ -10,9 +10,9 @@
     {
       "name": "zcode-expert-system",
       "source": "./",
-      "description": "ZCode Expert System v3.5 - specialist agents across 32 domains with two-axis routing (scale -> nine-stage workflow, domain -> expert). Per-domain install, dispatch guard, zero third-party dependencies. Fuses OpenSpec + Superpowers + multi-agent + TDD.",
+      "description": "ZCode Expert System v3.6 - specialist agents across 32 domains with two-axis routing (scale -> nine-stage workflow, domain -> expert). Per-domain install, dispatch guard, zero third-party dependencies. Fuses OpenSpec + Superpowers + multi-agent + TDD.",
       "description_i18n": {
-        "en": "ZCode Expert System v3.5 - specialist agents across 32 domains with two-axis routing (scale -> nine-stage workflow, domain -> expert). Per-domain install, dispatch guard, zero third-party dependencies. Fuses OpenSpec + Superpowers + multi-agent + TDD.",
+        "en": "ZCode Expert System v3.6 - specialist agents across 32 domains with two-axis routing (scale -> nine-stage workflow, domain -> expert). Per-domain install, dispatch guard, zero third-party dependencies. Fuses OpenSpec + Superpowers + multi-agent + TDD.",
         "zh-CN": "ZCode 专家体系 v3.5 —— 32 个领域、两轴正交路由（规模轴决定九阶段工作流裁剪，领域轴决定专家）。按领域安装、派发守卫、零第三方依赖。融合 OpenSpec + Superpowers + 多智能体 + TDD。"
       },
       "displayName": "ZCode 专家体系",
@@ -20,7 +20,7 @@
         "en": "ZCode Expert System",
         "zh-CN": "ZCode 专家体系"
       },
-      "version": "3.5.2",
+      "version": "3.6.0",
       "category": "developer-tools",
       "publisherType": "community",
       "author": {
