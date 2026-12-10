@@ -151,6 +151,95 @@ def test_experts_arg_must_belong_to_selected_domain(tmp_path):
     assert "不在所选领域内" in proc.stderr
 
 
+# --- 2026-12-10 体验优化：show / --force / uninstall 交互安全 ----------------
+
+
+@requires_node
+def test_show_lists_all_domains_with_installed_mark(tmp_path):
+    project, agents = make_project(tmp_path)
+    assert run_node([
+        "install", "--domains", "backend-architecture",
+        "--experts", "expert-engineering-backend-architect", "--out", str(agents),
+    ]).returncode == 0
+    proc = run_node(["show", "--out", str(agents)])
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout
+    assert "[backend-architecture]" in out
+    assert "✓ expert-engineering-backend-architect" in out
+    # 未装专家以空位显示
+    assert "  expert-engineering-api-platform-engineer" in out
+    assert "合计：可装 331 位，已装 1 位" in out
+
+
+@requires_node
+def test_show_domain_filter(tmp_path):
+    project, agents = make_project(tmp_path)
+    proc = run_node(["show", "--domains", "game-dev", "--out", str(agents)])
+    assert proc.returncode == 0
+    assert "[game-dev]" in proc.stdout
+    assert "[backend-architecture]" not in proc.stdout
+
+
+@requires_node
+def test_install_skips_foreign_file_without_force(tmp_path):
+    """安全契约：目标文件存在但不在注册表（手写/外部）→ 默认跳过不覆盖。"""
+    project, agents = make_project(tmp_path)
+    foreign = agents / "expert-engineering-backend-architect.md"
+    foreign.write_text("---\nname: my-own-file\n---\n手写内容\n", encoding="utf-8")
+    proc = run_node([
+        "install", "--domains", "backend-architecture",
+        "--experts", "expert-engineering-backend-architect", "--out", str(agents),
+    ])
+    assert proc.returncode == 0, proc.stderr
+    assert "跳过" in proc.stdout
+    assert "手写内容" in foreign.read_text(encoding="utf-8")
+    # 跳过时不写注册表（written=0），文件不应生成
+    assert not (agents / ".zes-registry.json").exists()
+
+
+@requires_node
+def test_install_force_overwrites_foreign_file(tmp_path):
+    project, agents = make_project(tmp_path)
+    foreign = agents / "expert-engineering-backend-architect.md"
+    foreign.write_text("---\nname: my-own-file\n---\n手写内容\n", encoding="utf-8")
+    proc = run_node([
+        "install", "--domains", "backend-architecture",
+        "--experts", "expert-engineering-backend-architect",
+        "--out", str(agents), "--force",
+    ])
+    assert proc.returncode == 0, proc.stderr
+    content = foreign.read_text(encoding="utf-8")
+    assert "name: expert-engineering-backend-architect" in content
+    assert "【专家：后端架构师】" in content
+    registry = json.loads((agents / ".zes-registry.json").read_text(encoding="utf-8"))
+    assert [a["id"] for a in registry["agents"]] == ["expert-engineering-backend-architect"]
+
+
+@requires_node
+def test_uninstall_without_args_non_tty_errors(tmp_path):
+    """非交互环境不默认全卸：无参数 uninstall 必须报错退出。"""
+    project, agents = make_project(tmp_path)
+    assert run_node([
+        "install", "--domains", "backend-architecture",
+        "--experts", "expert-engineering-backend-architect", "--out", str(agents),
+    ]).returncode == 0
+    proc = run_node(["uninstall", "--out", str(agents)])
+    assert proc.returncode == 1
+    assert "--all" in proc.stdout
+    # 未删除任何文件
+    assert (agents / "expert-engineering-backend-architect.md").exists()
+
+
+@requires_node
+def test_uninstall_all_flag(tmp_path):
+    project, agents = make_project(tmp_path)
+    _install_two_experts(agents)
+    proc = run_node(["uninstall", "--all", "--out", str(agents)])
+    assert proc.returncode == 0, proc.stderr
+    assert list(agents.glob("expert-*.md")) == []
+    assert not (agents / ".zes-registry.json").exists()
+
+
 # --- 生成器 ---------------------------------------------------------------
 
 

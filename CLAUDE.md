@@ -81,9 +81,14 @@ node hooks/guard-dispatch.mjs --doctor --host=zcode
 Claude Code Desktop 编排适配层（只写项目级 `.claude/agents/`，不碰 `~/.zcode`）：
 
 ```bash
+node scripts/claude-agents.js install                                                # 交互：领域多选→专家多选（已装默认勾选）→确认
 node scripts/claude-agents.js install --domains backend-architecture --experts all   # 按域/按专家部署
-node scripts/claude-agents.js list                                                    # 查看已部署
-node scripts/claude-agents.js uninstall --domains backend-architecture --dry-run      # 按注册表清单卸载
+node scripts/claude-agents.js install --domains game-dev --force                     # 覆盖非注册表同名文件需 --force
+node scripts/claude-agents.js show --domains backend-architecture                    # 全量目录 + 已装标记（查 id）
+node scripts/claude-agents.js list                                                   # 已装清单（含文件缺失标记）
+node scripts/claude-agents.js uninstall                                              # 交互：从已装清单选域/专家卸载
+node scripts/claude-agents.js uninstall --domains backend-architecture --dry-run     # 按注册表清单卸载
+node scripts/claude-agents.js uninstall --all --dry-run                              # 显式全卸（非交互环境唯一全卸方式）
 python scripts/workflow_emit.py s1-design --task "<任务>" --expert <专家id> --root <项目根>  # 渲染 Workflow 脚本
 python scripts/workflow_emit.py s2-spec --task "<任务>" --change <name> --author <id> [--reviewer <id>] --root <项目根>
 python scripts/workflow_emit.py s5-implement --task "<任务>" --implementer <id> --reviewer <id> --plan <plan.md> --root <项目根>

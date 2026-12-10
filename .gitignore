@@ -29,6 +29,9 @@ plugins/
 .claude/workflows/
 .claude/worktrees/
 
+# Claude Desktop 投放包（由仓库文件组装，不入库；用 dist/claude-desktop/README.md 重新组装）
+/dist/
+
 # Required source artifacts that must be committed
 !.zcode-plugin/
 !.zcode-plugin/**

@@ -106,10 +106,12 @@ S0 分诊 → S1 设计（停老板）→ S2 规格（停老板）→ S3 计划 
 - `name` = 专家 `id`（如 `expert-engineering-backend-architect`）——Claude Code 合规，且与 ZCode 的 `_expert_id_for` 同源。
 - `description` = `【专家：<中文名>】<原 description>`——保留中文可见名，Claude Code 自动委派信号仍可用。
 - frontmatter 只写 `name` + `description`；ZCode 专有字段（`emoji`/`color`/`injectAgentsMd`）不写入。
-- **安装模型（老板 2026-12-09 决策）**：全量 32 域都可安装；`install` 支持
-  - 交互：先多选领域 → 每个领域问「全部专家？」→ 选「否」进入专家多选；
-  - 非交互：`--domains <slug,...>|all` + `--experts all|<id,...>`；
-  - 卸载：`uninstall --domains/--experts`，**按注册表清单删，不按前缀扫**；`--dry-run` 零写入。
+- **安装模型（老板 2026-12-09 决策，2026-12-10 体验优化）**：全量 32 域都可安装；`install` 支持
+  - 交互：领域多选（显示各域已装数）→ **选中后直接进入专家多选**（已装专家默认勾选、新领域默认全选，`a` 一键全选）→ 汇总确认；
+  - 非交互：`--domains <slug,...>|all` + `--experts all|<id,...>`；无参数非 TTY 回退全量；
+  - `show`：全量目录 + 已装标记（装前查 id）；`list`：已装清单（文件缺失有标记）；
+  - 卸载：`uninstall` 交互（从已装清单选域/专家）或 `--domains/--experts`；非交互无参数**不默认全卸**，须 `--all`；
+  - 安全：目标文件存在但不在注册表 → 默认跳过（可能是手写文件），`--force` 才覆盖；`--dry-run` 零写入。
 - 生成清单 `.claude/agents/.zes-registry.json`：`id → {name, category, file}`，供生成器与守卫共用（单一映射源，防中文名↔ASCII 漂移）。
 - **不入库**：`.claude/agents/`、`.claude/workflows/`、`.claude/worktrees/` 已加入 `.gitignore`（本地产物）；`.claude/settings.json` 等项目配置不在忽略范围，仍可提交。
 

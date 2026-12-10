@@ -334,16 +334,29 @@ function multiSelect(options, { title, checked: initial = [] } = {}) {
   });
 }
 
-/** 交互式选择领域 + 专家。 */
-async function interactiveSelection() {
+/** 交互式选择领域 + 专家（2026-12-10 优化版）。
+ *
+ *  与旧流程的差异：
+ *  - 去掉了每域「全部专家？[Y/n]」的中间提问——选中领域后**直接**进入
+ *    专家菜单，已装专家默认勾选、新领域默认全选，按 `a` 可一键全选/反选。
+ *  - 领域菜单显示各域已装数量，一眼看出增量状态。
+ *  - 最后有汇总确认，可反悔。
+ */
+async function interactiveSelection(outDir) {
+  const reg = readRegistry(outDir);
+  const installedIds = new Set(reg.agents.map((a) => a.id));
+  const installedByDomain = new Map();
+  for (const a of reg.agents) {
+    installedByDomain.set(a.category, (installedByDomain.get(a.category) || 0) + 1);
+  }
   const domainIds = Object.keys(CATEGORIES);
   const picked = await multiSelect(
     domainIds.map((slug) => ({
       id: slug,
       label: `${CATEGORIES[slug].name || slug}（${CATEGORIES[slug].expert_count || 0} 位专家）`,
-      hint: slug,
+      hint: `已装 ${installedByDomain.get(slug) || 0} 位 · ${slug}`,
     })),
-    { title: '选择要部署到 Claude Code 的领域' }
+    { title: '选择要安装/更新的领域' }
   );
   if (!picked.length) {
     log('未选择任何领域，已取消。');
@@ -353,21 +366,75 @@ async function interactiveSelection() {
   for (const slug of picked) {
     const pool = EXPERTS.filter((e) => e && e.category === slug);
     if (!pool.length) continue;
-    const all = await confirm(
-      `领域「${CATEGORIES[slug].name || slug}」：部署全部 ${pool.length} 位专家？`,
-      true
+    const installedInPool = pool.filter((e) => installedIds.has(e.id)).map((e) => e.id);
+    const defaultChecked = installedInPool.length
+      ? installedInPool : pool.map((e) => e.id);
+    const chosen = await multiSelect(
+      pool.map((e) => ({
+        id: e.id,
+        label: e.name || e.id,
+        hint: `${installedIds.has(e.id) ? '已装 · ' : ''}${e.id}`,
+      })),
+      {
+        title: `选择「${CATEGORIES[slug].name || slug}」要安装的专家`
+          + `（默认已勾选${installedInPool.length ? '已装专家' : '全部'}）`,
+        checked: defaultChecked,
+      }
     );
-    if (all) {
-      experts.push(...pool);
-    } else {
-      const chosen = await multiSelect(
-        pool.map((e) => ({ id: e.id, label: e.name || e.id, hint: e.id })),
-        { title: `选择「${CATEGORIES[slug].name || slug}」要部署的专家` }
-      );
-      experts.push(...pool.filter((e) => chosen.includes(e.id)));
-    }
+    experts.push(...pool.filter((e) => chosen.includes(e.id)));
+  }
+  if (!experts.length) {
+    log('未选择任何专家，已取消。');
+    process.exit(0);
+  }
+  const ok = await confirm(
+    `即将部署 ${experts.length} 位专家到 ${path.resolve(outDir)}，继续？`, true);
+  if (!ok) {
+    log('已取消。');
+    process.exit(0);
   }
   return { domains: picked, experts };
+}
+
+/** 交互式卸载：从注册表读已装域 → 选域 → 每域选专家（默认全选）→ 确认。 */
+async function interactiveUninstall(outDir) {
+  const reg = readRegistry(outDir);
+  if (!reg.agents.length) {
+    log(`没有已部署的专家（${registryPath(outDir)}）。`);
+    return null;
+  }
+  const byCat = new Map();
+  for (const a of reg.agents) {
+    if (!byCat.has(a.category)) byCat.set(a.category, []);
+    byCat.get(a.category).push(a);
+  }
+  const slugs = [...byCat.keys()];
+  const picked = await multiSelect(
+    slugs.map((slug) => ({
+      id: slug,
+      label: `${CATEGORIES[slug] ? CATEGORIES[slug].name : slug}（已装 ${byCat.get(slug).length} 位）`,
+      hint: slug,
+    })),
+    { title: '选择要卸载的领域' }
+  );
+  if (!picked.length) return { domains: [], experts: [] };
+
+  const expertIds = [];
+  for (const slug of picked) {
+    const pool = byCat.get(slug) || [];
+    const chosen = await multiSelect(
+      pool.map((a) => ({ id: a.id, label: a.name || a.id, hint: a.id })),
+      {
+        title: `选择「${CATEGORIES[slug] ? CATEGORIES[slug].name : slug}」要卸载的专家`,
+        checked: pool.map((a) => a.id),
+      }
+    );
+    expertIds.push(...chosen);
+  }
+  if (!expertIds.length) return { domains: picked, experts: [] };
+  const ok = await confirm(`即将卸载 ${expertIds.length} 位专家，继续？`, false);
+  if (!ok) return null;
+  return { domains: picked, experts: expertIds };
 }
 
 // --- 安装 / 卸载 / 列表 ---------------------------------------------------
@@ -382,7 +449,7 @@ function ensureOutDir(outDir, dryRun) {
   }
 }
 
-function install({ outDir, selection, dryRun }) {
+function install({ outDir, selection, dryRun, force = false }) {
   const { domains, experts } = selection;
   if (!experts.length) throw new Error('没有可部署的专家');
 
@@ -393,10 +460,19 @@ function install({ outDir, selection, dryRun }) {
   const registry = readRegistry(outDir);
   const byId = new Map((registry.agents || []).map((a) => [a.id, a]));
   let written = 0;
+  let skippedForeign = 0;
 
   for (const src of sources) {
     const md = buildClaudeAgentMarkdown(src);
     const target = path.join(outDir, `${src.id}.md`);
+    // 安全契约（2026-12-10）：目标文件存在但不在注册表 → 可能是用户手写
+    // 或外部生成的同名文件，默认跳过；确要覆盖须显式 --force。
+    if (!byId.has(src.id) && fs.existsSync(target) && !force) {
+      log(`⚠️ 跳过 ${src.id}：「${target}」已存在且不在部署注册表`
+        + '（可能是手写文件）。确要覆盖请加 --force。');
+      skippedForeign += 1;
+      continue;
+    }
     if (dryRun) {
       log(`（dry-run）将写入：${target}（${src.name} / ${src.category}）`);
     } else {
@@ -413,22 +489,23 @@ function install({ outDir, selection, dryRun }) {
     written += 1;
   }
 
-  if (!dryRun) {
+  if (!dryRun && written > 0) {
     const merged = sortAgents([...byId.values()]);
     writeRegistry(outDir, merged);
   }
 
   log('');
-  log(`${dryRun ? '（dry-run）' : ''}已部署 ${written} 位专家到 ${path.resolve(outDir)}`);
-  log(`领域：${summarizeDomains(experts)}`);
+  log(`${dryRun ? '（dry-run）' : ''}已部署 ${written} 位专家到 ${path.resolve(outDir)}`
+    + (skippedForeign ? `（跳过 ${skippedForeign} 位已存在的非注册表文件）` : ''));
+  if (written > 0) log(`领域：${summarizeDomains(experts.filter((e) => byId.has(e.id)))}`);
   if (written > 80) {
     log('⚠️ 专家数量较多：Claude Code 对全部子代理描述有 15,000 token 告警线，');
     log('   如启动时告警，可卸载部分领域或改用更小的领域组合。');
   }
-  if (!dryRun) {
+  if (!dryRun && written > 0) {
     log('提示：Claude Code 会在会话开始/目录监听时加载子代理；新开会话生效最稳妥。');
   }
-  return { written };
+  return { written, skippedForeign };
 }
 
 function sortAgents(list) {
@@ -514,10 +591,43 @@ function list({ outDir }) {
   for (const [slug, items] of byCat) {
     log('');
     log(`[${slug}] ${CATEGORIES[slug] ? CATEGORIES[slug].name : ''}（${items.length} 位）`);
-    for (const a of items) log(`  - ${a.id}   ${a.name}`);
+    for (const a of items) {
+      const file = path.join(outDir, a.file || `${a.id}.md`);
+      const missing = fs.existsSync(file) ? '' : '  ⚠️ 文件缺失';
+      log(`  - ${a.id}   ${a.name}${missing}`);
+    }
   }
   log('');
   log(`合计：${registry.agents.length} 位专家`);
+}
+
+/** `show`：列出全部可装领域与专家（带已装标记），用于安装前查 id。
+ *
+ *  与 `list` 的分工：list = 已装清单；show = 全量目录 + 已装状态。
+ */
+function show({ outDir, domainsArg }) {
+  const registry = readRegistry(outDir);
+  const installed = new Set(registry.agents.map((a) => a.id));
+  const domains = domainsArg || Object.keys(CATEGORIES);
+  let total = 0;
+  let installedCount = 0;
+  for (const slug of domains) {
+    const pool = EXPERTS.filter((e) => e && e.category === slug);
+    if (!pool.length) continue;
+    const n = pool.filter((e) => installed.has(e.id)).length;
+    total += pool.length;
+    installedCount += n;
+    log(`[${slug}] ${CATEGORIES[slug] ? CATEGORIES[slug].name : ''}`
+      + `（${pool.length} 位专家，已装 ${n}）`);
+    for (const e of pool) {
+      log(`  ${installed.has(e.id) ? '✓' : ' '} ${e.id}   ${e.name}`);
+    }
+    log('');
+  }
+  log(`合计：可装 ${total} 位，已装 ${installedCount} 位（${path.resolve(outDir)}）`);
+  if (installedCount < total) {
+    log('安装命令示例：node scripts/claude-agents.js install --domains <slug> --experts <id1,id2>');
+  }
 }
 
 // --- 主入口 --------------------------------------------------------------
@@ -525,17 +635,24 @@ function list({ outDir }) {
 function usageText() {
   return [
     '用法：',
-    '  node scripts/claude-agents.js install [--domains slug1,slug2|all]',
-    '                                        [--experts all|id1,id2]',
-    '                                        [--out <dir>] [--dry-run]',
-    '  node scripts/claude-agents.js uninstall [--domains ...|all] [--experts ...|all]',
+    '  node scripts/claude-agents.js install   [--domains slug1,slug2|all]',
+    '                                          [--experts all|id1,id2]',
+    '                                          [--out <dir>] [--dry-run] [--force]',
+    '  node scripts/claude-agents.js uninstall [--domains ...|all] [--experts ...|all] [--all]',
     '                                          [--out <dir>] [--dry-run]',
-    '  node scripts/claude-agents.js list [--out <dir>]',
+    '  node scripts/claude-agents.js list      [--out <dir>]   # 已装清单',
+    '  node scripts/claude-agents.js show      [--domains ...|all] [--out <dir>]  # 全量目录 + 已装标记',
+    '',
+    '交互（TTY）：',
+    '  install   不带 --domains/--experts → 领域多选 → 每域专家多选（已装默认勾选）→ 汇总确认',
+    '  uninstall 不带参数 → 从已装清单选择领域与专家 → 确认后卸载',
+    '  非 TTY 且 install 无参数 → 回退全领域全专家（与 ZCode 安装器同哲学）',
     '',
     '说明：',
     '  - 只写 <out>/<expert-id>.md 与 <out>/.zes-registry.json，不触碰 ~/.zcode。',
     '  - 默认 <out> = <当前目录>/.claude/agents（项目级）。',
-    '  - 无参数时 TTY 进入交互选择；非 TTY 回退全领域全专家。',
+    '  - --force：覆盖「存在但不在注册表」的同名文件（默认跳过并警告）。',
+    '  - uninstall --all：显式卸载全部已装专家（非交互环境唯一全卸方式）。',
   ].join('\n');
 }
 
@@ -548,23 +665,46 @@ async function main(argv = process.argv.slice(2)) {
 
   const outDir = parseOutArg(argv);
   const dryRun = hasFlag(argv, '--dry-run');
+  const force = hasFlag(argv, '--force');
 
   if (arg === 'install') {
     const domainsArg = parseDomainsArg(argv);
     const expertsArg = parseExpertsArg(argv);
     let selection;
     if (!domainsArg && expertsArg === null && isTTY()) {
-      selection = await interactiveSelection();
+      selection = await interactiveSelection(outDir);
     } else {
       selection = resolveSelection(domainsArg, expertsArg === 'all' ? null : expertsArg);
     }
-    install({ outDir, selection, dryRun });
+    install({ outDir, selection, dryRun, force });
     return 0;
   }
 
   if (arg === 'uninstall') {
     const domainsArg = parseDomainsArg(argv);
     const expertsArg = parseExpertsArg(argv);
+    const all = hasFlag(argv, '--all');
+    if (all) {
+      uninstall({ outDir, domainsArg: null, expertsArg: null, dryRun });
+      return 0;
+    }
+    if (!domainsArg && expertsArg === null) {
+      if (!isTTY()) {
+        log('非交互环境不默认全卸：请用 --domains / --experts 指定范围，或 --all 显式全卸。');
+        return 1;
+      }
+      const sel = await interactiveUninstall(outDir);
+      if (!sel) {
+        log('已取消。');
+        return 0;
+      }
+      if (!sel.experts.length) {
+        log('没有选择要卸载的专家。');
+        return 0;
+      }
+      uninstall({ outDir, domainsArg: sel.domains, expertsArg: sel.experts, dryRun });
+      return 0;
+    }
     uninstall({
       outDir,
       domainsArg,
@@ -576,6 +716,11 @@ async function main(argv = process.argv.slice(2)) {
 
   if (arg === 'list') {
     list({ outDir });
+    return 0;
+  }
+
+  if (arg === 'show') {
+    show({ outDir, domainsArg: parseDomainsArg(argv) });
     return 0;
   }
 
@@ -596,6 +741,7 @@ module.exports = {
   install,
   uninstall,
   list,
+  show,
   readRegistry,
   isWithinDir,
   CATEGORIES,
